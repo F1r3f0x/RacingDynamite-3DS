@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+project_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+image=docker.io/devkitpro/devkitarm:20260610
+
+container() {
+    podman run --rm --volume "$project_dir:/workspace" --workdir /workspace "$@"
+}
+
+case "${1:-build-core}" in
+    build-core|build)
+        if (( $# > 1 )); then
+            echo "Usage: $0 [build-core|test-host|update-upstream|clean|editor]" >&2
+            exit 2
+        fi
+        container --network none "$image" bash -lc '
+            export PATH="/opt/devkitpro/devkitARM/bin:/opt/devkitpro/tools/bin:$PATH"
+            cmake -S . -B build/3ds -G Ninja \
+                -DCMAKE_TOOLCHAIN_FILE=/opt/devkitpro/cmake/3DS.cmake \
+                -DRD_SOFT_EXT80=ON
+            cmake --build build/3ds --target rd_core -j"$(nproc)"
+        '
+        ;;
+    test-host)
+        if (( $# > 1 )); then
+            echo "Usage: $0 [build-core|test-host|update-upstream|clean|editor]" >&2
+            exit 2
+        fi
+        cmake -S "$project_dir/upstream/port" -B "$project_dir/build/host" -G Ninja \
+            -DRD_SOFT_EXT80=ON \
+            -DRD_FORCE_PORTABLE_U128=1
+        cmake --build "$project_dir/build/host" -j"$(nproc)"
+        if [[ -d "$project_dir/upstream/build/port-assets/data" ]]; then
+            ctest --test-dir "$project_dir/build/host" --output-on-failure
+        else
+            echo "Note: upstream/build/port-assets/data not found; skipping asset-dependent tests."
+            ctest --test-dir "$project_dir/build/host" --output-on-failure -E '^(rd_phase5_tests|rd_camera_tests)$'
+        fi
+        ;;
+    update-upstream)
+        if (( $# > 1 )); then
+            echo "Usage: $0 [build-core|test-host|update-upstream|clean|editor]" >&2
+            exit 2
+        fi
+        if [[ -n "$(git -C "$project_dir/upstream" status --porcelain)" ]]; then
+            echo "upstream/ has uncommitted local changes. Commit/push or stash them before updating." >&2
+            exit 1
+        fi
+        git -C "$project_dir" submodule update --remote upstream
+        ;;
+    clean)
+        if (( $# > 1 )); then
+            echo "Usage: $0 [build-core|test-host|update-upstream|clean|editor]" >&2
+            exit 2
+        fi
+        rm -rf "$project_dir/build"
+        ;;
+    editor)
+        if (( $# != 1 )); then
+            echo "Usage: $0 editor" >&2
+            exit 2
+        fi
+        mkdir -p "$project_dir/.editor-sdk"
+        podman run --rm --network none "$image" \
+            tar -C /opt/devkitpro -cf - devkitARM libctru \
+            | tar -C "$project_dir/.editor-sdk" -xf -
+        echo "VS Code compiler and headers are ready."
+        ;;
+    *)
+        echo "Usage: $0 [build-core|test-host|update-upstream|clean|editor]" >&2
+        exit 2
+        ;;
+esac

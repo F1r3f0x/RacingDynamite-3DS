@@ -1,0 +1,76 @@
+# Racing Dynamite 3DS
+
+Nintendo 3DS port of *Ignition* (1997), built on top of the unmodified OS-free C++20 `rd_core` engine from [F1r3f0x/RacingDynamite](https://github.com/F1r3f0x/RacingDynamite) via the `upstream/` Git submodule. Targets both **Old 3DS / 2DS** and **New 3DS / New 2DS XL** (automatic 804 MHz + L2 speedup on New 3DS).
+
+Original retail game assets are required and are not included in this repository.
+
+See [docs/roadmap.md](docs/roadmap.md) for current phase status and exit criteria, and [docs/architecture.md](docs/architecture.md) for the full design, HAL mapping, and dual-screen plan.
+
+## Building on Linux
+
+### Prerequisites
+
+- **Podman** (runs the cached/pulled `docker.io/devkitpro/devkitarm:20260610` image containing `devkitARM` GCC 16.1.0, `libctru`, `citro3d`, `citro2d`, `libvorbisidec`, CMake, and Ninja).
+- For `./dev test-host`: native host `cmake`, `ninja`, C/C++20 compiler, `python3`, `pkg-config`, `libsndfile`, and `nlohmann_json`.
+
+### Clone
+
+```sh
+git clone --recurse-submodules https://github.com/F1r3f0x/RacingDynamite-3DS.git
+cd RacingDynamite-3DS
+```
+
+### Commands
+
+| Command | Description |
+| :--- | :--- |
+| `./dev build-core` | Cross-compile `rd_core` into `build/3ds/upstream/port/librd_core.a` inside Podman |
+| `./dev test-host` | Build `upstream/port` natively with `-DRD_SOFT_EXT80=ON -DRD_FORCE_PORTABLE_U128=1` and run asset-free CTest suites |
+| `./dev update-upstream` | Pull the latest `master` into the `upstream/` submodule (refuses if dirty) |
+| `./dev editor` | Copy `devkitARM` and `libctru` from the container into `.editor-sdk/` for IDE IntelliSense |
+| `./dev clean` | Remove the `build/` directory |
+
+*(Once Phase 1 adds the `.3dsx` executable target, `./dev build` and `./dev send <3DS_IP>` will build and deploy `RacingDynamite.3dsx` via `3dslink`.)*
+
+## SD Card Layout & Testing
+
+Copy retail game data (and optional music) onto the SD card alongside the Homebrew Launcher executable:
+
+```text
+sdmc:/3ds/RacingDynamite/
+├── RacingDynamite.3dsx   # Built in Phase 1
+├── data/                 # Retail Ignition data files (same as Linux build/port-assets/data/)
+├── music/                # Optional track02.ogg .. track08.ogg (or .wav)
+└── profile/              # IGN_WIN.BTZ + GHOSTS/*.GST (binary compatible with Linux/Windows)
+```
+
+- **Audio**: Requires `sdmc:/3ds/dspfirm.cdc` for `ndsp` sound output; the app falls back to silent mode if absent.
+- **Testing targets**: Both real 3DS hardware (SD card or Homebrew Launcher network loader via `3dslink`) and Linux emulators (**Azahar** / **Citra**).
+
+## Planned Controls
+
+Default profile uses Ignition's analog **Joystick Mode 1** so menus, triggers, and driving work out of the box:
+
+| 3DS Input | Racing | Menus / Pause / Results |
+| :--- | :--- | :--- |
+| **Circle Pad** | Analog steering (15% deadzone) | Navigate menus |
+| **D-Pad** | Digital steering | Navigate menus |
+| **`A` / `R`** | Accelerate | Confirm / localized `Yes` (`A`) |
+| **`B` / `L`** | Brake / Reverse | Back / `No` (`B`) |
+| **`Y`** | Turbo boost & horn | — |
+| **`X`** | Rear view | — |
+| **`START`** | Pause / Resume | Skip intro / Cancel / Back (`Esc`) |
+| **`SELECT`** | Cycle camera / toggle debug overlay | Cycle results camera (`Tab`) / debug overlay |
+
+## Documentation
+
+- [3DS Port Roadmap & Status](docs/roadmap.md)
+- [3DS Port Architecture](docs/architecture.md)
+- [Module Intent (`src/md`)](src/md/README.md)
+- [Upstream README](upstream/README.md)
+- [Upstream `SoftExt80` Design](upstream/docs/soft_ext80.md)
+- [Upstream Portable C++20 Plan](upstream/docs/portable_cpp_plan.md)
+
+## License & Attribution
+
+See [LICENSE](LICENSE) and [AUTHORS](AUTHORS). All original game assets and trademarks belong to their respective owners.

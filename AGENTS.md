@@ -1,11 +1,12 @@
 # Working on Racing Dynamite 3DS
 
-## Current State
-- **Windows C89 oracle (`decomp/`)**: Complete — all **803/803** reconstructed game functions are pure C compiled with pinned VC4.2 `/TC` and qualified under `behavior-v2`.
-- **Native Linux `x86_64` port (`port/`)**: Phases 7 and 8 complete (**803 functions: 498 verified, 254 partial, 51 missing**, zero live-reachable missing; see `docs/linux_inventory.md`). Portable software 80-bit math (`SoftExt80`, see `docs/soft_ext80.md`) is verified on `x86_64` and ready for future ARM64 (Phase 9).
+## Intent
+This project follows https://srcmd.org, with the Markdown in `src/md`.
+Read [src/md/README.md](src/md/README.md) first before working on 3DS code under `src/`. Update the relevant `src/md/` file (and the `## File Index` in `src/md/README.md` when adding or removing files) alongside code when intent, design decisions, or subtleties change.
 
 ## Rules
-- **Windows C89 oracle (`decomp/`, `tracking/`)**: Never alter frozen tracking baselines or weaken verification. Any edit in `decomp/` must preserve calling ABI, struct layout, side effects, and VC4.2 `/TC` qualification under `docs/workflow.md` (`RACING_FORCE_FULL_GATE=1` for full replay). Prune unreferenced scratch proofs with `python tools/port_retention.py --prune`.
-- **Native Linux & ARM64 port (`port/`)**: Keep `port/core/` OS-free C++20 (reusing `decomp/src/` via adapters where layouts match), LP64/alignment-safe, and route all 80-bit extended-precision math through `rd/core/math/x87_trig.h` (`rd_ext80_t`, `RD_EXT80`, `rd_x87_*`) so `-DRD_SOFT_EXT80=ON` stays zero-x87.
-- **Verification**: Wrap builds and tests with `../run-build-scratch.py`. Verify changes with CTest (`18/18`) and relevant `port/tests/replay_*.py` scripts (see `docs/testing.md`).
-- **Git & Documentation**: Stage explicit files only; keep builds, logs, assets, private tools, and SQLite databases outside Git. When behavior, scope, setup, or commands change, update `docs/` and `README.md` in the same commit. Refer to `python -B tools/linux_inventory.py` and `python tools/port_status.py` for live counts.
+- **Keep `upstream/` untouched**: All 3DS-specific code lives outside `upstream/` (`src/`, root `CMakeLists.txt`, `dev`, `docs/`). Never leave local edits inside `upstream/`; push any needed core portability fixes to `F1r3f0x/RacingDynamite` and pull them with `./dev update-upstream`.
+- **3DS hardware & memory discipline**: Target both **Old 3DS** (268 MHz ARM11, ~64 MB app RAM) and **New 3DS** (804 MHz + L2 cache via `osSetSpeedupEnable(true)`, ~124 MB app RAM). Always heap-allocate `rd::EngineContext` (`std::make_unique`), export `__stacksize__` >= `512 * 1024`, preserve core math/aliasing flags (`-fsigned-char -fwrapv -ffp-contract=off -fno-fast-math -fno-strict-aliasing`), and handle missing `data/` or `dspfirm.cdc` gracefully without crashing.
+- **Build & Verification**: Run 3DS builds through `./dev` using Podman (`docker.io/devkitpro/devkitarm:20260610`) and `./dev test-host` for host CTest verification. Test 3DS changes on real hardware (`3dslink` / SD card) or Azahar/Citra as appropriate.
+- **Git Hygiene**: Stage explicit files only; keep `build/`, `.editor-sdk/`, `*.3dsx`, `*.elf`, `*.smdh`, `*.map`, logs, and retail game assets outside Git.
+- **Docs & Roadmap Maintenance**: Follow [docs/architecture.md](docs/architecture.md) for design decisions. Whenever phases progress or architecture, commands, controls, or project scope change, update `docs/` (including [docs/architecture.md](docs/architecture.md)), [docs/roadmap.md](docs/roadmap.md), and [README.md](README.md) in the same commit.

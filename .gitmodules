@@ -1,0 +1,4 @@
+[submodule "upstream"]
+	path = upstream
+	url = https://github.com/F1r3f0x/RacingDynamite.git
+	branch = master

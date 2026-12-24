@@ -1,0 +1,96 @@
+# Racing Dynamite 3DS — Architecture & Roadmap
+
+This document defines how **Racing Dynamite 3DS** mirrors the Linux port (`upstream/port/apps/racing_dynamite` + `upstream/port/backends/sdl3`) while keeping `upstream/port/core` completely untouched.
+
+---
+
+## 1. Design Principles
+
+1. **Zero forks in `upstream/`**: `upstream/` is a clean Git submodule tracking `https://github.com/F1r3f0x/RacingDynamite.git` (`master`). All 3DS code lives outside `upstream/`. Any needed core portability fixes are upstreamed first and pulled via `./dev update-upstream`.
+2. **Exact core reuse**: Drive `rd::Engine` directly through its inverted, frame-stepped lifecycle (`init()`, `tick()`, `mix_audio()`, `shutdown()`) and six pure HAL interfaces (`EngineContext::services`).
+3. **Dual-generation hardware support**: Support both **Old 3DS / 2DS** (268 MHz ARM11, ~64 MB app RAM) and **New 3DS / New 2DS XL** (804 MHz + L2 cache via `osSetSpeedupEnable(true)`, ~124 MB app RAM).
+4. **Original renderer first, GPU upgrade path later**: Start with the exact Original software renderer presented via a `citro3d` textured quad on the top screen. Keep the door open for an optional PICA200 hardware 3D race renderer in Phase 3 using the same `on_viewport` / `LisaSystem` inspection hooks used by Linux Enhanced Edition.
+5. **Cross-platform save compatibility**: Read and write standard `IGN_WIN.BTZ` and `GHOSTS/*.GST` files via `rd::formats` so profiles remain 1:1 compatible with Linux and Windows.
+
+---
+
+## 2. Planned Repository Layout
+
+```text
+RacingDynamite-3DS/
+├── upstream/                       # Unmodified F1r3f0x/RacingDynamite submodule
+├── CMakeLists.txt                  # add_subdirectory(upstream/port) + 3DS targets (.elf/.smdh/.3dsx)
+├── dev                             # Podman devkitARM build, host test, send, update-upstream
+├── docs/
+│   └── architecture.md             # This document
+└── src/
+    ├── md/                         # Module intent per https://srcmd.org/ (entry: src/md/README.md)
+    ├── backend/                    # 3DS HAL backend (mirrors upstream/port/backends/sdl3)
+    │   ├── ctr_backend.hpp/.cpp    # IClock, IVideoOutput, IInputSource, IAudioOutput
+    │   ├── ctr_vfs.hpp/.cpp        # IFileSystem (SDMC FAT32, '\' -> '/', save files)
+    │   ├── ctr_cd_audio.hpp/.cpp   # ICdAudio (OGG/WAV streaming via libvorbisidec)
+    │   ├── ctr_video_c3d.hpp/.cpp  # Top-screen citro3d indexed-to-RGBA presenter
+    │   └── ctr_profile.hpp/.cpp    # IGN_WIN.BTZ + GHOSTS/*.GST save/load
+    └── app/                        # 3DS entry point (mirrors upstream/port/apps/racing_dynamite)
+        └── main.cpp                # Startup checks, heap EngineContext, main loop, aptMainLoop()
+```
+
+---
+
+## 3. Core HAL Mapping
+
+| Core HAL Interface | Linux Port (`sdl3` + `headless`) | Nintendo 3DS Port (`libctru` + `citro3d`) |
+| :--- | :--- | :--- |
+| **`hal::IClock`** | `SDL_GetPerformanceCounter()` + `RdGameClock` | `svcGetSystemTick()` (`SYSCLOCK_ARM11` = 268.11 MHz) wrapped with `RdGameClock`. |
+| **`hal::IVideoOutput`** | `SDL_Renderer` uploading `320×200` / `640×480` indexed + `Palette256` | **`citro3d` (PICA200)** on top screen (`400×240`): convert 8-bit indexed frame + `Palette256` into a double-buffered linear `RGBA5551`/`RGB565` texture (`512×256` / `1024×512`), transfer via `C3D_SyncDisplayTransfer` / `GX_DisplayTransfer`, draw one aspect-preserving quad. |
+| **`hal::IInputSource`** | `SDL_Gamepad` + keyboard + `GamepadUiHints` | `hidScanInput()` + `hidCircleRead()` mirroring `GamepadUiHints` (`confirm_prompt`, `results_advance`, `confirm_yes_scan`). |
+| **`hal::IAudioOutput`** | `SDL_AudioStream` pulled in `fill_audio(engine)` | **`ndsp`** ring of 3–4 `linearAlloc` `ndspWaveBuf` stereo S16 buffers (`DSP_FlushDataCache` before `ndspChnWaveBufAdd`), `22050 Hz` or `44100 Hz` queried via `sample_rate()`. Falls back silently (`audio_device_failed = true`) when `sdmc:/3ds/dspfirm.cdc` is missing. |
+| **`hal::ICdAudio`** | `TocCdAudio` (`libsndfile` + `nlohmann_json`) | **`CtrCdAudio`**: streams `track02..08.ogg` (integer-only `libvorbisidec`/Tremor) or `.wav` from `sdmc:/3ds/RacingDynamite/music/`, synthesizing the CD TOC automatically. |
+| **`hal::IFileSystem`** | `PosixCaseInsensitiveVfs` | **`CtrVfs`**: SDMC FAT32 (case-insensitive), normalizes `\` -> `/`, reads from `sdmc:/3ds/RacingDynamite/data/`, writes user data to `sdmc:/3ds/RacingDynamite/profile/`. Small directory cache reduces repeated SD `stat()` calls. |
+| **`hal::INetworkTransport`** | `TcpTransport` | **`hal::NullNetworkTransport`** initially (already in `rd_core`). Optional `soc:` TCP backend later for Wi-Fi LAN play compatible with Linux. |
+
+---
+
+## 4. Dual-Screen & Rendering Design
+
+- **Top Screen (`400×240`)**: Game output from `rd::Engine`. Default fresh 3DS profiles to `resolution_mode = 0` (`320×200`) to match the screen and keep software rasterization fast (`640×480` remains supported via `citro3d` downscaling).
+- **Bottom Screen (`320×240`)**:
+  - **Phase 1–2**: `consoleInit(GFX_BOTTOM, ...)` live diagnostics — FPS, tick/render ms, free heap & linear RAM, current game state/track, and clear setup messages if `data/` or `dspfirm.cdc` is missing.
+  - **Phase 3**: `citro2d` touch companion panel (aspect/filter toggles, audio/music controls, telemetry/HUD info) plus native `swkbd` applet for player-name entry.
+- **Optional PICA200 3D path (Phase 3)**: If software rasterization (`lisa3d`) misses frame-rate targets on Old 3DS or New 3DS, intercept completed race scenes via `Engine::on_viewport` and submit geometry to `citro3d` without modifying `rd_core`.
+
+---
+
+## 5. Controls & `GamepadUiHints`
+
+Mirror the `GamepadUiHints` state machine from `upstream/port/backends/sdl3/sdl_backend.cpp` so confirmation prompts (`Y`/`N` localized per language: EN=`21`, DE/SE=`36`, ES/IT=`31`, FR=`24`) and Championship results advancement (`Enter`=`28`) work cleanly with zero core changes. Fresh profiles default to **Joystick Mode 1**.
+
+| 3DS Input | Racing | Menus / Pause / Results |
+| :--- | :--- | :--- |
+| **Circle Pad** | Analog steering (15% deadzone) | Navigate menus |
+| **D-Pad** | Digital steering | Navigate menus |
+| **`A` / `R`** | Accelerate | Confirm / localized `Yes` (`A`) |
+| **`B` / `L`** | Brake / Reverse | Back / `No` (`B`) |
+| **`Y`** | Turbo boost & horn | — |
+| **`X`** | Rear view | — |
+| **`START`** | Pause / Resume | Skip intro / Cancel / Back (`Esc`=`1`) |
+| **`SELECT`** | Cycle camera / toggle debug overlay | Cycle results camera (`Tab`=`15`) / debug overlay |
+
+---
+
+## 6. 3DS Hardware Constraints & Mitigations
+
+| Constraint | Mitigation |
+| :--- | :--- |
+| **Small default main stack (~32 KB)** | Export `u32 __stacksize__ = 512 * 1024;` and heap-allocate `std::make_unique<rd::EngineContext>()`. |
+| **Old 3DS (268 MHz / 64 MB) vs New 3DS (804 MHz / 124 MB)** | Call `osSetSpeedupEnable(true)` at startup (no-op on Old 3DS). Default to `320×200` and profile memory usage against the Old 3DS budget. |
+| **No `unsigned __int128` on ARM32** | Handled upstream in `ext80.cpp` (64-bit-limb `u128` fallback, verified bit-exact via `rd_ext80_tests` with `-DRD_FORCE_PORTABLE_U128=1`). |
+| **No Linux `O_PATH` / `unlinkat` / `mkstemp` on newlib** | `CtrProfile` uses standard `std::fopen`, temp file write, `std::rename`, and `std::remove`. |
+| **Missing `dspfirm.cdc` or `data/`** | Print clear diagnostics on the bottom console and exit cleanly (for missing `data/`) or continue silently (for missing `dspfirm.cdc`). |
+| **Compiler flags** | Keep `rd_core`'s semantic flags (`-fsigned-char -fwrapv -ffp-contract=off -fno-fast-math -fno-strict-aliasing`) intact across the 3DS build. |
+
+---
+
+## 7. Status & Roadmap
+
+See [roadmap.md](roadmap.md) for the current upstream commit, phase status, and exit criteria.

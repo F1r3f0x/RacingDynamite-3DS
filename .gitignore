@@ -66,8 +66,14 @@ docs/extracted_bitmaps/
 /port/out/
 /bin/
 /obj/
+/.editor-sdk/
+/.cache/
 compile_commands.json
 *.o
+*.3dsx
+*.elf
+*.smdh
+*.map
 CMakeCache.txt
 CMakeFiles/
 cmake_install.cmake
