@@ -23,6 +23,8 @@ RacingDynamite-3DS/
 ├── dev                             # Podman devkitARM build, host test, send, update-upstream
 ├── docs/
 │   └── architecture.md             # This document
+├── tools/
+│   └── prepare_assets.py           # Extracts & validates GOG/ISO/data assets + music for 3DS/Azahar
 └── src/
     ├── md/                         # Module intent per https://srcmd.org/ (entry: src/md/README.md)
     ├── backend/                    # 3DS HAL backend (mirrors upstream/port/backends/sdl3)

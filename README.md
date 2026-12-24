@@ -26,6 +26,7 @@ cd RacingDynamite-3DS
 | :--- | :--- |
 | `./dev build-core` | Cross-compile `rd_core` into `build/3ds/upstream/port/librd_core.a` inside Podman |
 | `./dev test-host` | Build `upstream/port` natively with `-DRD_SOFT_EXT80=ON -DRD_FORCE_PORTABLE_U128=1` and run asset-free CTest suites |
+| `./dev prepare-assets <SRC> [--azahar \| --out DIR]` | Extract and validate retail Ignition `data/` and `music/` from a GOG install, `game.gog`/ISO, or `data/` folder |
 | `./dev update-upstream` | Pull the latest `master` into the `upstream/` submodule (refuses if dirty) |
 | `./dev editor` | Copy `devkitARM` and `libctru` from the container into `.editor-sdk/` for IDE IntelliSense |
 | `./dev clean` | Remove the `build/` directory |
@@ -34,7 +35,17 @@ cd RacingDynamite-3DS
 
 ## SD Card Layout & Testing
 
-Copy retail game data (and optional music) onto the SD card alongside the Homebrew Launcher executable:
+Use `./dev prepare-assets` to extract and validate retail game data (and OGG/WAV music tracks) from a GOG install folder, `game.gog`/ISO image, or existing `data/` folder:
+
+```sh
+# Populate Azahar's configured virtual SD card automatically
+./dev prepare-assets "/path/to/GOG/Ignition" --azahar
+
+# Or target a mounted 3DS SD card (or staging directory)
+./dev prepare-assets "/path/to/GOG/Ignition" --out /run/media/$USER/3DS/3ds/RacingDynamite
+```
+
+Target directory layout:
 
 ```text
 sdmc:/3ds/RacingDynamite/

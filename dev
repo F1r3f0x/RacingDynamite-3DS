@@ -11,7 +11,7 @@ container() {
 case "${1:-build-core}" in
     build-core|build)
         if (( $# > 1 )); then
-            echo "Usage: $0 [build-core|test-host|update-upstream|clean|editor]" >&2
+            echo "Usage: $0 [build-core|test-host|prepare-assets|update-upstream|clean|editor]" >&2
             exit 2
         fi
         container --network none "$image" bash -lc '
@@ -24,7 +24,7 @@ case "${1:-build-core}" in
         ;;
     test-host)
         if (( $# > 1 )); then
-            echo "Usage: $0 [build-core|test-host|update-upstream|clean|editor]" >&2
+            echo "Usage: $0 [build-core|test-host|prepare-assets|update-upstream|clean|editor]" >&2
             exit 2
         fi
         cmake -S "$project_dir/upstream/port" -B "$project_dir/build/host" -G Ninja \
@@ -38,9 +38,13 @@ case "${1:-build-core}" in
             ctest --test-dir "$project_dir/build/host" --output-on-failure -E '^(rd_phase5_tests|rd_camera_tests)$'
         fi
         ;;
+    prepare-assets)
+        shift
+        python3 "$project_dir/tools/prepare_assets.py" "$@"
+        ;;
     update-upstream)
         if (( $# > 1 )); then
-            echo "Usage: $0 [build-core|test-host|update-upstream|clean|editor]" >&2
+            echo "Usage: $0 [build-core|test-host|prepare-assets|update-upstream|clean|editor]" >&2
             exit 2
         fi
         if [[ -n "$(git -C "$project_dir/upstream" status --porcelain)" ]]; then
@@ -51,7 +55,7 @@ case "${1:-build-core}" in
         ;;
     clean)
         if (( $# > 1 )); then
-            echo "Usage: $0 [build-core|test-host|update-upstream|clean|editor]" >&2
+            echo "Usage: $0 [build-core|test-host|prepare-assets|update-upstream|clean|editor]" >&2
             exit 2
         fi
         rm -rf "$project_dir/build"
@@ -68,7 +72,7 @@ case "${1:-build-core}" in
         echo "VS Code compiler and headers are ready."
         ;;
     *)
-        echo "Usage: $0 [build-core|test-host|update-upstream|clean|editor]" >&2
+        echo "Usage: $0 [build-core|test-host|prepare-assets|update-upstream|clean|editor]" >&2
         exit 2
         ;;
 esac
