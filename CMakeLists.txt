@@ -5,4 +5,34 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+if(NINTENDO_3DS)
+    set(RD_SOFT_EXT80 OFF CACHE BOOL "Use portable software IEEE-754 binary80 extended precision")
+endif()
+
 add_subdirectory(upstream/port)
+
+if(NINTENDO_3DS)
+    if(NOT RD_SOFT_EXT80)
+        target_compile_definitions(rd_core PUBLIC RD_USE_SOFT_EXT80=0)
+    endif()
+
+    add_executable(RacingDynamite
+        src/app/autotest.cpp
+        src/app/main.cpp
+        src/backend/ctr_backend.cpp
+        src/backend/ctr_vfs.cpp
+        src/backend/ctr_video_c3d.cpp
+    )
+    target_include_directories(RacingDynamite PRIVATE src)
+    target_link_libraries(RacingDynamite PRIVATE rd_core citro2d citro3d ctru m)
+
+    ctr_generate_smdh(
+        OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/RacingDynamite.smdh"
+        NAME "Racing Dynamite"
+        DESCRIPTION "Ignition (1997) port for Nintendo 3DS"
+        AUTHOR "F1r3f0x"
+    )
+    ctr_create_3dsx(RacingDynamite
+        SMDH "${CMAKE_CURRENT_BINARY_DIR}/RacingDynamite.smdh"
+    )
+endif()

@@ -24,14 +24,16 @@ cd RacingDynamite-3DS
 
 | Command | Description |
 | :--- | :--- |
-| `./dev build-core` | Cross-compile `rd_core` into `build/3ds/upstream/port/librd_core.a` inside Podman |
+| `./dev build` | Cross-compile `build/3ds/RacingDynamite.3dsx` (`.elf` + `.smdh` + `.3dsx`) inside Podman |
+| `./dev build-core` | Cross-compile only `rd_core` into `build/3ds/upstream/port/librd_core.a` inside Podman |
+| `./dev emu` | Build `RacingDynamite.3dsx` and launch it in Azahar (`~/Applications/azahar.AppImage`, override via `AZAHAR_BIN`) |
+| `./dev send <3DS_IP>` | Build `RacingDynamite.3dsx` and send it over Wi-Fi via `3dslink` |
+| `./dev test-3ds` | Build `RacingDynamite.3dsx` and run the automated Azahar smoke/regression test (saves `build/test-3ds/{report.json,*.png}`) |
 | `./dev test-host` | Build `upstream/port` natively with `-DRD_SOFT_EXT80=ON -DRD_FORCE_PORTABLE_U128=1` and run asset-free CTest suites |
 | `./dev prepare-assets <SRC> [--azahar \| --out DIR]` | Extract and validate retail Ignition `data/` and `music/` from a GOG install, `game.gog`/ISO, or `data/` folder |
 | `./dev update-upstream` | Pull the latest `master` into the `upstream/` submodule (refuses if dirty) |
 | `./dev editor` | Copy `devkitARM` and `libctru` from the container into `.editor-sdk/` for IDE IntelliSense |
 | `./dev clean` | Remove the `build/` directory |
-
-*(Once Phase 1 adds the `.3dsx` executable target, `./dev build` and `./dev send <3DS_IP>` will build and deploy `RacingDynamite.3dsx` via `3dslink`.)*
 
 ## SD Card Layout & Testing
 

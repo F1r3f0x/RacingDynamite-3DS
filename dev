@@ -3,28 +3,77 @@ set -euo pipefail
 
 project_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 image=docker.io/devkitpro/devkitarm:20260610
+usage="Usage: $0 [build|build-core|emu|send 3DS_IP|test-3ds|test-host|prepare-assets ...|update-upstream|clean|editor]"
 
 container() {
     podman run --rm --volume "$project_dir:/workspace" --workdir /workspace "$@"
 }
 
-case "${1:-build-core}" in
-    build-core|build)
+configure_3ds() {
+    container --network none "$image" bash -lc '
+        export PATH="/opt/devkitpro/devkitARM/bin:/opt/devkitpro/tools/bin:$PATH"
+        cmake -S . -B build/3ds -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE=/opt/devkitpro/cmake/3DS.cmake \
+            -DRD_SOFT_EXT80=OFF
+    '
+}
+
+case "${1:-build}" in
+    build)
         if (( $# > 1 )); then
-            echo "Usage: $0 [build-core|test-host|prepare-assets|update-upstream|clean|editor]" >&2
+            echo "$usage" >&2
             exit 2
         fi
         container --network none "$image" bash -lc '
             export PATH="/opt/devkitpro/devkitARM/bin:/opt/devkitpro/tools/bin:$PATH"
             cmake -S . -B build/3ds -G Ninja \
                 -DCMAKE_TOOLCHAIN_FILE=/opt/devkitpro/cmake/3DS.cmake \
-                -DRD_SOFT_EXT80=ON
+                -DRD_SOFT_EXT80=OFF
+            cmake --build build/3ds --target RacingDynamite_3dsx -j"$(nproc)"
+        '
+        ;;
+    build-core)
+        if (( $# > 1 )); then
+            echo "$usage" >&2
+            exit 2
+        fi
+        container --network none "$image" bash -lc '
+            export PATH="/opt/devkitpro/devkitARM/bin:/opt/devkitpro/tools/bin:$PATH"
+            cmake -S . -B build/3ds -G Ninja \
+                -DCMAKE_TOOLCHAIN_FILE=/opt/devkitpro/cmake/3DS.cmake \
+                -DRD_SOFT_EXT80=OFF
             cmake --build build/3ds --target rd_core -j"$(nproc)"
         '
         ;;
+    emu)
+        if (( $# > 1 )); then
+            echo "$usage" >&2
+            exit 2
+        fi
+        "$project_dir/dev" build
+        azahar="${AZAHAR_BIN:-$HOME/Applications/azahar.AppImage}"
+        if [[ ! -x "$azahar" ]]; then
+            echo "Azahar binary not found or not executable: $azahar (set AZAHAR_BIN to override)" >&2
+            exit 1
+        fi
+        exec "$azahar" "$project_dir/build/3ds/RacingDynamite.3dsx"
+        ;;
+    send)
+        if (( $# != 2 )) || [[ -z "$2" ]]; then
+            echo "Usage: $0 send 3DS_IP" >&2
+            exit 2
+        fi
+        "$project_dir/dev" build
+        container --network host "$image" /opt/devkitpro/tools/bin/3dslink -a "$2" build/3ds/RacingDynamite.3dsx
+        ;;
+    test-3ds)
+        shift
+        "$project_dir/dev" build
+        python3 "$project_dir/tools/test_3ds.py" "$@"
+        ;;
     test-host)
         if (( $# > 1 )); then
-            echo "Usage: $0 [build-core|test-host|prepare-assets|update-upstream|clean|editor]" >&2
+            echo "$usage" >&2
             exit 2
         fi
         cmake -S "$project_dir/upstream/port" -B "$project_dir/build/host" -G Ninja \
@@ -44,7 +93,7 @@ case "${1:-build-core}" in
         ;;
     update-upstream)
         if (( $# > 1 )); then
-            echo "Usage: $0 [build-core|test-host|prepare-assets|update-upstream|clean|editor]" >&2
+            echo "$usage" >&2
             exit 2
         fi
         if [[ -n "$(git -C "$project_dir/upstream" status --porcelain)" ]]; then
@@ -55,7 +104,7 @@ case "${1:-build-core}" in
         ;;
     clean)
         if (( $# > 1 )); then
-            echo "Usage: $0 [build-core|test-host|prepare-assets|update-upstream|clean|editor]" >&2
+            echo "$usage" >&2
             exit 2
         fi
         rm -rf "$project_dir/build"
@@ -72,7 +121,7 @@ case "${1:-build-core}" in
         echo "VS Code compiler and headers are ready."
         ;;
     *)
-        echo "Usage: $0 [build-core|test-host|prepare-assets|update-upstream|clean|editor]" >&2
+        echo "$usage" >&2
         exit 2
         ;;
 esac

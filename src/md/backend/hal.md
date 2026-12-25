@@ -3,7 +3,8 @@
 Covers the non-video HAL implementations in `src/backend/`.
 
 ## Clock (`IClock`)
-- Use `svcGetSystemTick()` (`SYSCLOCK_ARM11` = 268.11 MHz) wrapped with `RdGameClock` so race timers match the Linux millisecond cadence.
+- Use `svcGetSystemTick()` (`SYSCLOCK_ARM11` = 268.11 MHz).
+- Advance `monotonic_ms()` once per frame via `begin_frame(50)` clamping each step to at most `50 ms` so track loads or slow Old 3DS frames never trigger a physics catch-up spiral in `rd_race_ticks`. Keep `monotonic_ns()` and `real_ms()` unclamped for FPS and profiling.
 
 ## VFS (`IFileSystem`)
 - SDMC FAT32 is already case-insensitive. Still normalize `\` to `/` for DOS-style paths from `rd_core`.
@@ -11,9 +12,11 @@ Covers the non-video HAL implementations in `src/backend/`.
 - Cache directory listings in memory during loads. Repeated SD card `stat()` calls slow track loading noticeably on real hardware.
 
 ## Input (`IInputSource`)
-- Poll via `hidScanInput()` and `hidCircleRead()`. Apply a 15% Circle Pad deadzone to match Linux.
-- Map digital inputs as: `A`/`R` = gas, `B`/`L` = brake/reverse, `Y` = turbo/horn, `X` = rear view, `START` = pause/Esc (`1`), `SELECT` = results camera (`Tab` = `15`) or debug overlay toggle.
-- Mirror `GamepadUiHints` from `upstream/port/backends/sdl3/sdl_backend.cpp` (`confirm_prompt`, `results_advance`, localized `confirm_yes_scan`). This lets Ignition menus, Y/N prompts, and results screens work without changing `rd_core`.
+- Poll via `hidScanInput()` and `hidCircleRead()`. Apply a 15% Circle Pad deadzone (`24 / 156`) to match Linux.
+- Separate active driving (`in_race && !paused && results_page == 0`) from menus/prompts so `A`/`B` and `D-Pad` do not double-trigger:
+  - **Driving**: `A`/`R`/`ZR` = gas, `B`/`L`/`ZL` = brake/reverse, `Y` = turbo/horn (button bit 0), `X` = rear view (button bit 1), `START` = Esc (`1`), `SELECT` = Tab (`15`).
+  - **Menus / Prompts / Results**: emit DirectInput scancodes (`Up=200`, `Down=208`, `Left=203`, `Right=205`, `Enter=28`, `Esc=1`, `N=49`, localized `confirm_yes_scan`) mirroring Linux `GamepadUiHints`, while zeroing analog throttle/brake/buttons.
+- Hotkeys: `SELECT + L` toggles 4:3/Full aspect, `SELECT + R` toggles Linear/Nearest filter, `L + R + START + SELECT` exits cleanly to Homebrew Launcher.
 
 ## Audio (`IAudioOutput`)
 - Use `ndsp` with a ring of 3–4 `linearAlloc` stereo S16 `ndspWaveBuf` buffers.

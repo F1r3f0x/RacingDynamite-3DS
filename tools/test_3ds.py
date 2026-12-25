@@ -1,0 +1,287 @@
+#!/usr/bin/env python3
+"""Run an automated end-to-end 3DS smoke/regression test in Azahar."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = SCRIPT_DIR.parent
+sys.path.insert(0, str(SCRIPT_DIR))
+
+from prepare_assets import resolve_azahar_sdmc  # noqa: E402
+
+
+def inspect_ppm(ppm_path: Path) -> dict[str, float | int]:
+    data = ppm_path.read_bytes()
+    header_end = 0
+    tokens: list[bytes] = []
+    i = 0
+    n = len(data)
+    while len(tokens) < 4 and i < n:
+        while i < n and data[i] in b" \t\r\n":
+            i += 1
+        if i < n and data[i : i + 1] == b"#":
+            while i < n and data[i : i + 1] != b"\n":
+                i += 1
+            continue
+        start = i
+        while i < n and data[i] not in b" \t\r\n":
+            i += 1
+        if i > start:
+            tokens.append(data[start:i])
+        header_end = i + 1
+    if len(tokens) < 4 or tokens[0] != b"P6":
+        raise ValueError(f"Invalid PPM header in {ppm_path}")
+    width = int(tokens[1])
+    height = int(tokens[2])
+    pixels = data[header_end : header_end + width * height * 3]
+    if len(pixels) != width * height * 3:
+        raise ValueError(f"Truncated PPM pixel payload in {ppm_path}")
+
+    total_lum = 0
+    colors: set[int] = set()
+    step = max(1, (width * height) // 4000)
+    samples = 0
+    for idx in range(0, len(pixels), step * 3):
+        r, g, b = pixels[idx], pixels[idx + 1], pixels[idx + 2]
+        total_lum += r + g + b
+        colors.add((r << 16) | (g << 8) | b)
+        samples += 1
+    mean_rgb = (total_lum / (samples * 3.0)) if samples else 0.0
+    return {
+        "width": width,
+        "height": height,
+        "mean_rgb": round(mean_rgb, 2),
+        "unique_colors": len(colors),
+    }
+
+
+def convert_ppm_to_png(ppm_path: Path, png_path: Path) -> bool:
+    if shutil.which("magick"):
+        res = subprocess.run(
+            ["magick", str(ppm_path), str(png_path)],
+            capture_output=True,
+            check=False,
+        )
+        if res.returncode == 0 and png_path.is_file():
+            return True
+    if shutil.which("convert"):
+        res = subprocess.run(
+            ["convert", str(ppm_path), str(png_path)],
+            capture_output=True,
+            check=False,
+        )
+        if res.returncode == 0 and png_path.is_file():
+            return True
+    if shutil.which("ffmpeg"):
+        res = subprocess.run(
+            ["ffmpeg", "-y", "-loglevel", "error", "-i", str(ppm_path), str(png_path)],
+            capture_output=True,
+            check=False,
+        )
+        if res.returncode == 0 and png_path.is_file():
+            return True
+    return False
+
+
+def stop_process(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--rom",
+        type=Path,
+        default=PROJECT_ROOT / "build/3ds/RacingDynamite.3dsx",
+        help="Path to RacingDynamite.3dsx",
+    )
+    parser.add_argument(
+        "--race-ticks",
+        type=int,
+        default=60,
+        help="Number of race ticks to drive before pausing (default: 60)",
+    )
+    parser.add_argument(
+        "--max-ticks",
+        type=int,
+        default=2000,
+        help="Hard tick ceiling inside 3DS autotest (default: 2000)",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=120,
+        help="Wall-clock timeout in seconds waiting for Azahar report (default: 120)",
+    )
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=PROJECT_ROOT / "build/test-3ds",
+        help="Local output directory for report.json and PNG screenshots",
+    )
+    args = parser.parse_args(argv)
+
+    rom = args.rom.resolve()
+    if not rom.is_file():
+        print(f"Error: 3DSX not found: {rom} (run ./dev build first)", file=sys.stderr)
+        return 1
+
+    azahar = Path(os.environ.get("AZAHAR_BIN", Path.home() / "Applications/azahar.AppImage"))
+    if not azahar.is_file():
+        print(f"Error: Azahar binary not found: {azahar}", file=sys.stderr)
+        return 1
+
+    sdmc = resolve_azahar_sdmc()
+    app_dir = sdmc / "3ds/RacingDynamite"
+    data_dir = app_dir / "data"
+    if not (data_dir / "MENUBKG.DAT").is_file() and not any(
+        p.name.lower() == "menubkg.dat" for p in data_dir.iterdir()
+    ) if data_dir.is_dir() else True:
+        print(
+            f"Error: Ignition data not found in {data_dir}. Run ./dev prepare-assets <GOG_DIR> --azahar",
+            file=sys.stderr,
+        )
+        return 1
+
+    cfg_path = app_dir / "autotest.cfg"
+    sd_out = app_dir / "autotest"
+    report_sd = sd_out / "report.json"
+
+    if sd_out.exists():
+        shutil.rmtree(sd_out)
+    sd_out.mkdir(parents=True, exist_ok=True)
+
+    cfg_path.write_text(
+        f"race_ticks={args.race_ticks}\n"
+        f"max_ticks={args.max_ticks}\n"
+        f"capture=1\n"
+        f"out_dir=sdmc:/3ds/RacingDynamite/autotest\n",
+        encoding="utf-8",
+    )
+
+    print(f"Launching Azahar smoke test: {rom}")
+    print(f"SDMC autotest dir: {sd_out}")
+
+    proc = subprocess.Popen(
+        [str(azahar), "-w", str(rom)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + args.timeout
+        while time.monotonic() < deadline:
+            if report_sd.is_file():
+                # Give the app a brief moment to finish closing cleanly.
+                time.sleep(0.5)
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.25)
+    finally:
+        stop_process(proc)
+        if cfg_path.exists():
+            cfg_path.unlink()
+
+    if not report_sd.is_file():
+        print(
+            f"FAIL: autotest report was not produced within {args.timeout}s ({report_sd}).",
+            file=sys.stderr,
+        )
+        return 1
+
+    report = json.loads(report_sd.read_text(encoding="utf-8"))
+
+    args.out.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(report_sd, args.out / "report.json")
+
+    expected_shots = ["01_lang", "02_intro", "03_menu", "04_race", "05_pause"]
+    shot_stats: dict[str, dict[str, float | int]] = {}
+    failures: list[str] = []
+
+    for stem in expected_shots:
+        ppm = sd_out / f"{stem}.ppm"
+        if not ppm.is_file():
+            failures.append(f"missing screenshot {stem}.ppm")
+            continue
+        stats = inspect_ppm(ppm)
+        shot_stats[stem] = stats
+        png = args.out / f"{stem}.png"
+        convert_ppm_to_png(ppm, png)
+        if stats["mean_rgb"] <= 2.0 or stats["unique_colors"] <= 8:
+            failures.append(
+                f"screenshot {stem} appears blank (mean_rgb={stats['mean_rgb']}, colors={stats['unique_colors']})"
+            )
+
+    if not report.get("boot_ok"):
+        failures.append("boot_ok is false")
+    if not report.get("passed"):
+        failures.append(f"autotest reported passed=false (stage={report.get('stage')}, error={report.get('error')})")
+    if report.get("load_error"):
+        failures.append(f"load_error={report.get('load_error')!r}")
+    if report.get("error"):
+        failures.append(f"error={report.get('error')!r}")
+    if int(report.get("intro_frames", 0)) <= 0:
+        failures.append(f"intro_frames={report.get('intro_frames')} (expected > 0)")
+    if not report.get("menu_reached"):
+        failures.append("menu_reached is false")
+    if not report.get("race_reached"):
+        failures.append("race_reached is false")
+    if int(report.get("race_ticks", 0)) < args.race_ticks:
+        failures.append(f"race_ticks={report.get('race_ticks')} < {args.race_ticks}")
+    if float(report.get("peak_speed", 0.0)) <= 5.0:
+        failures.append(f"peak_speed={report.get('peak_speed')} (expected > 5.0)")
+    if not report.get("pause_reached"):
+        failures.append("pause_reached is false")
+    if int(report.get("presents", 0)) < 20:
+        failures.append(f"presents={report.get('presents')} (expected >= 20)")
+
+    print("\n=== Racing Dynamite 3DS Regression Report ===")
+    print(f"Model:          {'New 3DS' if report.get('is_new_3ds') else 'Old 3DS'}")
+    print(f"Mode:           {report.get('mode_width')}x{report.get('mode_height')}")
+    print(f"Total ticks:    {report.get('total_ticks')} (presents={report.get('presents')})")
+    print(f"Intro frames:   {report.get('intro_frames')}")
+    print(f"Race ticks:     {report.get('race_ticks')} (peak_speed={report.get('peak_speed')})")
+    print(
+        f"Tick ms:        avg={report.get('avg_tick_ms')} max={report.get('max_tick_ms')} "
+        f"(race avg={report.get('race_avg_tick_ms')} max={report.get('race_max_tick_ms')})"
+    )
+    print(
+        f"Race breakdown: Sim={report.get('race_avg_sim_ms')} ms, "
+        f"Rnd={report.get('race_avg_rnd_ms')} ms, GPU={report.get('race_avg_gpu_ms')} ms"
+    )
+    print(f"Min LinRAM:     {report.get('min_linear_free_kib')} KiB free")
+    print(f"Artifacts:      {args.out}")
+    for stem, st in shot_stats.items():
+        print(
+            f"  {stem}.png: {st['width']}x{st['height']} "
+            f"mean_rgb={st['mean_rgb']} colors={st['unique_colors']}"
+        )
+
+    if failures:
+        print("\nRESULT: FAIL", file=sys.stderr)
+        for f in failures:
+            print(f"  - {f}", file=sys.stderr)
+        return 1
+
+    print("\nRESULT: PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

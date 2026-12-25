@@ -1,0 +1,366 @@
+#include "app/autotest.hpp"
+
+#include <3ds.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <sys/stat.h>
+
+namespace rd::ctr {
+namespace {
+
+void ensure_dir(const std::string& dir) {
+    struct stat st{};
+    if (stat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) return;
+    mkdir(dir.c_str(), 0755);
+}
+
+std::string json_escape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 4);
+    for (char ch : s) {
+        if (ch == '"' || ch == '\\') {
+            out.push_back('\\');
+            out.push_back(ch);
+        } else if (static_cast<unsigned char>(ch) >= 0x20) {
+            out.push_back(ch);
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+bool CtrAutoTest::load_if_present(const char* cfg_path) {
+    if (!cfg_path) return false;
+    std::FILE* fp = std::fopen(cfg_path, "rb");
+    if (!fp) return false;
+
+    char line[256]{};
+    while (std::fgets(line, sizeof(line), fp)) {
+        std::string s(line);
+        while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ')) {
+            s.pop_back();
+        }
+        if (s.empty() || s[0] == '#') continue;
+        const std::size_t eq = s.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string key = s.substr(0, eq);
+        const std::string val = s.substr(eq + 1);
+        if (key == "race_ticks") {
+            target_race_ticks_ = std::max(30, std::atoi(val.c_str()));
+        } else if (key == "max_ticks") {
+            max_ticks_ = std::max(200, std::atoi(val.c_str()));
+        } else if (key == "capture") {
+            capture_enabled_ = (val != "0" && val != "false");
+        } else if (key == "out_dir" && !val.empty()) {
+            out_dir_ = val;
+        }
+    }
+    std::fclose(fp);
+
+    ensure_dir(out_dir_);
+    active_ = true;
+    finished_ = false;
+    stage_ = Stage::wait_lang;
+    stage_ticks_ = 0;
+    total_ticks_ = 0;
+    return true;
+}
+
+const char* CtrAutoTest::stage_name() const noexcept {
+    switch (stage_) {
+        case Stage::wait_lang: return "wait_lang";
+        case Stage::intro: return "intro";
+        case Stage::main_menu: return "main_menu";
+        case Stage::select_single_race: return "select_single_race";
+        case Stage::select_car: return "select_car";
+        case Stage::select_track: return "select_track";
+        case Stage::wait_race_load: return "wait_race_load";
+        case Stage::race_drive: return "race_drive";
+        case Stage::pause: return "pause";
+        case Stage::done: return "done";
+    }
+    return "unknown";
+}
+
+void CtrAutoTest::queue_tap(rd::u32 button_mask) noexcept {
+    tap_mask_ = button_mask;
+    tap_phase_ = 1;
+}
+
+void CtrAutoTest::capture_frame(const CtrVideoC3d& video, const char* filename) {
+    if (!capture_enabled_ || !filename) return;
+    const std::string path = out_dir_ + "/" + filename;
+    video.save_last_frame_ppm(path.c_str());
+}
+
+void CtrAutoTest::before_tick(const rd::EngineContext& ctx, CtrInput& input) {
+    if (!active_ || finished_) return;
+
+    rd::u32 held = 0;
+    rd::u32 down = 0;
+
+    if (tap_phase_ == 1) {
+        held = tap_mask_;
+        down = tap_mask_;
+        tap_phase_ = 2;
+    } else if (tap_phase_ == 2) {
+        held = 0;
+        down = 0;
+        tap_mask_ = 0;
+        tap_phase_ = 0;
+    } else {
+        switch (stage_) {
+            case Stage::race_drive:
+                if (ctx.game.in_race && !ctx.platform.race_paused) {
+                    held = KEY_A | KEY_R;
+                }
+                break;
+            default:
+                break;
+        }
+    }
+
+    input.set_scripted_input(true, held, down, 0, 0);
+}
+
+void CtrAutoTest::after_tick(const rd::EngineContext& ctx, const CtrVideoC3d& video,
+                             double tick_ms, double sim_ms, double rnd_ms, double gpu_ms,
+                             rd::u64 linear_free_kib) {
+    if (!active_ || finished_) return;
+
+    ++total_ticks_;
+    ++stage_ticks_;
+    sum_tick_ms_ += tick_ms;
+    max_tick_ms_ = std::max(max_tick_ms_, tick_ms);
+    min_linear_free_kib_ = std::min(min_linear_free_kib_, linear_free_kib);
+
+    if (ctx.intro.elapsed > 0.0 || ctx.intro.started) {
+        intro_frames_ = std::max(intro_frames_, ctx.intro.frame);
+    }
+
+    if (total_ticks_ >= max_ticks_) {
+        error_ = std::string("Autotest timed out in stage ") + stage_name();
+        write_report(ctx, video, false);
+        finished_ = true;
+        return;
+    }
+
+    // Let any active tap finish its release tick before advancing state machine.
+    if (tap_phase_ != 0) return;
+
+    const bool in_intro = (ctx.intro.elapsed > 0.0) || ctx.intro.started;
+
+    switch (stage_) {
+        case Stage::wait_lang:
+            if (video.present_count() > 0 && stage_ticks_ >= 6) {
+                capture_frame(video, "01_lang.ppm");
+                queue_tap(KEY_A);
+                stage_ = Stage::intro;
+                stage_ticks_ = 0;
+            }
+            break;
+
+        case Stage::intro:
+            if (in_intro) {
+                const bool intro_visible = (ctx.intro.clip >= 1 || ctx.intro.frame >= 20) &&
+                                           video.last_frame_has_content();
+                if (intro_visible || stage_ticks_ >= 400) {
+                    capture_frame(video, "02_intro.ppm");
+                    queue_tap(KEY_START);
+                    stage_ = Stage::main_menu;
+                    stage_ticks_ = 0;
+                }
+            } else if (stage_ticks_ >= 30 && ctx.menu.active_page == 23) {
+                // Intro disabled or finished immediately.
+                stage_ = Stage::main_menu;
+                stage_ticks_ = 0;
+            }
+            break;
+
+        case Stage::main_menu:
+            if (in_intro) {
+                if (stage_ticks_ % 10 == 0) queue_tap(KEY_START);
+                break;
+            }
+            if (ctx.menu.active_page == 18) {
+                menu_reached_ = true;
+                stage_ = Stage::select_single_race;
+                stage_ticks_ = 0;
+                break;
+            }
+            if (ctx.menu.active_page == 23) {
+                menu_reached_ = true;
+                if (ctx.menu.control_delay == 0 && ctx.menu.opening_timer == 0.0 && stage_ticks_ >= 20) {
+                    capture_frame(video, "03_menu.ppm");
+                    queue_tap(KEY_A);
+                    stage_ticks_ = 0;
+                }
+            }
+            break;
+
+        case Stage::select_single_race:
+            if (ctx.menu.active_page == 16 || ctx.menu.active_page == 17) {
+                stage_ = Stage::select_car;
+                stage_ticks_ = 0;
+                break;
+            }
+            if (ctx.menu.active_page == 18 && ctx.menu.control_delay == 0) {
+                if (ctx.menu.selected_item != 1) {
+                    queue_tap(KEY_DDOWN);
+                } else {
+                    queue_tap(KEY_A);
+                }
+            }
+            break;
+
+        case Stage::select_car:
+            if (ctx.menu.active_page == 15) {
+                stage_ = Stage::select_track;
+                stage_ticks_ = 0;
+                break;
+            }
+            if ((ctx.menu.active_page == 16 || ctx.menu.active_page == 17) &&
+                ctx.menu.control_delay == 0) {
+                queue_tap(KEY_A);
+            }
+            break;
+
+        case Stage::select_track:
+            if (ctx.game.in_race != 0) {
+                race_reached_ = true;
+                stage_ = Stage::race_drive;
+                stage_ticks_ = 0;
+                break;
+            }
+            if (ctx.menu.active_page == 15 && ctx.menu.control_delay == 0) {
+                if (ctx.menu.selected_item != 0) {
+                    queue_tap(KEY_DUP);
+                } else {
+                    queue_tap(KEY_A);
+                    stage_ = Stage::wait_race_load;
+                    stage_ticks_ = 0;
+                }
+            }
+            break;
+
+        case Stage::wait_race_load:
+            if (ctx.game.in_race != 0) {
+                race_reached_ = true;
+                stage_ = Stage::race_drive;
+                stage_ticks_ = 0;
+            } else if (ctx.menu.active_page == 15 && ctx.menu.control_delay == 0 && stage_ticks_ >= 15) {
+                queue_tap(KEY_A);
+                stage_ticks_ = 0;
+            }
+            break;
+
+        case Stage::race_drive:
+            if (ctx.game.in_race != 0) {
+                race_reached_ = true;
+                ++race_ticks_;
+                race_sum_tick_ms_ += tick_ms;
+                race_max_tick_ms_ = std::max(race_max_tick_ms_, tick_ms);
+                race_sum_sim_ms_ += sim_ms;
+                race_sum_rnd_ms_ += rnd_ms;
+                race_sum_gpu_ms_ += gpu_ms;
+                if (!ctx.world.physics.empty()) {
+                    const double spd = std::abs(ctx.world.physics[0].speed);
+                    peak_speed_ = std::max(peak_speed_, spd);
+                    if (spd > 5.0) ++rolling_ticks_;
+                }
+                const bool ready = (rolling_ticks_ >= 10 && race_ticks_ >= target_race_ticks_) ||
+                                   (race_ticks_ >= std::max(target_race_ticks_ * 2, 400));
+                if (ready) {
+                    if (!race_captured_) {
+                        capture_frame(video, "04_race.ppm");
+                        race_captured_ = true;
+                    }
+                    queue_tap(KEY_START);
+                    stage_ = Stage::pause;
+                    stage_ticks_ = 0;
+                }
+            }
+            break;
+
+        case Stage::pause:
+            if (ctx.platform.race_paused != 0) {
+                pause_reached_ = true;
+                if (stage_ticks_ >= 5) {
+                    capture_frame(video, "05_pause.ppm");
+                    stage_ = Stage::done;
+                    write_report(ctx, video, true);
+                    finished_ = true;
+                }
+            } else if (stage_ticks_ >= 15 && stage_ticks_ % 15 == 0) {
+                queue_tap(KEY_START);
+            }
+            break;
+
+        case Stage::done:
+            finished_ = true;
+            break;
+    }
+}
+
+void CtrAutoTest::write_failure(const rd::EngineContext& ctx, const CtrVideoC3d& video,
+                                const std::string& reason) {
+    if (!active_ || finished_) return;
+    error_ = reason;
+    write_report(ctx, video, false);
+    finished_ = true;
+}
+
+void CtrAutoTest::write_report(const rd::EngineContext& ctx, const CtrVideoC3d& video, bool passed) {
+    ensure_dir(out_dir_);
+    const std::string tmp = out_dir_ + "/report.json.tmp";
+    const std::string dst = out_dir_ + "/report.json";
+
+    const double avg_tick = (total_ticks_ > 0) ? (sum_tick_ms_ / total_ticks_) : 0.0;
+    const double race_avg_tick = (race_ticks_ > 0) ? (race_sum_tick_ms_ / race_ticks_) : 0.0;
+    const double race_avg_sim = (race_ticks_ > 0) ? (race_sum_sim_ms_ / race_ticks_) : 0.0;
+    const double race_avg_rnd = (race_ticks_ > 0) ? (race_sum_rnd_ms_ / race_ticks_) : 0.0;
+    const double race_avg_gpu = (race_ticks_ > 0) ? (race_sum_gpu_ms_ / race_ticks_) : 0.0;
+    const rd::u64 min_lin = (min_linear_free_kib_ == ~rd::u64{0}) ? 0 : min_linear_free_kib_;
+
+    std::FILE* fp = std::fopen(tmp.c_str(), "wb");
+    if (!fp) return;
+
+    std::fprintf(fp, "{\n");
+    std::fprintf(fp, "  \"boot_ok\": true,\n");
+    std::fprintf(fp, "  \"passed\": %s,\n", passed ? "true" : "false");
+    std::fprintf(fp, "  \"is_new_3ds\": %s,\n", is_new_3ds_ ? "true" : "false");
+    std::fprintf(fp, "  \"stage\": \"%s\",\n", stage_name());
+    std::fprintf(fp, "  \"total_ticks\": %d,\n", total_ticks_);
+    std::fprintf(fp, "  \"presents\": %llu,\n", static_cast<unsigned long long>(video.present_count()));
+    std::fprintf(fp, "  \"mode_width\": %lu,\n", static_cast<unsigned long>(video.mode_width()));
+    std::fprintf(fp, "  \"mode_height\": %lu,\n", static_cast<unsigned long>(video.mode_height()));
+    std::fprintf(fp, "  \"intro_frames\": %d,\n", intro_frames_);
+    std::fprintf(fp, "  \"menu_reached\": %s,\n", menu_reached_ ? "true" : "false");
+    std::fprintf(fp, "  \"race_reached\": %s,\n", race_reached_ ? "true" : "false");
+    std::fprintf(fp, "  \"race_ticks\": %d,\n", race_ticks_);
+    std::fprintf(fp, "  \"pause_reached\": %s,\n", pause_reached_ ? "true" : "false");
+    std::fprintf(fp, "  \"peak_speed\": %.4f,\n", peak_speed_);
+    std::fprintf(fp, "  \"avg_tick_ms\": %.3f,\n", avg_tick);
+    std::fprintf(fp, "  \"max_tick_ms\": %.3f,\n", max_tick_ms_);
+    std::fprintf(fp, "  \"race_avg_tick_ms\": %.3f,\n", race_avg_tick);
+    std::fprintf(fp, "  \"race_max_tick_ms\": %.3f,\n", race_max_tick_ms_);
+    std::fprintf(fp, "  \"race_avg_sim_ms\": %.3f,\n", race_avg_sim);
+    std::fprintf(fp, "  \"race_avg_rnd_ms\": %.3f,\n", race_avg_rnd);
+    std::fprintf(fp, "  \"race_avg_gpu_ms\": %.3f,\n", race_avg_gpu);
+    std::fprintf(fp, "  \"min_linear_free_kib\": %llu,\n", static_cast<unsigned long long>(min_lin));
+    std::fprintf(fp, "  \"load_error\": \"%s\",\n", json_escape(ctx.world.load_error).c_str());
+    std::fprintf(fp, "  \"error\": \"%s\"\n", json_escape(error_).c_str());
+    std::fprintf(fp, "}\n");
+    std::fclose(fp);
+
+    std::remove(dst.c_str());
+    std::rename(tmp.c_str(), dst.c_str());
+}
+
+} // namespace rd::ctr

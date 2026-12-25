@@ -1,0 +1,85 @@
+#ifndef RD_CTR_AUTOTEST_HPP
+#define RD_CTR_AUTOTEST_HPP
+
+#include "backend/ctr_backend.hpp"
+#include "backend/ctr_video_c3d.hpp"
+
+#include <rd/core/context.hpp>
+#include <rd/core/types.hpp>
+
+#include <string>
+
+namespace rd::ctr {
+
+class CtrAutoTest {
+  public:
+    bool load_if_present(const char* cfg_path = "sdmc:/3ds/RacingDynamite/autotest.cfg");
+    void set_hardware_info(bool is_new_3ds) noexcept { is_new_3ds_ = is_new_3ds; }
+
+    bool active() const noexcept { return active_; }
+    bool finished() const noexcept { return finished_; }
+
+    void before_tick(const rd::EngineContext& ctx, CtrInput& input);
+    void after_tick(const rd::EngineContext& ctx, const CtrVideoC3d& video,
+                    double tick_ms, double sim_ms, double rnd_ms, double gpu_ms,
+                    rd::u64 linear_free_kib);
+    void write_failure(const rd::EngineContext& ctx, const CtrVideoC3d& video,
+                       const std::string& reason);
+
+  private:
+    enum class Stage {
+        wait_lang,
+        intro,
+        main_menu,
+        select_single_race,
+        select_car,
+        select_track,
+        wait_race_load,
+        race_drive,
+        pause,
+        done
+    };
+
+    const char* stage_name() const noexcept;
+    void queue_tap(rd::u32 button_mask) noexcept;
+    void capture_frame(const CtrVideoC3d& video, const char* filename);
+    void write_report(const rd::EngineContext& ctx, const CtrVideoC3d& video, bool passed);
+
+    bool active_ = false;
+    bool finished_ = false;
+    bool is_new_3ds_ = false;
+    bool capture_enabled_ = true;
+    int target_race_ticks_ = 60;
+    int max_ticks_ = 2000;
+    std::string out_dir_ = "sdmc:/3ds/RacingDynamite/autotest";
+
+    Stage stage_ = Stage::wait_lang;
+    int stage_ticks_ = 0;
+    int total_ticks_ = 0;
+
+    // 2-tick press + release tap state.
+    rd::u32 tap_mask_ = 0;
+    int tap_phase_ = 0; // 0=idle, 1=press, 2=release
+
+    int intro_frames_ = 0;
+    bool menu_reached_ = false;
+    bool race_reached_ = false;
+    int race_ticks_ = 0;
+    int rolling_ticks_ = 0;
+    bool race_captured_ = false;
+    bool pause_reached_ = false;
+    double peak_speed_ = 0.0;
+    rd::u64 min_linear_free_kib_ = ~rd::u64{0};
+    double sum_tick_ms_ = 0.0;
+    double max_tick_ms_ = 0.0;
+    double race_sum_tick_ms_ = 0.0;
+    double race_max_tick_ms_ = 0.0;
+    double race_sum_sim_ms_ = 0.0;
+    double race_sum_rnd_ms_ = 0.0;
+    double race_sum_gpu_ms_ = 0.0;
+    std::string error_;
+};
+
+} // namespace rd::ctr
+
+#endif // RD_CTR_AUTOTEST_HPP

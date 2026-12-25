@@ -1,0 +1,44 @@
+#ifndef RD_CTR_VIDEO_C3D_HPP
+#define RD_CTR_VIDEO_C3D_HPP
+
+#include <rd/core/hal/video.hpp>
+#include <rd/core/types.hpp>
+
+#include <memory>
+
+namespace rd::ctr {
+
+class CtrVideoC3d final : public rd::hal::IVideoOutput {
+  public:
+    CtrVideoC3d();
+    ~CtrVideoC3d() override;
+
+    CtrVideoC3d(const CtrVideoC3d&) = delete;
+    CtrVideoC3d& operator=(const CtrVideoC3d&) = delete;
+
+    bool open();
+    void close();
+
+    bool set_mode(rd::u32 width, rd::u32 height) override;
+    void present(const rd::hal::FrameView& frame) override;
+
+    void toggle_aspect() noexcept;
+    void toggle_filter() noexcept;
+    bool save_last_frame_ppm(const char* path) const;
+    bool last_frame_has_content() const noexcept;
+
+    bool is_wide() const noexcept;
+    bool is_linear() const noexcept;
+    rd::u32 mode_width() const noexcept;
+    rd::u32 mode_height() const noexcept;
+    rd::u64 present_count() const noexcept;
+    double last_present_ms() const noexcept;
+
+  private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace rd::ctr
+
+#endif // RD_CTR_VIDEO_C3D_HPP

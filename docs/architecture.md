@@ -24,7 +24,8 @@ RacingDynamite-3DS/
 ├── docs/
 │   └── architecture.md             # This document
 ├── tools/
-│   └── prepare_assets.py           # Extracts & validates GOG/ISO/data assets + music for 3DS/Azahar
+│   ├── prepare_assets.py           # Extracts & validates GOG/ISO/data assets + music for 3DS/Azahar
+│   └── test_3ds.py                 # Automated Azahar end-to-end smoke/regression test runner
 └── src/
     ├── md/                         # Module intent per https://srcmd.org/ (entry: src/md/README.md)
     ├── backend/                    # 3DS HAL backend (mirrors upstream/port/backends/sdl3)
@@ -86,7 +87,7 @@ Mirror the `GamepadUiHints` state machine from `upstream/port/backends/sdl3/sdl_
 | :--- | :--- |
 | **Small default main stack (~32 KB)** | Export `u32 __stacksize__ = 512 * 1024;` and heap-allocate `std::make_unique<rd::EngineContext>()`. |
 | **Old 3DS (268 MHz / 64 MB) vs New 3DS (804 MHz / 124 MB)** | Call `osSetSpeedupEnable(true)` at startup (no-op on Old 3DS). Default to `320×200` and profile memory usage against the Old 3DS budget. |
-| **No `unsigned __int128` on ARM32** | Handled upstream in `ext80.cpp` (64-bit-limb `u128` fallback, verified bit-exact via `rd_ext80_tests` with `-DRD_FORCE_PORTABLE_U128=1`). |
+| **No `unsigned __int128` / slow software x87 on ARM32** | 3DS builds default to native ARM11 VFPv2 hardware `double` (`-DRD_SOFT_EXT80=OFF` + `RD_USE_SOFT_EXT80=0`) for playable performance on Old 3DS and New 3DS. `-DRD_SOFT_EXT80=ON` remains supported (via the upstream 64-bit-limb `u128` fallback in `ext80.cpp`, verified via `rd_ext80_tests` with `-DRD_FORCE_PORTABLE_U128=1`) if x87-exact determinism is desired. |
 | **No Linux `O_PATH` / `unlinkat` / `mkstemp` on newlib** | `CtrProfile` uses standard `std::fopen`, temp file write, `std::rename`, and `std::remove`. |
 | **Missing `dspfirm.cdc` or `data/`** | Print clear diagnostics on the bottom console and exit cleanly (for missing `data/`) or continue silently (for missing `dspfirm.cdc`). |
 | **Compiler flags** | Keep `rd_core`'s semantic flags (`-fsigned-char -fwrapv -ffp-contract=off -fno-fast-math -fno-strict-aliasing`) intact across the 3DS build. |

@@ -6,7 +6,7 @@ Current status and phased delivery plan for the Nintendo 3DS port. For system de
 
 - **Upstream submodule (`upstream/`)**: Tracks `https://github.com/F1r3f0x/RacingDynamite.git` (`master` @ `7245fb85`). Contains the unmodified Windows C89 oracle (`upstream/decomp/`), OS-free C++20 `rd_core` (with ARM32/newlib portability fixes and a portable 64-bit-limb `u128` fallback for `SoftExt80`), and test suite (`upstream/tests/`, `upstream/port/tests/`).
 - **Phase 0**: Complete (`librd_core.a` cross-compiles cleanly for 3DS; `18/18` asset-free host CTest suites pass).
-- **Next**: Phase 1 — implement the 3DS HAL backend and bootable `.3dsx` entry point under `src/`.
+- **Phase 1**: Verified (`build/3ds/RacingDynamite.3dsx` passes `./dev test-3ds` end-to-end across Language Select, Intro, 3D Menu, Single Race Canada, and Pause; verified on real Old 3DS hardware). Switching 3DS builds to native ARM11 VFPv2 hardware `double` (`-DRD_SOFT_EXT80=OFF`, `RD_USE_SOFT_EXT80=0`) cut emulated New 3DS race tick time from `684.1 ms` (~1.5 FPS) to **`34.8 ms` (~28.7 FPS)**: `Sim=4.31 ms`, `Rnd=21.28 ms`, `GPU=9.24 ms`, `29865 KiB` min LinRAM free.
 
 ## Phases
 
@@ -16,10 +16,14 @@ Current status and phased delivery plan for the Nintendo 3DS port. For system de
 - `build/3ds/upstream/port/librd_core.a` builds (`ELF32` `ARM` `v6K`, `VFPv2` hard-float, `devkitARM` 16.1.0, `RD_SOFT_EXT80=ON`) via `./dev build-core`.
 - Host tests pass **18/18** asset-free CTest suites with `-DRD_SOFT_EXT80=ON -DRD_FORCE_PORTABLE_U128=1` via `./dev test-host`.
 
-### Phase 1 — Bootable `.3dsx` & Core Bring-Up *(Next)*
-- Add 3DS executable + `ctr_create_3dsx` target to root `CMakeLists.txt` and `./dev build` / `./dev send <3DS_IP>`.
-- Implement `CtrVfs`, `CtrClock`, `CtrInput`, `CtrVideoC3d` (top-screen `citro3d` quad), bottom-screen debug console, silent audio, and `NullNetworkTransport`.
-- **Exit criteria**: Boots on Azahar/Citra and real 3DS, detects `sdmc:/3ds/RacingDynamite/data/`, plays intros, navigates 3D menus, and enters a race on screen.
+### Phase 1 — Bootable `.3dsx` & Core Bring-Up *(Verified)*
+- Added `RacingDynamite` executable + `ctr_generate_smdh` + `ctr_create_3dsx` targets to root `CMakeLists.txt` and `./dev build` / `./dev emu` / `./dev send <3DS_IP>` / `./dev test-3ds`.
+- Implemented `CtrVfs`, `CtrClock` (with 50 ms frame delta clamp), `CtrInput` (with `CtrUiHints`), `CtrVideoC3d` (top-screen `citro2d`/`citro3d` `GPU_RGB565` quad), bottom-screen debug console with `Sim / Rnd / GPU` telemetry, silent audio, `NullNetworkTransport`, and `CtrAutoTest`.
+- **Verification**: `./dev test-3ds` passes end-to-end (Boot → Lang → Intro → 3D Menu → Single Race Canada → Pause) with verified PNG captures in `build/test-3ds/`. Azahar New 3DS race telemetry (`320×200`, VFPv2 `double` vs `SoftExt80` baseline):
+  - `Sim`: `484.74 ms` → **`4.31 ms`** (112× faster)
+  - `Rnd`: `189.35 ms` → **`21.28 ms`** (8.9× faster)
+  - `GPU`: `10.01 ms` → **`9.24 ms`**
+  - `Race avg tick`: `684.10 ms` (~1.5 FPS) → **`34.83 ms` (~28.7 FPS)**, `Min LinRAM=29865 KiB free`.
 
 ### Phase 2 — Playable Original Edition
 - Add `ndsp` SFX output (`CtrAudio`) and `libvorbisidec`/WAV music streaming (`CtrCdAudio`).
@@ -27,6 +31,6 @@ Current status and phased delivery plan for the Nintendo 3DS port. For system de
 - **Exit criteria**: Full playable Single Race, Championship, Time Trial, persistent saves/ghosts, SFX, and music.
 
 ### Phase 3 — Profiling, Touch UI & Optional PICA200 Acceleration
-- Profile frame times (physics vs `SoftExt80` vs `lisa3d` raster vs audio) on both Old 3DS and New 3DS.
+- Profile and optimize remaining `Rnd` (`lisa3d` software rasterization, `21.3 ms` on emulated New 3DS) on real Old 3DS and New 3DS hardware.
 - Replace/augment bottom-screen console with a `citro2d` touch panel and native `swkbd` name entry.
 - Evaluate PICA200 hardware 3D race rendering (via `on_viewport`) and/or Core 1 audio offloading if needed for target frame rates.
