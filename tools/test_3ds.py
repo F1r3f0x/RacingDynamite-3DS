@@ -103,6 +103,193 @@ def stop_process(proc: subprocess.Popen) -> None:
         proc.wait(timeout=5)
 
 
+def run_single_track(
+    rom: Path,
+    azahar: Path,
+    sdmc: Path,
+    app_dir: Path,
+    out_dir: Path,
+    track: int,
+    race_ticks: int,
+    max_ticks: int,
+    timeout: int,
+) -> tuple[bool, dict, dict[str, dict[str, float | int]], list[str]]:
+    cfg_path = app_dir / "autotest.cfg"
+    sd_out = app_dir / "autotest"
+    report_sd = sd_out / "report.json"
+
+    if sd_out.exists():
+        shutil.rmtree(sd_out)
+    sd_out.mkdir(parents=True, exist_ok=True)
+
+    cfg_path.write_text(
+        f"track={track}\n"
+        f"race_ticks={race_ticks}\n"
+        f"max_ticks={max_ticks}\n"
+        f"capture=1\n"
+        f"out_dir=sdmc:/3ds/RacingDynamite/autotest\n",
+        encoding="utf-8",
+    )
+
+    print(f"Launching Azahar smoke test (track {track}): {rom}")
+    print(f"SDMC autotest dir: {sd_out}")
+
+    proc = subprocess.Popen(
+        [str(azahar), "-w", str(rom)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if report_sd.is_file():
+                # Give the app a brief moment to finish closing cleanly.
+                time.sleep(0.5)
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.25)
+    finally:
+        stop_process(proc)
+        if cfg_path.exists():
+            cfg_path.unlink()
+
+    if not report_sd.is_file():
+        return False, {}, {}, [
+            f"autotest report was not produced within {timeout}s ({report_sd})."
+        ]
+
+    report = json.loads(report_sd.read_text(encoding="utf-8"))
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(report_sd, out_dir / "report.json")
+    debug_log_sd = sd_out / "debug.log"
+    if debug_log_sd.is_file():
+        shutil.copy2(debug_log_sd, out_dir / "debug.log")
+
+    expected_shots = ["01_lang", "02_intro", "03_menu", "04_race", "05_pause"]
+    optional_shots = ["03b_car_select"]
+    shot_stats: dict[str, dict[str, float | int]] = {}
+    failures: list[str] = []
+
+    for stem in expected_shots:
+        ppm = sd_out / f"{stem}.ppm"
+        if not ppm.is_file():
+            failures.append(f"missing screenshot {stem}.ppm")
+            continue
+        stats = inspect_ppm(ppm)
+        shot_stats[stem] = stats
+        png = out_dir / f"{stem}.png"
+        convert_ppm_to_png(ppm, png)
+        if stats["mean_rgb"] <= 2.0 or stats["unique_colors"] <= 8:
+            failures.append(
+                f"screenshot {stem} appears blank (mean_rgb={stats['mean_rgb']}, colors={stats['unique_colors']})"
+            )
+
+    for stem in optional_shots:
+        ppm = sd_out / f"{stem}.ppm"
+        if ppm.is_file():
+            stats = inspect_ppm(ppm)
+            shot_stats[stem] = stats
+            png = out_dir / f"{stem}.png"
+            convert_ppm_to_png(ppm, png)
+
+    if not report.get("boot_ok"):
+        failures.append("boot_ok is false")
+    if not report.get("passed"):
+        failures.append(f"autotest reported passed=false (stage={report.get('stage')}, error={report.get('error')})")
+    if report.get("load_error"):
+        failures.append(f"load_error={report.get('load_error')!r}")
+    if report.get("error"):
+        failures.append(f"error={report.get('error')!r}")
+    if int(report.get("intro_frames", 0)) <= 0:
+        failures.append(f"intro_frames={report.get('intro_frames')} (expected > 0)")
+    if not report.get("menu_reached"):
+        failures.append("menu_reached is false")
+    if not report.get("race_reached"):
+        failures.append("race_reached is false")
+    if int(report.get("track_index", -1)) != track:
+        failures.append(f"track_index={report.get('track_index')} != expected {track}")
+    if int(report.get("race_ticks", 0)) < race_ticks:
+        failures.append(f"race_ticks={report.get('race_ticks')} < {race_ticks}")
+    if float(report.get("peak_speed", 0.0)) <= 5.0:
+        failures.append(f"peak_speed={report.get('peak_speed')} (expected > 5.0)")
+    if not report.get("pause_reached"):
+        failures.append("pause_reached is false")
+    if int(report.get("presents", 0)) < 20:
+        failures.append(f"presents={report.get('presents')} (expected >= 20)")
+    has_dspfirm = (sdmc / "3ds/dspfirm.cdc").is_file()
+    if has_dspfirm:
+        if not report.get("audio_available"):
+            failures.append("audio_available is false despite sdmc/3ds/dspfirm.cdc being present")
+        elif int(report.get("audio_mixed_frames", 0)) <= 0:
+            failures.append(f"audio_mixed_frames={report.get('audio_mixed_frames')} (expected > 0)")
+    else:
+        if report.get("audio_available"):
+            failures.append("audio_available is true without sdmc/3ds/dspfirm.cdc")
+
+    if int(report.get("music_tracks", 0)) > 0:
+        if int(report.get("music_mixed_frames", 0)) <= 0:
+            failures.append(
+                f"music_mixed_frames={report.get('music_mixed_frames')} with {report.get('music_tracks')} tracks (expected > 0)"
+            )
+        if not report.get("music_nonzero"):
+            failures.append("music_nonzero is false (Tremor OGG decode produced only silence)")
+    if not report.get("profile_saved"):
+        failures.append("profile_saved is false (IGN_WIN.BTZ round-trip failed)")
+
+    print("\n=== Racing Dynamite 3DS Regression Report ===")
+    print(f"Model:          {'New 3DS' if report.get('is_new_3ds') else 'Old 3DS'}")
+    print(f"Track:          {report.get('track_index')}")
+    print(f"Mode:           {report.get('mode_width')}x{report.get('mode_height')}")
+    print(f"Total ticks:    {report.get('total_ticks')} (presents={report.get('presents')})")
+    print(f"Intro frames:   {report.get('intro_frames')}")
+    print(f"Race ticks:     {report.get('race_ticks')} (peak_speed={report.get('peak_speed')})")
+    print(
+        f"Tick ms:        avg={report.get('avg_tick_ms')} max={report.get('max_tick_ms')} "
+        f"(race avg={report.get('race_avg_tick_ms')} max={report.get('race_max_tick_ms')})"
+    )
+    print(
+        f"Race breakdown: Sim={report.get('race_avg_sim_ms')} ms, "
+        f"Rnd={report.get('race_avg_rnd_ms')} ms "
+        f"(Lisa={report.get('race_avg_lisa_ms')} + HUD={report.get('race_avg_hud_ms')}, "
+        f"cmds={report.get('race_avg_draw_cmds')}), "
+        f"GPU={report.get('race_avg_gpu_ms')} ms "
+        f"(Conv={report.get('race_avg_gpu_conv_ms')} + Sync={report.get('race_avg_gpu_sync_ms')}), "
+        f"Aud={report.get('race_avg_aud_ms')} ms (max={report.get('race_max_aud_ms')} ms)"
+    )
+    if report.get("pica_enabled"):
+        print(
+            f"PICA200 3D:     enabled=True build={report.get('race_avg_pica_ms')} ms, "
+            f"tris={report.get('race_avg_pica_tris')}, batches={report.get('race_avg_pica_batches')}"
+        )
+    print(f"Min LinRAM:     {report.get('min_linear_free_kib')} KiB free")
+    print(
+        f"Audio:          available={report.get('audio_available')} "
+        f"rate={report.get('audio_sample_rate')} Hz "
+        f"mixed_frames={report.get('audio_mixed_frames')}"
+    )
+    if not has_dspfirm:
+        print("                (Note: sdmc/3ds/dspfirm.cdc not present; verified silent ndsp fallback + offline Tremor OGG decode)")
+    print(
+        f"Music:          tracks={report.get('music_tracks')} "
+        f"mixed_frames={report.get('music_mixed_frames')} "
+        f"nonzero={report.get('music_nonzero')}"
+    )
+    print(
+        f"Profile:        saved={report.get('profile_saved')} "
+        f"(saves={report.get('profile_save_count')})"
+    )
+    print(f"Artifacts:      {out_dir}")
+    for stem, st in shot_stats.items():
+        print(
+            f"  {stem}.png: {st['width']}x{st['height']} "
+            f"mean_rgb={st['mean_rgb']} colors={st['unique_colors']}"
+        )
+
+    return len(failures) == 0, report, shot_stats, failures
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -110,6 +297,18 @@ def main(argv: list[str]) -> int:
         type=Path,
         default=PROJECT_ROOT / "build/3ds/RacingDynamite.3dsx",
         help="Path to RacingDynamite.3dsx",
+    )
+    parser.add_argument(
+        "--track",
+        type=int,
+        default=0,
+        choices=range(7),
+        help="Track index to test (0..6, default: 0)",
+    )
+    parser.add_argument(
+        "--all-tracks",
+        action="store_true",
+        help="Sequentially run all 7 tracks (0..6) into <out>/track_0..track_6",
     )
     parser.add_argument(
         "--race-ticks",
@@ -159,176 +358,47 @@ def main(argv: list[str]) -> int:
         )
         return 1
 
-    cfg_path = app_dir / "autotest.cfg"
-    sd_out = app_dir / "autotest"
-    report_sd = sd_out / "report.json"
-
-    if sd_out.exists():
-        shutil.rmtree(sd_out)
-    sd_out.mkdir(parents=True, exist_ok=True)
-
-    cfg_path.write_text(
-        f"race_ticks={args.race_ticks}\n"
-        f"max_ticks={args.max_ticks}\n"
-        f"capture=1\n"
-        f"out_dir=sdmc:/3ds/RacingDynamite/autotest\n",
-        encoding="utf-8",
-    )
-
-    print(f"Launching Azahar smoke test: {rom}")
-    print(f"SDMC autotest dir: {sd_out}")
-
-    proc = subprocess.Popen(
-        [str(azahar), "-w", str(rom)],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    try:
-        deadline = time.monotonic() + args.timeout
-        while time.monotonic() < deadline:
-            if report_sd.is_file():
-                # Give the app a brief moment to finish closing cleanly.
-                time.sleep(0.5)
-                break
-            if proc.poll() is not None:
-                break
-            time.sleep(0.25)
-    finally:
-        stop_process(proc)
-        if cfg_path.exists():
-            cfg_path.unlink()
-
-    if not report_sd.is_file():
-        print(
-            f"FAIL: autotest report was not produced within {args.timeout}s ({report_sd}).",
-            file=sys.stderr,
+    if not args.all_tracks:
+        ok, _report, _shots, failures = run_single_track(
+            rom, azahar, sdmc, app_dir, args.out, args.track,
+            args.race_ticks, args.max_ticks, args.timeout,
         )
-        return 1
+        if not ok:
+            print("\nRESULT: FAIL", file=sys.stderr)
+            for f in failures:
+                print(f"  - {f}", file=sys.stderr)
+            return 1
+        print("\nRESULT: PASS")
+        return 0
 
-    report = json.loads(report_sd.read_text(encoding="utf-8"))
-
-    args.out.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(report_sd, args.out / "report.json")
-    debug_log_sd = sd_out / "debug.log"
-    if debug_log_sd.is_file():
-        shutil.copy2(debug_log_sd, args.out / "debug.log")
-
-    expected_shots = ["01_lang", "02_intro", "03_menu", "04_race", "05_pause"]
-    shot_stats: dict[str, dict[str, float | int]] = {}
-    failures: list[str] = []
-
-    for stem in expected_shots:
-        ppm = sd_out / f"{stem}.ppm"
-        if not ppm.is_file():
-            failures.append(f"missing screenshot {stem}.ppm")
-            continue
-        stats = inspect_ppm(ppm)
-        shot_stats[stem] = stats
-        png = args.out / f"{stem}.png"
-        convert_ppm_to_png(ppm, png)
-        if stats["mean_rgb"] <= 2.0 or stats["unique_colors"] <= 8:
-            failures.append(
-                f"screenshot {stem} appears blank (mean_rgb={stats['mean_rgb']}, colors={stats['unique_colors']})"
-            )
-
-    if not report.get("boot_ok"):
-        failures.append("boot_ok is false")
-    if not report.get("passed"):
-        failures.append(f"autotest reported passed=false (stage={report.get('stage')}, error={report.get('error')})")
-    if report.get("load_error"):
-        failures.append(f"load_error={report.get('load_error')!r}")
-    if report.get("error"):
-        failures.append(f"error={report.get('error')!r}")
-    if int(report.get("intro_frames", 0)) <= 0:
-        failures.append(f"intro_frames={report.get('intro_frames')} (expected > 0)")
-    if not report.get("menu_reached"):
-        failures.append("menu_reached is false")
-    if not report.get("race_reached"):
-        failures.append("race_reached is false")
-    if int(report.get("race_ticks", 0)) < args.race_ticks:
-        failures.append(f"race_ticks={report.get('race_ticks')} < {args.race_ticks}")
-    if float(report.get("peak_speed", 0.0)) <= 5.0:
-        failures.append(f"peak_speed={report.get('peak_speed')} (expected > 5.0)")
-    if not report.get("pause_reached"):
-        failures.append("pause_reached is false")
-    if int(report.get("presents", 0)) < 20:
-        failures.append(f"presents={report.get('presents')} (expected >= 20)")
-    has_dspfirm = (sdmc / "3ds/dspfirm.cdc").is_file()
-    if has_dspfirm:
-        if not report.get("audio_available"):
-            failures.append("audio_available is false despite sdmc/3ds/dspfirm.cdc being present")
-        elif int(report.get("audio_mixed_frames", 0)) <= 0:
-            failures.append(f"audio_mixed_frames={report.get('audio_mixed_frames')} (expected > 0)")
-    else:
-        if report.get("audio_available"):
-            failures.append("audio_available is true without sdmc/3ds/dspfirm.cdc")
-
-    if int(report.get("music_tracks", 0)) > 0:
-        if int(report.get("music_mixed_frames", 0)) <= 0:
-            failures.append(
-                f"music_mixed_frames={report.get('music_mixed_frames')} with {report.get('music_tracks')} tracks (expected > 0)"
-            )
-        if not report.get("music_nonzero"):
-            failures.append("music_nonzero is false (Tremor OGG decode produced only silence)")
-    if not report.get("profile_saved"):
-        failures.append("profile_saved is false (IGN_WIN.BTZ round-trip failed)")
-
-    print("\n=== Racing Dynamite 3DS Regression Report ===")
-    print(f"Model:          {'New 3DS' if report.get('is_new_3ds') else 'Old 3DS'}")
-    print(f"Mode:           {report.get('mode_width')}x{report.get('mode_height')}")
-    print(f"Total ticks:    {report.get('total_ticks')} (presents={report.get('presents')})")
-    print(f"Intro frames:   {report.get('intro_frames')}")
-    print(f"Race ticks:     {report.get('race_ticks')} (peak_speed={report.get('peak_speed')})")
-    print(
-        f"Tick ms:        avg={report.get('avg_tick_ms')} max={report.get('max_tick_ms')} "
-        f"(race avg={report.get('race_avg_tick_ms')} max={report.get('race_max_tick_ms')})"
-    )
-    print(
-        f"Race breakdown: Sim={report.get('race_avg_sim_ms')} ms, "
-        f"Rnd={report.get('race_avg_rnd_ms')} ms "
-        f"(Lisa={report.get('race_avg_lisa_ms')} + HUD={report.get('race_avg_hud_ms')}, "
-        f"cmds={report.get('race_avg_draw_cmds')}), "
-        f"GPU={report.get('race_avg_gpu_ms')} ms "
-        f"(Conv={report.get('race_avg_gpu_conv_ms')} + Sync={report.get('race_avg_gpu_sync_ms')}), "
-        f"Aud={report.get('race_avg_aud_ms')} ms (max={report.get('race_max_aud_ms')} ms)"
-    )
-    if report.get("pica_enabled"):
-        print(
-            f"PICA200 3D:     enabled=True build={report.get('race_avg_pica_ms')} ms, "
-            f"tris={report.get('race_avg_pica_tris')}, batches={report.get('race_avg_pica_batches')}"
+    any_fail = False
+    summary_rows: list[tuple[int, bool, dict, list[str]]] = []
+    for t in range(7):
+        ok, report, _shots, failures = run_single_track(
+            rom, azahar, sdmc, app_dir, args.out / f"track_{t}", t,
+            args.race_ticks, args.max_ticks, args.timeout,
         )
-    print(f"Min LinRAM:     {report.get('min_linear_free_kib')} KiB free")
-    print(
-        f"Audio:          available={report.get('audio_available')} "
-        f"rate={report.get('audio_sample_rate')} Hz "
-        f"mixed_frames={report.get('audio_mixed_frames')}"
-    )
-    if not has_dspfirm:
-        print("                (Note: sdmc/3ds/dspfirm.cdc not present; verified silent ndsp fallback + offline Tremor OGG decode)")
-    print(
-        f"Music:          tracks={report.get('music_tracks')} "
-        f"mixed_frames={report.get('music_mixed_frames')} "
-        f"nonzero={report.get('music_nonzero')}"
-    )
-    print(
-        f"Profile:        saved={report.get('profile_saved')} "
-        f"(saves={report.get('profile_save_count')})"
-    )
-    print(f"Artifacts:      {args.out}")
-    for stem, st in shot_stats.items():
-        print(
-            f"  {stem}.png: {st['width']}x{st['height']} "
-            f"mean_rgb={st['mean_rgb']} colors={st['unique_colors']}"
-        )
+        summary_rows.append((t, ok, report, failures))
+        if not ok:
+            any_fail = True
 
-    if failures:
-        print("\nRESULT: FAIL", file=sys.stderr)
+    print("\n=== All-Tracks Summary ===")
+    print(f"{'Trk':>3}  {'Result':<6}  {'Build ms':>8}  {'Tris':>7}  {'Batches':>7}  {'Sim ms':>6}  {'Aud ms':>6}  {'MinLin':>8}")
+    for t, ok, rep, failures in summary_rows:
+        res = "PASS" if ok else "FAIL"
+        print(
+            f"{t:>3}  {res:<6}  "
+            f"{rep.get('race_avg_pica_ms', 0.0):>8.3f}  "
+            f"{rep.get('race_avg_pica_tris', 0.0):>7.1f}  "
+            f"{rep.get('race_avg_pica_batches', 0.0):>7.1f}  "
+            f"{rep.get('race_avg_sim_ms', 0.0):>6.2f}  "
+            f"{rep.get('race_avg_aud_ms', 0.0):>6.3f}  "
+            f"{rep.get('min_linear_free_kib', 0):>6}K"
+        )
         for f in failures:
-            print(f"  - {f}", file=sys.stderr)
-        return 1
+            print(f"       FAIL: {f}", file=sys.stderr)
 
-    print("\nRESULT: PASS")
-    return 0
+    return 1 if any_fail else 0
 
 
 if __name__ == "__main__":

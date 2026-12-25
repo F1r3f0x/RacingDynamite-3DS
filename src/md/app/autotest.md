@@ -8,7 +8,7 @@ Covers `src/app/autotest.*` and `tools/test_3ds.py`.
 - Inputs flow through `CtrInput::set_scripted_input(...)` so the test exercises the real `CtrInput` (`CtrUiHints`, DirectInput scancodes, and driving axes) -> `rd::Engine` -> `CtrVideoC3d` pipeline.
 
 ## Sequence & Artifacts
-- Drives: Language Select (`01_lang`) -> Intro (`02_intro`) -> Main Menu (`03_menu`) -> Single Race Canada + driving (`04_race`) -> Pause (`05_pause`) -> clean exit.
+- Drives: Language Select (`01_lang`) -> Intro (`02_intro`) -> Main Menu (`03_menu`) -> Car Select (`03b_car_select`, optional capture from GPU top FB) -> Single Race on `track=<0..6>` (default `0`, unlocking all 7 tracks in-memory when `track >= course_count()`) + driving (`04_race`) -> Pause (`05_pause`) -> clean exit. `tools/test_3ds.py --track N` tests one track; `--all-tracks` sweeps `0..6` into `<out>/track_0..track_6` and prints a summary table.
 - Isolates profile saves under `<out_dir>/profile/` (`sdmc:/3ds/RacingDynamite/autotest/profile/`) so regression runs never overwrite the user's `profile/IGN_WIN.BTZ` and always start from a fresh profile.
 - Verifies Phase 2 & 3 subsystems in `report.json`:
   - `IGN_WIN.BTZ` atomic save and binary round-trip reload (`profile_saved = true`).

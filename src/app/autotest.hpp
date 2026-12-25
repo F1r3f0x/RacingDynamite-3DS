@@ -61,6 +61,8 @@ class CtrAutoTest {
     bool finished_ = false;
     bool is_new_3ds_ = false;
     bool capture_enabled_ = true;
+    int target_track_ = 0;
+    bool car_captured_ = false;
     int target_race_ticks_ = 60;
     int max_ticks_ = 6000;
     std::string out_dir_ = "sdmc:/3ds/RacingDynamite/autotest";

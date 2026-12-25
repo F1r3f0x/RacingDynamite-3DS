@@ -60,6 +60,8 @@ bool CtrAutoTest::load_if_present(const char* cfg_path) {
             capture_enabled_ = (val != "0" && val != "false");
         } else if (key == "out_dir" && !val.empty()) {
             out_dir_ = val;
+        } else if (key == "track") {
+            target_track_ = std::clamp(std::atoi(val.c_str()), 0, 6);
         }
     }
     std::fclose(fp);
@@ -241,7 +243,12 @@ void CtrAutoTest::after_tick(rd::Engine& engine, const CtrVideoC3d& video, const
                 break;
             }
             if ((ctx.menu.active_page == 16 || ctx.menu.active_page == 17) &&
-                ctx.menu.control_delay == 0) {
+                ctx.menu.control_delay == 0 && stage_ticks_ >= 12) {
+                if (!car_captured_) {
+                    capture_frame(video, "03b_car_select.ppm",
+                                  pica_enabled && ctx.menu_graphics.gpu_menu_active);
+                    car_captured_ = true;
+                }
                 queue_tap(KEY_A);
             }
             break;
@@ -254,7 +261,18 @@ void CtrAutoTest::after_tick(rd::Engine& engine, const CtrVideoC3d& video, const
                 break;
             }
             if (ctx.menu.active_page == 15 && ctx.menu.control_delay == 0) {
-                if (ctx.menu.selected_item != 0) {
+                if (target_track_ >= ctx.menu.course_count()) {
+                    auto unlocked = engine.context().menu.saved_settings();
+                    unlocked.menu_setting_player_count = 3;
+                    engine.context().menu.sync_unlocks(unlocked);
+                    engine.context().menu.motion.redraw = 1;
+                    stage_ticks_ = 0;
+                    break;
+                }
+                if (stage_ticks_ < 2) break;
+                if (ctx.menu.selected_item < target_track_) {
+                    queue_tap(KEY_DDOWN);
+                } else if (ctx.menu.selected_item > target_track_) {
                     queue_tap(KEY_DUP);
                 } else {
                     queue_tap(KEY_A);
@@ -408,6 +426,7 @@ void CtrAutoTest::write_report(const rd::EngineContext& ctx, const CtrVideoC3d& 
     std::fprintf(fp, "  \"intro_frames\": %d,\n", intro_frames_);
     std::fprintf(fp, "  \"menu_reached\": %s,\n", menu_reached_ ? "true" : "false");
     std::fprintf(fp, "  \"race_reached\": %s,\n", race_reached_ ? "true" : "false");
+    std::fprintf(fp, "  \"track_index\": %ld,\n", static_cast<long>(ctx.world.track.index));
     std::fprintf(fp, "  \"race_ticks\": %d,\n", race_ticks_);
     std::fprintf(fp, "  \"pause_reached\": %s,\n", pause_reached_ ? "true" : "false");
     std::fprintf(fp, "  \"peak_speed\": %.4f,\n", peak_speed_);

@@ -59,11 +59,20 @@ inline bool read_i32_ptr(const rd::u8*& cur, const rd::u8* end, rd::i32& out) no
     return true;
 }
 
-inline uint64_t fnv1a_hash(const rd::u8* data, std::size_t size) noexcept {
-    uint64_t h = 14695981039346656037ULL;
-    for (std::size_t i = 0; i < size; ++i) {
-        h ^= static_cast<uint64_t>(data[i]);
-        h *= 1099511628211ULL;
+inline uint32_t fnv1a_hash_u32(const rd::u8* data, std::size_t size) noexcept {
+    uint32_t h = 2166136261u;
+    const std::size_t words = size >> 2;
+    const rd::u8* p = data;
+    for (std::size_t i = 0; i < words; ++i, p += 4) {
+        uint32_t w = 0;
+        std::memcpy(&w, p, 4);
+        h ^= w;
+        h *= 16777619u;
+    }
+    const std::size_t tail = size & 3u;
+    for (std::size_t i = 0; i < tail; ++i) {
+        h ^= static_cast<uint32_t>(p[i]);
+        h *= 16777619u;
     }
     return h;
 }
@@ -378,11 +387,19 @@ struct CtrMenuRendererPica::Impl {
 
     C3D_Tex panel_tex{};
     C3D_Tex overlay_tex{};
-    uint64_t last_panel_hash = 0;
+    uint32_t last_panel_hash = 0;
+    bool panel_hash_valid = false;
     int last_panel_page = -2;
-    uint64_t last_overlay_hash = 0;
+    uint32_t last_overlay_hash = 0;
+    bool overlay_hash_valid = false;
 
     std::deque<CachedPage> pages;
+    C3D_Tex* bd_page_lut[64][3]{};
+    rd::u8 last_page_group = 0xFFu;
+    rd::u16 last_page_sheet = 0xFFFFu;
+    rd::u32 last_page_offset = 0xFFFFFFFFu;
+    rd::u8 last_page_kind = 0xFFu;
+    C3D_Tex* last_page_tex = nullptr;
     rd::u32 vram_page_count = 0;
     bool last_linear_filter = true;
 
@@ -403,6 +420,7 @@ struct CtrMenuRendererPica::Impl {
 
     std::vector<MenuBatch> batches;
     std::vector<ObjectMvp> car_mvps;
+    std::vector<std::array<float, 3>> car_verts_scratch;
     ::u32 vp_px = 0, vp_py = 0, vp_pw = 240, vp_ph = 320;
     bool vp_scissor = false;
     PicaMenuStats stats{};
@@ -436,9 +454,17 @@ struct CtrMenuRendererPica::Impl {
                        static_cast<unsigned long>(vramSpaceFree() / 1024u));
         }
         vram_page_count = 0;
+        std::memset(bd_page_lut, 0, sizeof(bd_page_lut));
+        last_page_group = 0xFFu;
+        last_page_sheet = 0xFFFFu;
+        last_page_offset = 0xFFFFFFFFu;
+        last_page_kind = 0xFFu;
+        last_page_tex = nullptr;
         last_panel_hash = 0;
+        panel_hash_valid = false;
         last_panel_page = -2;
         last_overlay_hash = 0;
+        overlay_hash_valid = false;
         tables_valid = false;
         car_trans_valid = false;
         resources_ready = false;
@@ -505,17 +531,32 @@ struct CtrMenuRendererPica::Impl {
             car_trans_valid = true;
         }
         tables_valid = true;
-        last_panel_hash = 0;
-        last_overlay_hash = 0;
+        panel_hash_valid = false;
+        overlay_hash_valid = false;
     }
 
     C3D_Tex* get_or_upload_page(const rd::gfx::LisaTextures& textures, rd::u8 group,
                                 rd::u16 sheet_idx, rd::u32 page_offset, rd::u8 kind,
                                 void* staging = nullptr, bool allow_vram = false) {
+        if (group == 0 && page_offset == 0 && sheet_idx < 64u && kind < 3u) {
+            if (C3D_Tex* hit = bd_page_lut[sheet_idx][kind]) return hit;
+        }
+        if (last_page_tex && last_page_group == group && last_page_sheet == sheet_idx &&
+            last_page_offset == page_offset && last_page_kind == kind) {
+            return last_page_tex;
+        }
         for (auto& p : pages) {
             if (p.group == group && p.sheet == sheet_idx &&
                 p.page_offset == page_offset && p.kind == kind) {
-                return &p.tex;
+                if (group == 0 && page_offset == 0 && sheet_idx < 64u && kind < 3u) {
+                    bd_page_lut[sheet_idx][kind] = &p.tex;
+                }
+                last_page_group = group;
+                last_page_sheet = sheet_idx;
+                last_page_offset = page_offset;
+                last_page_kind = kind;
+                last_page_tex = &p.tex;
+                return last_page_tex;
             }
         }
         if (sheet_idx >= textures.sheets.size()) return nullptr;
@@ -560,7 +601,16 @@ struct CtrMenuRendererPica::Impl {
         }
         if (entry.in_vram) ++vram_page_count;
         pages.push_back(entry);
-        return &pages.back().tex;
+        C3D_Tex* tex_ptr = &pages.back().tex;
+        if (group == 0 && page_offset == 0 && sheet_idx < 64u && kind < 3u) {
+            bd_page_lut[sheet_idx][kind] = tex_ptr;
+        }
+        last_page_group = group;
+        last_page_sheet = sheet_idx;
+        last_page_offset = page_offset;
+        last_page_kind = kind;
+        last_page_tex = tex_ptr;
+        return tex_ptr;
     }
 
     void emit_tri(PicaVert* vbo_dst, std::size_t& vert_count, int pass,
@@ -839,8 +889,10 @@ bool CtrMenuRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
     // Pass 1: panel_layer (hash-cached 512x256 GPU_RGBA4).
     const auto& pr = g.panel_rect;
     if (pr[3] > pr[1] && pr[2] >= pr[0] && g.panel_layer.size() >= 320u * 200u) {
-        const uint64_t ph = fnv1a_hash(g.panel_layer.data(), 320u * 200u);
-        if (ph != impl_->last_panel_hash || g.panel_page != impl_->last_panel_page) {
+        const uint32_t ph = fnv1a_hash_u32(g.panel_layer.data(), 320u * 200u);
+        if (!impl_->panel_hash_valid || ph != impl_->last_panel_hash ||
+            g.panel_page != impl_->last_panel_page) {
+            impl_->panel_hash_valid = true;
             impl_->last_panel_hash = ph;
             impl_->last_panel_page = g.panel_page;
             morton_swizzle_rect(g.panel_layer.data(), 320u, 200u, 320u,
@@ -860,8 +912,9 @@ bool CtrMenuRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
 
     // Pass 2: primary_surface.pixels overlay (logo, flags, previews, selection, corners, notices).
     if (ctx.primary_surface.pixels.size() >= 320u * 200u) {
-        const uint64_t oh = fnv1a_hash(ctx.primary_surface.pixels.data(), 320u * 200u);
-        if (oh != impl_->last_overlay_hash) {
+        const uint32_t oh = fnv1a_hash_u32(ctx.primary_surface.pixels.data(), 320u * 200u);
+        if (!impl_->overlay_hash_valid || oh != impl_->last_overlay_hash) {
+            impl_->overlay_hash_valid = true;
             impl_->last_overlay_hash = oh;
             morton_swizzle_rect(ctx.primary_surface.pixels.data(), 320u, 200u, 320u,
                                 impl_->overlay_lut_rgba5551.data(),
@@ -890,11 +943,8 @@ bool CtrMenuRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
             const auto& obj = md.scene.spatial_objects[obj_idx];
             if (obj.binding.mesh.empty()) continue;
 
-            const rd::u32 off = md.pass_offsets[pi];
-            const float off_x = static_cast<float>(off % 320u);
-            const float off_y = static_cast<float>(off / 320u);
-            const float cx_shift = 2.0f * (static_cast<float>(cam.screen_center_x) + off_x) / kMenuLogicalW - 1.0f;
-            const float cy_shift = 1.0f - 2.0f * (static_cast<float>(cam.screen_center_y) + off_y) / kMenuLogicalH;
+            const float cx_shift = 2.0f * static_cast<float>(md.passes[pi].x) / kMenuLogicalW - 1.0f;
+            const float cy_shift = 1.0f - 2.0f * static_cast<float>(md.passes[pi].y) / kMenuLogicalH;
 
             const auto& cpos = md.pass_cam_pos[pi];
             const auto& crot = md.pass_cam_rot[pi];
@@ -921,7 +971,8 @@ bool CtrMenuRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                 vcount > static_cast<rd::u32>(end - cur) / 12u) {
                 continue;
             }
-            std::vector<std::array<float, 3>> verts(vcount);
+            auto& verts = impl_->car_verts_scratch;
+            verts.resize(vcount);
             for (rd::u32 vi = 0; vi < vcount; ++vi) {
                 rd::i32 vx = 0, vy = 0, vz = 0;
                 read_i32_ptr(cur, end, vx);
