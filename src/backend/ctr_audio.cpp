@@ -39,6 +39,7 @@ struct HwVoiceSlot {
     float last_rate = 0.0f;
     float last_gain = -1.0f;
     bool looping = false;
+    bool finished = false;
     std::array<ndspWaveBuf, 2> wbuf{};
 };
 
@@ -75,6 +76,7 @@ struct CtrAudio::Impl {
         hs.last_rate = 0.0f;
         hs.last_gain = -1.0f;
         hs.looping = false;
+        hs.finished = false;
         std::memset(hs.wbuf.data(), 0, sizeof(hs.wbuf));
     }
 
@@ -194,6 +196,7 @@ struct CtrAudio::Impl {
         hs.last_rate = static_cast<float>(v.frequency);
         hs.last_gain = gain;
         hs.looping = want_loop;
+        hs.finished = false;
     }
 };
 
@@ -255,16 +258,27 @@ rd::u64 CtrAudio::mixed_frames() const noexcept {
     return impl_ ? impl_->mixed_frames : 0u;
 }
 
-void CtrAudio::fill_audio(rd::Engine& engine) {
+void CtrAudio::reset_clock() noexcept {
+    if (!available()) return;
+    impl_->last_sync_tick = svcGetSystemTick();
+    impl_->frac_frames = 0.0;
+}
+
+void CtrAudio::advance_clock(rd::Engine& engine) {
     if (!available()) return;
 
+    const auto& ctx = engine.context();
     auto& mixer = engine.context().mixer;
     const ::u64 now_tick = svcGetSystemTick();
     const ::u64 dt_ticks = (now_tick >= impl_->last_sync_tick) ? (now_tick - impl_->last_sync_tick) : 0ULL;
     impl_->last_sync_tick = now_tick;
 
+    if (ctx.platform.race_paused != 0 || ctx.game.race_load_stage != 0) {
+        return;
+    }
+
     const double dt_sec = std::clamp(
-        static_cast<double>(dt_ticks) / static_cast<double>(SYSCLOCK_ARM11), 0.0, 0.1);
+        static_cast<double>(dt_ticks) / static_cast<double>(SYSCLOCK_ARM11), 0.0, 2.0);
     const double total_frames = dt_sec * static_cast<double>(mixer.sample_rate()) + impl_->frac_frames;
     const rd::u32 frames = static_cast<rd::u32>(total_frames);
     impl_->frac_frames = total_frames - static_cast<double>(frames);
@@ -273,8 +287,15 @@ void CtrAudio::fill_audio(rd::Engine& engine) {
         mixer.advance_voices(frames);
         impl_->mixed_frames += frames;
     }
+}
 
-    if (mixer.disabled() || mixer.sample_rate() == 0) {
+void CtrAudio::fill_audio(rd::Engine& engine) {
+    if (!available()) return;
+
+    const auto& ctx = engine.context();
+    auto& mixer = engine.context().mixer;
+    if (ctx.platform.race_paused != 0 || ctx.game.race_load_stage != 0 ||
+        mixer.disabled() || mixer.sample_rate() == 0) {
         for (std::size_t i = 0; i < kHwChCount; ++i) {
             if (impl_->hw_slots[i].voice_slot != 0xFFu) impl_->stop_hw_slot(i);
         }
@@ -322,11 +343,17 @@ void CtrAudio::fill_audio(rd::Engine& engine) {
                 break;
             }
         }
-        if (match < 0 || (!hs.looping && !ndspChnIsPlaying(ch))) {
+        if (match < 0) {
             impl_->stop_hw_slot(hi);
             continue;
         }
         matched_desired[static_cast<std::size_t>(match)] = true;
+        if (!hs.looping && hs.wbuf[0].status == NDSP_WBUF_DONE) {
+            hs.finished = true;
+        }
+        if (hs.finished) {
+            continue;
+        }
         const auto& d = desired[static_cast<std::size_t>(match)];
         const float rate = static_cast<float>(d.voice->frequency);
         if (std::fabs(rate - hs.last_rate) > 1.0f) {
@@ -357,6 +384,16 @@ void CtrAudio::fill_audio(rd::Engine& engine) {
         const CachedPcm* pcm = impl_->get_or_upload_pcm(d.voice->sample);
         if (!pcm) continue;
         impl_->start_hw_slot(free_hi, d.slot, d.gen, *d.voice, *pcm, d.gain);
+    }
+
+    // If engine.tick() itself stalled on a load screen, do not fast-forward
+    // brand-new sounds triggered during that tick on the next frame.
+    const ::u64 end_tick = svcGetSystemTick();
+    const ::u64 tick_dt = (end_tick >= impl_->last_sync_tick) ? (end_tick - impl_->last_sync_tick) : 0ULL;
+    const double tick_sec = static_cast<double>(tick_dt) / static_cast<double>(SYSCLOCK_ARM11);
+    if (tick_sec > 0.1) {
+        impl_->last_sync_tick = end_tick;
+        impl_->frac_frames = 0.0;
     }
 }
 

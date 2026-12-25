@@ -4,6 +4,7 @@
 #include "backend/ctr_bottom_ui.hpp"
 #include "backend/ctr_cd_audio.hpp"
 #include "backend/ctr_log.hpp"
+#include "backend/ctr_menu_pica.hpp"
 #include "backend/ctr_profile.hpp"
 #include "backend/ctr_race_pica.hpp"
 #include "backend/ctr_swkbd.hpp"
@@ -139,7 +140,10 @@ int main(int, char**) {
     rd::ctr::CtrRaceRendererPica pica_race;
     const bool pica_ready = pica_race.init();
     bool pica_enabled = pica_ready;
-    rd::ctr::log_printf("INIT", "pica_race=%d", pica_ready ? 1 : 0);
+    rd::ctr::CtrMenuRendererPica pica_menu;
+    const bool pica_menu_ready = pica_menu.init();
+    rd::ctr::log_printf("INIT", "pica_race=%d pica_menu=%d", pica_ready ? 1 : 0,
+                        pica_menu_ready ? 1 : 0);
 
     rd::ctr::CtrAudio audio;
     audio.open(44100u);
@@ -355,9 +359,12 @@ int main(int, char**) {
                     rd::ctr::log_printf("SHOT", "saved %s ok=%d", path, shot_ok ? 1 : 0);
                 }
                 enh_clock.set_frozen(false);
+                audio.reset_clock();
                 prev_loop_ns = real_clock.monotonic_ns();
             }
         }
+
+        audio.advance_clock(engine);
 
         const bool pica_race_active = pica_enabled && pica_ready && in_race &&
                                       ctx->world.timing.active && !paused && page == 0 &&
@@ -446,6 +453,8 @@ int main(int, char**) {
                     (autotest.active() || !interp_active)
                         ? 1.0
                         : enh_clock.interpolation_alpha(true);
+                // Release menu GPU resources before baking track pages/VBOs so VRAM never collides.
+                pica_menu.release_resources();
                 // Bake static track/car VBOs and upload textures to VRAM BEFORE C3D_FrameBegin.
                 pica_race.ensure_track_ready(*ctx, video.is_linear());
                 const bool redraw_bottom = bottom_ui.needs_redraw();
@@ -502,6 +511,8 @@ int main(int, char**) {
                 video.clear_hud_overlay();
             }
 
+            ctx->services.skip_software_menu_3d =
+                pica_enabled && pica_menu_ready && !in_race && ctx->game.race_load_stage == 0;
             enh_clock.advance_realtime_ns(std::min<rd::u64>(dt_ns, 50'000'000ull));
             render_start_ns = 0;
             viewport_done_ns = 0;
@@ -511,6 +522,23 @@ int main(int, char**) {
             const rd::u64 t1 = real_clock.monotonic_ns();
             presented = (video.present_count() > prev_presents);
             tick_ms = static_cast<double>(t1 - t0) / 1'000'000.0;
+            const bool menu_gpu_now = ok && !in_race && pica_enabled && pica_menu_ready &&
+                                      ctx->menu_graphics.gpu_menu_active &&
+                                      ctx->game.race_load_stage == 0 &&
+                                      ctx->world.loading.top.empty();
+            if (menu_gpu_now) {
+                pica_menu.ensure_ready(*ctx, video.is_linear());
+                const bool redraw_bottom = bottom_ui.needs_redraw();
+                video.present_pica_race(
+                    [&] { pica_menu.prepare_frame(*ctx, video.is_wide(), video.is_linear()); },
+                    [&] { pica_menu.draw_prepared(); },
+                    false, redraw_bottom);
+                if (redraw_bottom) bottom_ui.consume_redraw();
+                presented = true;
+                tick_ms = static_cast<double>(real_clock.monotonic_ns() - t0) / 1'000'000.0;
+            } else if (in_race || !ctx->menu_graphics.gpu_menu_active || !pica_enabled) {
+                pica_menu.release_resources();
+            }
             gpu_ms = presented ? video.last_present_ms() : 0.0;
             gpu_conv_ms = presented ? video.last_conv_ms() : 0.0;
             gpu_sync_ms = presented ? video.last_sync_ms() : 0.0;
@@ -524,7 +552,8 @@ int main(int, char**) {
                          ? static_cast<double>(t1 - viewport_done_ns) / 1'000'000.0
                          : 0.0;
             sim_ms = std::max(0.0, tick_ms - rnd_ms - gpu_ms);
-            draw_cmds = static_cast<rd::u32>(ctx->lisa.draw_commands.size());
+            draw_cmds = menu_gpu_now ? pica_menu.last_stats().triangles
+                                     : static_cast<rd::u32>(ctx->lisa.draw_commands.size());
         }
 
         if (presented) {
@@ -572,6 +601,7 @@ int main(int, char**) {
                 rd::ctr::log_printf("UI", "swkbd cancelled");
             }
             enh_clock.set_frozen(false);
+            audio.reset_clock();
             prev_loop_ns = real_clock.monotonic_ns();
         }
         if (save_after_name_commit && !ctx->menu.editing_name) {
@@ -657,19 +687,32 @@ int main(int, char**) {
         if (now_ms - last_log_ms >= 2000) {
             last_log_ms = now_ms;
             const auto m = rd::ctr::query_mem_stats();
+            const bool log_menu_pica = !cur_in_race && pica_enabled && pica_menu_ready &&
+                                       ctx->menu_graphics.gpu_menu_active;
+            const auto mstats = pica_menu.last_stats();
+            const double log_p_ms = log_menu_pica ? mstats.cpu_build_ms : pstats.cpu_build_ms;
+            const rd::u32 log_p_t = log_menu_pica ? mstats.triangles : pstats.triangles;
+            const rd::u32 log_p_b = log_menu_pica ? mstats.batches : pstats.batches;
+            const rd::u32 log_p_p = log_menu_pica ? mstats.cached_pages : pstats.cached_pages;
+            const rd::u32 log_p_vp = log_menu_pica ? mstats.vram_pages : pstats.vram_pages;
             rd::ctr::log_printf(
                 "STAT",
                 "%s(p%ld) fps=%.1f tick=%.1fms S=%.1f R=%.1f(L=%.1f H=%.1f) G=%.1f(C=%.1f S=%.1f) "
-                "A=%.1f | pica=%.1fms/%lut/%lub/%lup(v%lu) bv=%lu interp=%d | mus=t%ld/%d | "
+                "A=%.1f | pica=%.1fms/%lut/%lub/%lup(v%lu) bv=%lu c=%lu db=%lu lb=%lu op=0x%lx "
+                "interp=%d | mus=t%ld/%d | "
                 "heap=%lu/%lu lin=%lu/%lu vram=%lu KiB",
                 cur_state_label, static_cast<long>(cur_menu_page), fps, last_tick_ms, last_sim_ms,
                 last_rnd_ms, last_lisa_ms, last_hud_ms, last_gpu_conv_ms + last_gpu_sync_ms,
-                last_gpu_conv_ms, last_gpu_sync_ms, last_aud_ms, pstats.cpu_build_ms,
-                static_cast<unsigned long>(pstats.triangles),
-                static_cast<unsigned long>(pstats.batches),
-                static_cast<unsigned long>(pstats.cached_pages),
-                static_cast<unsigned long>(pstats.vram_pages),
+                last_gpu_conv_ms, last_gpu_sync_ms, last_aud_ms, log_p_ms,
+                static_cast<unsigned long>(log_p_t),
+                static_cast<unsigned long>(log_p_b),
+                static_cast<unsigned long>(log_p_p),
+                static_cast<unsigned long>(log_p_vp),
                 static_cast<unsigned long>(pstats.baked_verts),
+                static_cast<unsigned long>(pstats.candidates),
+                static_cast<unsigned long>(pstats.dyn_blend_tris),
+                static_cast<unsigned long>(pstats.line_blend_tris),
+                static_cast<unsigned long>(pstats.op_mask),
                 interp_active ? 1 : 0,
                 static_cast<long>(cd_audio.current_track()), cd_audio.is_playing() ? 1 : 0,
                 static_cast<unsigned long>(m.heap_used_kib),
@@ -750,6 +793,7 @@ int main(int, char**) {
 
     engine.shutdown();
     audio.close();
+    pica_menu.shutdown();
     pica_race.shutdown();
     bottom_ui.shutdown();
     video.close();

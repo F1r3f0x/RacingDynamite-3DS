@@ -21,6 +21,9 @@ struct PicaRaceStats {
     rd::u32 op_mask = 0;
     rd::u32 state_mask = 0;
     rd::u32 clipped_tris = 0;
+    rd::u32 candidates = 0;
+    rd::u32 dyn_blend_tris = 0;
+    rd::u32 line_blend_tris = 0;
     rd::u32 nonfinite_verts = 0;
     float min_w = 0.0f;
     float max_abs_ndc = 0.0f;

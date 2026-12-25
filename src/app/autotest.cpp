@@ -212,7 +212,7 @@ void CtrAutoTest::after_tick(rd::Engine& engine, const CtrVideoC3d& video, const
             if (ctx.menu.active_page == 23) {
                 menu_reached_ = true;
                 if (ctx.menu.control_delay == 0 && ctx.menu.opening_timer == 0.0 && stage_ticks_ >= 20) {
-                    capture_frame(video, "03_menu.ppm");
+                    capture_frame(video, "03_menu.ppm", pica_enabled && ctx.menu_graphics.gpu_menu_active);
                     queue_tap(KEY_A);
                     stage_ticks_ = 0;
                 }

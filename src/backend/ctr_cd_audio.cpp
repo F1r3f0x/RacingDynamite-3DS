@@ -18,8 +18,8 @@ namespace {
 
 constexpr rd::i64 kCdRate = 44100;
 constexpr rd::i64 kSector = kCdRate / 75; // 588 frames per 75 Hz CD sector
-constexpr std::size_t kHwBufCount = 4;
-constexpr rd::u32 kHwFramesPerBuf = 4096; // ~92.9 ms @ 44.1 kHz, 4 bufs = ~371.5 ms (64 KiB LinRAM)
+constexpr std::size_t kHwBufCount = 8; // ~92.9 ms @ 44.1 kHz, 8 bufs = ~743 ms (128 KiB LinRAM)
+constexpr rd::u32 kHwFramesPerBuf = 4096;
 
 std::string to_lower_ascii(std::string_view text) {
     std::string out(text);
@@ -519,6 +519,116 @@ void CtrCdAudio::hw_thread_loop() {
                     hw->worker_channels = ch;
                 }
                 apply_channel_volume(hw->channel, cmd_enabled);
+            }
+
+            // Pre-fill up to 4 wave buffers (~371 ms cushion) before queueing so
+            // heavy SD card I/O during initial menu/track load cannot starve music.
+            std::size_t prefilled = 0;
+            constexpr std::size_t kPrefillCount = 4;
+            for (std::size_t p = 0; p < kPrefillCount; ++p) {
+                if (hw->quit || hw->reached_end) break;
+                {
+                    LockGuard guard(&hw->lock);
+                    if (hw->cmd_generation != hw->applied_generation || !playing_) {
+                        prefilled = 0;
+                        break;
+                    }
+                    cmd_track = current_track_;
+                    cmd_sample = sample_;
+                    cmd_end_sample = end_sample_;
+                }
+                if (cmd_track < 1 || static_cast<std::size_t>(cmd_track) > tracks_.size()) {
+                    hw->reached_end = true;
+                    break;
+                }
+                const auto& tinfo = tracks_[static_cast<std::size_t>(cmd_track - 1)];
+                if (hw->worker_stream->track != cmd_track) {
+                    break;
+                }
+                const rd::i64 track_start_sample = static_cast<rd::i64>(tinfo.start_frame) * kSector;
+                const rd::i64 track_end_sample =
+                    static_cast<rd::i64>(tinfo.start_frame + tinfo.length_frames) * kSector;
+                const rd::i64 limit_sample = std::min(cmd_end_sample, track_end_sample);
+                const rd::i64 rem_cd_samples = limit_sample - cmd_sample;
+                if (rem_cd_samples <= 0) {
+                    LockGuard guard(&hw->lock);
+                    if (hw->cmd_generation != hw->applied_generation) {
+                        prefilled = 0;
+                        break;
+                    }
+                    if (cmd_sample >= cmd_end_sample) {
+                        sample_ = cmd_end_sample;
+                        current_frame_ = static_cast<rd::i32>(cmd_end_sample / kSector) - 1;
+                        hw->reached_end = true;
+                    }
+                    break;
+                }
+                const rd::i64 src_rate = hw->worker_stream->sample_rate;
+                const rd::i32 channels = hw->worker_stream->channels;
+                const rd::i64 offset_cd = cmd_sample - track_start_sample;
+                const rd::i64 src_pos =
+                    (src_rate == kCdRate) ? offset_cd : ((offset_cd * src_rate) / kCdRate);
+                const rd::i64 rem_src_frames =
+                    (src_rate == kCdRate)
+                        ? rem_cd_samples
+                        : std::max<rd::i64>(1, (rem_cd_samples * src_rate + kCdRate - 1) / kCdRate);
+                const rd::i64 want_frames =
+                    std::min<rd::i64>(static_cast<rd::i64>(kHwFramesPerBuf), rem_src_frames);
+                auto& buf = hw->wave_bufs[p];
+                const rd::i64 got_frames =
+                    hw->worker_stream->read_bulk(src_pos, buf.data_pcm16, want_frames);
+                if (got_frames <= 0) {
+                    hw->reached_end = (limit_sample >= cmd_end_sample);
+                    break;
+                }
+                bool found_nonzero = false;
+                const std::size_t total_i16 =
+                    static_cast<std::size_t>(got_frames) * static_cast<std::size_t>(channels);
+                for (std::size_t k = 0; k < total_i16; k += 16) {
+                    if (buf.data_pcm16[k] != 0) {
+                        found_nonzero = true;
+                        break;
+                    }
+                }
+                buf.nsamples = static_cast<rd::u32>(got_frames);
+                buf.status = NDSP_WBUF_FREE;
+                DSP_FlushDataCache(buf.data_pcm16, total_i16 * sizeof(rd::i16));
+                {
+                    LockGuard guard(&hw->lock);
+                    if (hw->cmd_generation != hw->applied_generation || !playing_) {
+                        prefilled = 0;
+                        break;
+                    }
+                    const rd::i64 advance_cd =
+                        (src_rate == kCdRate)
+                            ? got_frames
+                            : std::max<rd::i64>(1, (got_frames * kCdRate + src_rate / 2) / src_rate);
+                    sample_ = std::min(cmd_end_sample, sample_ + advance_cd);
+                    mixed_music_frames_ += static_cast<rd::u64>(got_frames);
+                    if (found_nonzero) nonzero_output_ = true;
+                    if (sample_ >= cmd_end_sample) {
+                        current_frame_ = static_cast<rd::i32>(cmd_end_sample / kSector) - 1;
+                        hw->reached_end = true;
+                    } else {
+                        current_frame_ = static_cast<rd::i32>(sample_ / kSector);
+                        while (current_track_ < static_cast<rd::i32>(tracks_.size()) &&
+                               current_frame_ >=
+                                   tracks_[static_cast<std::size_t>(current_track_ - 1)].start_frame +
+                                       tracks_[static_cast<std::size_t>(current_track_ - 1)].length_frames) {
+                            ++current_track_;
+                        }
+                    }
+                }
+                ++prefilled;
+            }
+            if (prefilled > 0) {
+                LockGuard guard(&hw->lock);
+                if (hw->cmd_generation == hw->applied_generation && playing_) {
+                    for (std::size_t k = 0; k < prefilled; ++k) {
+                        ndspChnWaveBufAdd(hw->channel, &hw->wave_bufs[k]);
+                    }
+                    hw->next_buf = prefilled % kHwBufCount;
+                }
             }
         }
 
