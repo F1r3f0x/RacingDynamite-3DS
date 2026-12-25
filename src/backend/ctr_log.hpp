@@ -18,8 +18,17 @@ MemStats query_mem_stats() noexcept;
 void log_open(const char* path, bool rotate_prev = true) noexcept;
 void log_close() noexcept;
 bool log_net_connected() noexcept;
+bool log_poll_screenshot_request() noexcept;
+bool log_send_frame(const char* tag, rd::u16 fb_w, rd::u16 fb_h,
+                    const rd::u8* bgr24_data, rd::u32 byte_len) noexcept;
 
 void log_printf(const char* tag, const char* fmt, ...) noexcept
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((format(printf, 2, 3)))
+#endif
+    ;
+
+void log_net_printf(const char* tag, const char* fmt, ...) noexcept
 #if defined(__GNUC__) || defined(__clang__)
     __attribute__((format(printf, 2, 3)))
 #endif

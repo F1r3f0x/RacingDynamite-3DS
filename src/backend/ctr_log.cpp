@@ -8,6 +8,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdarg>
 #include <cstdio>
@@ -30,6 +31,7 @@ struct LogState {
     ::u32* soc_buf = nullptr;
     bool soc_initialized = false;
     int sock = -1;
+    int net_eagain_streak = 0;
     ::u64 start_tick = 0;
     std::terminate_handler prev_terminate = nullptr;
 };
@@ -69,6 +71,7 @@ void close_net_unlocked() noexcept {
         ::close(g_log.sock);
         g_log.sock = -1;
     }
+    g_log.net_eagain_streak = 0;
     if (g_log.soc_initialized) {
         socExit();
         g_log.soc_initialized = false;
@@ -77,6 +80,24 @@ void close_net_unlocked() noexcept {
         std::free(g_log.soc_buf);
         g_log.soc_buf = nullptr;
     }
+}
+
+void write_file_line_unlocked(const char* tag, const char* msg) noexcept {
+    if (!g_log.fp) return;
+    const ::u64 elapsed_ms =
+        (svcGetSystemTick() - g_log.start_tick) * 1000ULL / static_cast<::u64>(SYSCLOCK_ARM11);
+    const unsigned long sec = static_cast<unsigned long>(elapsed_ms / 1000ULL);
+    const unsigned long ms = static_cast<unsigned long>(elapsed_ms % 1000ULL);
+
+    char line[576];
+    const int n = std::snprintf(line, sizeof(line), "[+%04lu.%03lu][%s] %s\n",
+                                sec, ms, tag ? tag : "LOG", msg ? msg : "");
+    if (n <= 0) return;
+    const std::size_t len = (static_cast<std::size_t>(n) < sizeof(line))
+                                ? static_cast<std::size_t>(n)
+                                : (sizeof(line) - 1u);
+    std::fwrite(line, 1, len, g_log.fp);
+    std::fflush(g_log.fp);
 }
 
 void try_connect_3dslink_unlocked() noexcept {
@@ -99,10 +120,7 @@ void try_connect_3dslink_unlocked() noexcept {
         return;
     }
 
-    const int flags = ::fcntl(fd, F_GETFL, 0);
-    if (flags >= 0) {
-        ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-    }
+    ::fcntl(fd, F_SETFL, O_NONBLOCK);
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
@@ -110,28 +128,48 @@ void try_connect_3dslink_unlocked() noexcept {
     addr.sin_port = htons(LINK3DS_COMM_PORT);
 
     bool connected = false;
+    int conn_errno = 0;
+    int poll_rc = 0;
+    int poll_revents = 0;
+    int peer_errno = 0;
+
     if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0) {
         connected = true;
-    } else if (errno == EINPROGRESS) {
-        pollfd pfd{};
-        pfd.fd = fd;
-        pfd.events = POLLOUT;
-        if (::poll(&pfd, 1, 750) > 0 && (pfd.revents & POLLOUT) != 0) {
-            int so_err = 0;
-            socklen_t so_len = sizeof(so_err);
-            if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) == 0 && so_err == 0) {
-                connected = true;
+    } else {
+        conn_errno = errno;
+        if (conn_errno == EINPROGRESS) {
+            pollfd pfd{};
+            pfd.fd = fd;
+            pfd.events = POLLOUT;
+            poll_rc = ::poll(&pfd, 1, 750);
+            poll_revents = pfd.revents;
+            if (poll_rc > 0) {
+                // Verify handshake completion via getpeername() instead of libctru's
+                // poll.h POLLERR/POLLHUP bits, which misclassify soc:U writable flags.
+                sockaddr_in peer{};
+                socklen_t peer_len = sizeof(peer);
+                if (::getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &peer_len) == 0) {
+                    connected = true;
+                } else {
+                    peer_errno = errno;
+                }
             }
         }
     }
 
     if (!connected) {
+        char diag[160];
+        std::snprintf(diag, sizeof(diag),
+                      "3dslink log connect skipped (conn_errno=%d poll_rc=%d revents=0x%x peer_errno=%d)",
+                      conn_errno, poll_rc, poll_revents, peer_errno);
+        write_file_line_unlocked("NET", diag);
         ::close(fd);
         close_net_unlocked();
         return;
     }
 
     g_log.sock = fd;
+    g_log.net_eagain_streak = 0;
 }
 
 void write_line_unlocked(const char* tag, const char* msg) noexcept {
@@ -153,10 +191,33 @@ void write_line_unlocked(const char* tag, const char* msg) noexcept {
         std::fflush(g_log.fp);
     }
     if (g_log.sock >= 0) {
-        const ssize_t sent = ::send(g_log.sock, line, len, MSG_DONTWAIT);
-        if (sent < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+        // Socket is already O_NONBLOCK via fcntl; pass 0 flags to avoid soc:U sendto flag quirks.
+        const ssize_t sent = ::send(g_log.sock, line, len, 0);
+        if (sent > 0) {
+            g_log.net_eagain_streak = 0;
+        } else if (sent == 0) {
+            write_file_line_unlocked("NET", "log socket closed (sent=0)");
             ::close(g_log.sock);
             g_log.sock = -1;
+            g_log.net_eagain_streak = 0;
+        } else {
+            const int err = errno;
+            if (err == EAGAIN || err == EWOULDBLOCK) {
+                if (++g_log.net_eagain_streak >= 16) {
+                    write_file_line_unlocked("NET", "log socket stalled (16x EAGAIN); closing");
+                    ::close(g_log.sock);
+                    g_log.sock = -1;
+                    g_log.net_eagain_streak = 0;
+                }
+            } else {
+                char diag[96];
+                std::snprintf(diag, sizeof(diag), "log socket send error (sent=%d errno=%d); closing",
+                              static_cast<int>(sent), err);
+                write_file_line_unlocked("NET", diag);
+                ::close(g_log.sock);
+                g_log.sock = -1;
+                g_log.net_eagain_streak = 0;
+            }
         }
     }
 }
@@ -185,6 +246,52 @@ void write_line_unlocked(const char* tag, const char* msg) noexcept {
         }
     }
     std::abort();
+}
+
+bool send_all_locked(const void* data, std::size_t len, rd::u32 timeout_ms) noexcept {
+    if (g_log.sock < 0 || !data || len == 0) return false;
+    const auto* ptr = static_cast<const rd::u8*>(data);
+    std::size_t offset = 0;
+    const ::u64 start_tick = svcGetSystemTick();
+    const ::u64 timeout_ticks =
+        static_cast<::u64>(timeout_ms) * (static_cast<::u64>(SYSCLOCK_ARM11) / 1000ULL);
+
+    while (offset < len) {
+        const std::size_t chunk = std::min<std::size_t>(4096u, len - offset);
+        const ssize_t sent = ::send(g_log.sock, ptr + offset, chunk, 0);
+        if (sent > 0) {
+            offset += static_cast<std::size_t>(sent);
+            g_log.net_eagain_streak = 0;
+            continue;
+        }
+        if (sent == 0) {
+            write_file_line_unlocked("NET", "frame send closed (sent=0)");
+            ::close(g_log.sock);
+            g_log.sock = -1;
+            g_log.net_eagain_streak = 0;
+            return false;
+        }
+        const int err = errno;
+        if (err == EAGAIN || err == EWOULDBLOCK) {
+            if ((svcGetSystemTick() - start_tick) >= timeout_ticks) {
+                write_file_line_unlocked("NET", "frame send timed out; closing log socket");
+                ::close(g_log.sock);
+                g_log.sock = -1;
+                g_log.net_eagain_streak = 0;
+                return false;
+            }
+            svcSleepThread(2'000'000LL);
+            continue;
+        }
+        char diag[96];
+        std::snprintf(diag, sizeof(diag), "frame send error (errno=%d); closing log socket", err);
+        write_file_line_unlocked("NET", diag);
+        ::close(g_log.sock);
+        g_log.sock = -1;
+        g_log.net_eagain_streak = 0;
+        return false;
+    }
+    return true;
 }
 
 } // namespace
@@ -261,6 +368,63 @@ bool log_net_connected() noexcept {
     return ok;
 }
 
+bool log_poll_screenshot_request() noexcept {
+    if (!g_log.lock_init) return false;
+    LightLock_Lock(&g_log.lock);
+    bool requested = false;
+    if (g_log.sock >= 0) {
+        char buf[16];
+        const ssize_t n = ::recv(g_log.sock, buf, sizeof(buf), 0);
+        if (n > 0) {
+            for (ssize_t i = 0; i < n; ++i) {
+                if (buf[i] == 'S' || buf[i] == 's') {
+                    requested = true;
+                }
+            }
+        } else if (n == 0) {
+            write_file_line_unlocked("NET", "log socket closed by peer (recv=0)");
+            ::close(g_log.sock);
+            g_log.sock = -1;
+            g_log.net_eagain_streak = 0;
+        } else {
+            const int err = errno;
+            if (err != EAGAIN && err != EWOULDBLOCK) {
+                char diag[96];
+                std::snprintf(diag, sizeof(diag), "log socket recv error (errno=%d); closing", err);
+                write_file_line_unlocked("NET", diag);
+                ::close(g_log.sock);
+                g_log.sock = -1;
+                g_log.net_eagain_streak = 0;
+            }
+        }
+    }
+    LightLock_Unlock(&g_log.lock);
+    return requested;
+}
+
+bool log_send_frame(const char* tag, rd::u16 fb_w, rd::u16 fb_h,
+                    const rd::u8* bgr24_data, rd::u32 byte_len) noexcept {
+    if (!g_log.lock_init || !bgr24_data || byte_len == 0 || fb_w == 0 || fb_h == 0) {
+        return false;
+    }
+    LightLock_Lock(&g_log.lock);
+    bool ok = false;
+    if (g_log.sock >= 0) {
+        char hdr[160];
+        const int hn = std::snprintf(
+            hdr, sizeof(hdr), "@RD_FRAME %s %u %u %lu\n",
+            (tag && tag[0]) ? tag : "frame",
+            static_cast<unsigned>(fb_w), static_cast<unsigned>(fb_h),
+            static_cast<unsigned long>(byte_len));
+        if (hn > 0 && static_cast<std::size_t>(hn) < sizeof(hdr)) {
+            ok = send_all_locked(hdr, static_cast<std::size_t>(hn), 3000u) &&
+                 send_all_locked(bgr24_data, byte_len, 3000u);
+        }
+    }
+    LightLock_Unlock(&g_log.lock);
+    return ok;
+}
+
 void log_printf(const char* tag, const char* fmt, ...) noexcept {
     if (!g_log.lock_init || !fmt) return;
 
@@ -273,6 +437,61 @@ void log_printf(const char* tag, const char* fmt, ...) noexcept {
     LightLock_Lock(&g_log.lock);
     if (g_log.fp || g_log.sock >= 0) {
         write_line_unlocked(tag, msg);
+    }
+    LightLock_Unlock(&g_log.lock);
+}
+
+void log_net_printf(const char* tag, const char* fmt, ...) noexcept {
+    if (!g_log.lock_init || !fmt) return;
+
+    char msg[512];
+    va_list args;
+    va_start(args, fmt);
+    std::vsnprintf(msg, sizeof(msg), fmt, args);
+    va_end(args);
+
+    LightLock_Lock(&g_log.lock);
+    if (g_log.sock >= 0) {
+        const ::u64 elapsed_ms =
+            (svcGetSystemTick() - g_log.start_tick) * 1000ULL / static_cast<::u64>(SYSCLOCK_ARM11);
+        const unsigned long sec = static_cast<unsigned long>(elapsed_ms / 1000ULL);
+        const unsigned long ms = static_cast<unsigned long>(elapsed_ms % 1000ULL);
+
+        char line[576];
+        const int n = std::snprintf(line, sizeof(line), "[+%04lu.%03lu][%s] %s\n",
+                                    sec, ms, tag ? tag : "NET", msg);
+        if (n > 0) {
+            const std::size_t len = (static_cast<std::size_t>(n) < sizeof(line))
+                                        ? static_cast<std::size_t>(n)
+                                        : (sizeof(line) - 1u);
+            const ssize_t sent = ::send(g_log.sock, line, len, 0);
+            if (sent > 0) {
+                g_log.net_eagain_streak = 0;
+            } else if (sent == 0) {
+                write_file_line_unlocked("NET", "log socket closed (sent=0)");
+                ::close(g_log.sock);
+                g_log.sock = -1;
+                g_log.net_eagain_streak = 0;
+            } else {
+                const int err = errno;
+                if (err == EAGAIN || err == EWOULDBLOCK) {
+                    if (++g_log.net_eagain_streak >= 16) {
+                        write_file_line_unlocked("NET", "log socket stalled (16x EAGAIN); closing");
+                        ::close(g_log.sock);
+                        g_log.sock = -1;
+                        g_log.net_eagain_streak = 0;
+                    }
+                } else {
+                    char diag[96];
+                    std::snprintf(diag, sizeof(diag), "log socket send error (sent=%d errno=%d); closing",
+                                  static_cast<int>(sent), err);
+                    write_file_line_unlocked("NET", diag);
+                    ::close(g_log.sock);
+                    g_log.sock = -1;
+                    g_log.net_eagain_streak = 0;
+                }
+            }
+        }
     }
     LightLock_Unlock(&g_log.lock);
 }

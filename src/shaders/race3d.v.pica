@@ -2,9 +2,11 @@
 
 ; Uniforms
 .fvec tintClr
+.fvec mvp[4]
+.fvec zBias
 
-; Constants (1/255, 0, 1, 0)
-.constf myconst(0.00392156862745, 0.0, 1.0, 0.0)
+; Constants (0, 1, 0, 0)
+.constf myconst(0.0, 1.0, 0.0, 0.0)
 
 ; Outputs
 .out outpos position
@@ -17,9 +19,15 @@
 .alias inclr v2
 
 .proc main
-	mov outpos, inpos
-	mov outtc0, intex
-	mul r0, myconst.xxxx, inclr
-	mul outclr, tintClr, r0
+	dp4 r0.x, mvp[0], inpos
+	dp4 r0.y, mvp[1], inpos
+	dp4 r0.z, mvp[2], inpos
+	dp4 r0.w, mvp[3], inpos
+	mul r1.x, zBias.x, r0.w
+	add r0.z, r0.z, r1.x
+	mov outpos, r0
+	mov outtc0.xy, intex
+	mov outtc0.zw, myconst.xy
+	mul outclr, tintClr, inclr
 	end
 .end

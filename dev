@@ -3,10 +3,10 @@ set -euo pipefail
 
 project_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 image=docker.io/devkitpro/devkitarm:20260610
-usage="Usage: $0 [build|build-core|emu|send 3DS_IP [--log]|test-3ds|test-host|prepare-assets ...|update-upstream|clean|editor]"
+usage="Usage: $0 [build|build-core|emu|send 3DS_IP [--log]|logs|test-3ds|test-host|prepare-assets ...|update-upstream|clean|editor]"
 
 container() {
-    podman run --rm --volume "$project_dir:/workspace" --workdir /workspace "$@"
+    podman run --rm --init --volume "$project_dir:/workspace" --workdir /workspace "$@"
 }
 
 configure_3ds() {
@@ -74,14 +74,29 @@ case "${1:-build}" in
         fi
         "$project_dir/dev" build
         if (( stream_log )); then
-            mkdir -p "$project_dir/build"
-            echo "Streaming 3DS logs live (also saving to build/3ds-device.log; Ctrl+C to stop)..."
-            container --network host "$image" \
-                stdbuf -oL /opt/devkitpro/tools/bin/3dslink -s -a "$2" build/3ds/RacingDynamite.3dsx \
-                | tee "$project_dir/build/3ds-device.log"
+            python3 "$project_dir/tools/send_3ds.py" \
+                --image "$image" \
+                --project-dir "$project_dir" \
+                --ip "$2" \
+                --file build/3ds/RacingDynamite.3dsx \
+                --log \
+                --log-file "$project_dir/build/3ds-device.log"
         else
-            container --network host "$image" /opt/devkitpro/tools/bin/3dslink -a "$2" build/3ds/RacingDynamite.3dsx
+            python3 "$project_dir/tools/send_3ds.py" \
+                --image "$image" \
+                --project-dir "$project_dir" \
+                --ip "$2" \
+                --file build/3ds/RacingDynamite.3dsx
         fi
+        ;;
+    logs)
+        if (( $# > 1 )); then
+            echo "Usage: $0 logs" >&2
+            exit 2
+        fi
+        python3 "$project_dir/tools/send_3ds.py" \
+            --listen-only \
+            --log-file "$project_dir/build/3ds-device.log"
         ;;
     test-3ds)
         shift

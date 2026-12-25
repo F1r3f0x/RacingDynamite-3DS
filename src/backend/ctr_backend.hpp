@@ -73,6 +73,11 @@ class CtrInput final : public rd::hal::IInputSource {
         filter_toggle_ = false;
         return v;
     }
+    bool consume_screenshot_request() noexcept {
+        const bool v = screenshot_requested_;
+        screenshot_requested_ = false;
+        return v;
+    }
 
   private:
     void sync_key(rd::u8 code, bool down);
@@ -93,6 +98,7 @@ class CtrInput final : public rd::hal::IInputSource {
     bool quit_ = false;
     bool aspect_toggle_ = false;
     bool filter_toggle_ = false;
+    bool screenshot_requested_ = false;
     std::array<bool, 256> held_keys_{};
     std::deque<rd::hal::KeyEvent> events_;
 };

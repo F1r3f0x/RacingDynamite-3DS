@@ -6,6 +6,7 @@
 
 #include <functional>
 #include <memory>
+#include <span>
 
 namespace rd::ctr {
 
@@ -27,19 +28,22 @@ class CtrVideoC3d final : public rd::hal::IVideoOutput {
     void set_bottom_drawer(BottomDrawFn fn);
     void set_suppress_present(bool suppress) noexcept;
     void clear_hud_overlay() noexcept;
-    void update_hud_overlay(const rd::hal::FrameView& frame);
+    void update_hud_overlay(const rd::hal::FrameView& frame, std::span<const rd::u8> panel_lookup);
     void present_pica_race(const std::function<void()>& prepare_fn,
-                           const std::function<void()>& draw_3d_fn, bool draw_hud);
+                           const std::function<void()>& draw_3d_fn, bool draw_hud,
+                           bool redraw_bottom = true);
     void present_ui_only();
 
     void toggle_aspect() noexcept;
     void toggle_filter() noexcept;
     bool save_last_frame_ppm(const char* path) const;
     bool save_top_framebuffer_ppm(const char* path) const;
+    bool capture_framebuffers_to_log(const char* tag) const;
     bool last_frame_has_content() const noexcept;
 
     bool is_wide() const noexcept;
     bool is_linear() const noexcept;
+    bool gpu_hung() const noexcept;
     rd::u32 mode_width() const noexcept;
     rd::u32 mode_height() const noexcept;
     rd::u64 present_count() const noexcept;

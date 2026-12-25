@@ -1,29 +1,200 @@
 #include "backend/ctr_audio.hpp"
 
+#include "backend/ctr_log.hpp"
+
 #include <rd/core/engine.hpp>
 
 #include <3ds.h>
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
+#include <memory>
+#include <unordered_map>
+#include <vector>
 
 namespace rd::ctr {
 
 namespace {
-constexpr std::size_t kMaxBufCount = 6;
-constexpr int kChannel = 0;
+// Channel 0 reserved idle (legacy PCM), Channel 1 exclusively owned by CtrCdAudio (music).
+constexpr int kFirstHwCh = 2;
+constexpr std::size_t kHwChCount = 8; // ndsp channels 2..9 (Ignition uses up to 6 race voices).
+
+struct CachedPcm {
+    std::weak_ptr<const rd::formats::SoundSampleData> owner;
+    void* data = nullptr;
+    std::size_t bytes = 0;
+    rd::i32 length = 0;
+    rd::i32 loop_start = 0;
+    rd::i32 loop_length = 0;
+    rd::i32 bits_per_sample = 8;
+};
+
+struct HwVoiceSlot {
+    rd::u8 voice_slot = 0xFFu;
+    rd::i16 generation = 0;
+    const rd::formats::SoundSampleData* sample_ptr = nullptr;
+    std::shared_ptr<const rd::formats::SoundSampleData> sample_keepalive;
+    float last_rate = 0.0f;
+    float last_gain = -1.0f;
+    bool looping = false;
+    std::array<ndspWaveBuf, 2> wbuf{};
+};
+
+inline float compute_gain(rd::i32 voice_vol, rd::i32 master_vol, rd::u32 voice_limit) noexcept {
+    const float v = static_cast<float>(std::max<rd::i32>(0, voice_vol)) * (1.0f / 65536.0f);
+    const float m = static_cast<float>(std::max<rd::i32>(0, master_vol)) * (1.0f / 65536.0f);
+    const float norm = 2.0f / static_cast<float>(std::max<rd::u32>(2u, voice_limit));
+    return std::clamp(v * m * norm, 0.0f, 1.0f);
+}
+
 } // namespace
 
 struct CtrAudio::Impl {
     bool available = false;
-    rd::u32 sample_rate = 22050;
-    rd::u32 frames_per_buf = 1024;
-    std::size_t buf_count = 4;
-    std::size_t next_buf = 0;
+    rd::u32 sample_rate = 44100u;
     rd::u64 mixed_frames = 0;
-    rd::i16* pcm_slab = nullptr;
-    std::array<ndspWaveBuf, kMaxBufCount> wave_bufs{};
+    ::u64 last_sync_tick = 0;
+    double frac_frames = 0.0;
+    std::array<HwVoiceSlot, kHwChCount> hw_slots{};
+    std::unordered_map<const rd::formats::SoundSampleData*, CachedPcm> pcm_cache;
+    bool cache_alloc_warned = false;
+
+    void stop_hw_slot(std::size_t idx) noexcept {
+        auto& hs = hw_slots[idx];
+        const int ch = kFirstHwCh + static_cast<int>(idx);
+        ndspChnWaveBufClear(ch);
+        ndspChnReset(ch);
+        ndspChnInitParams(ch);
+        ndspChnSetInterp(ch, NDSP_INTERP_LINEAR);
+        hs.voice_slot = 0xFFu;
+        hs.generation = 0;
+        hs.sample_ptr = nullptr;
+        hs.sample_keepalive.reset();
+        hs.last_rate = 0.0f;
+        hs.last_gain = -1.0f;
+        hs.looping = false;
+        std::memset(hs.wbuf.data(), 0, sizeof(hs.wbuf));
+    }
+
+    void prune_expired_cache() noexcept {
+        for (auto it = pcm_cache.begin(); it != pcm_cache.end();) {
+            if (it->second.owner.expired()) {
+                if (it->second.data) linearFree(it->second.data);
+                it = pcm_cache.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    void clear_all_cache() noexcept {
+        for (auto& kv : pcm_cache) {
+            if (kv.second.data) linearFree(kv.second.data);
+        }
+        pcm_cache.clear();
+        cache_alloc_warned = false;
+    }
+
+    const CachedPcm* get_or_upload_pcm(const std::shared_ptr<const rd::formats::SoundSampleData>& sample) {
+        if (!sample || sample->length <= 0) return nullptr;
+        const auto* ptr = sample.get();
+        if (auto it = pcm_cache.find(ptr); it != pcm_cache.end()) {
+            if (!it->second.owner.expired()) return &it->second;
+            if (it->second.data) linearFree(it->second.data);
+            pcm_cache.erase(it);
+        }
+        if (sample->bits_per_sample != 8 && sample->bits_per_sample != 16) return nullptr;
+        const std::size_t stride = (sample->bits_per_sample == 16) ? 2u : 1u;
+        const std::size_t bytes = static_cast<std::size_t>(sample->length) * stride;
+        if (bytes == 0 || sample->pcm.size() < bytes) return nullptr;
+
+        void* dst = linearAlloc(bytes);
+        if (!dst) {
+            prune_expired_cache();
+            dst = linearAlloc(bytes);
+        }
+        if (!dst) {
+            if (!cache_alloc_warned) {
+                cache_alloc_warned = true;
+                log_printf("AUDIO", "WARN: linearAlloc(%lu) failed for SFX sample (lin_free=%lu KiB)",
+                           static_cast<unsigned long>(bytes),
+                           static_cast<unsigned long>(linearSpaceFree() / 1024u));
+            }
+            return nullptr;
+        }
+        std::memcpy(dst, sample->pcm.data(), bytes);
+        DSP_FlushDataCache(dst, static_cast<::u32>(bytes));
+
+        CachedPcm entry{};
+        entry.owner = sample;
+        entry.data = dst;
+        entry.bytes = bytes;
+        entry.length = sample->length;
+        entry.loop_start = sample->loop_start;
+        entry.loop_length = sample->loop_length;
+        entry.bits_per_sample = sample->bits_per_sample;
+        auto [it, ok] = pcm_cache.emplace(ptr, std::move(entry));
+        return ok ? &it->second : nullptr;
+    }
+
+    void start_hw_slot(std::size_t idx, rd::u8 vslot, rd::i16 gen,
+                       const rd::audio::Voice& v, const CachedPcm& pcm, float gain) noexcept {
+        stop_hw_slot(idx);
+        auto& hs = hw_slots[idx];
+        const int ch = kFirstHwCh + static_cast<int>(idx);
+        const bool is16 = (pcm.bits_per_sample == 16);
+        const std::size_t stride = is16 ? 2u : 1u;
+        const rd::u32 total_len = static_cast<rd::u32>(pcm.length);
+        const rd::u32 start_pos = std::min<rd::u32>(v.position_int, total_len - 1u);
+
+        ndspChnSetFormat(ch, is16 ? NDSP_FORMAT_MONO_PCM16 : NDSP_FORMAT_MONO_PCM8);
+        ndspChnSetInterp(ch, NDSP_INTERP_LINEAR);
+        ndspChnSetRate(ch, static_cast<float>(v.frequency));
+        float mix[12]{};
+        mix[0] = gain;
+        mix[1] = gain;
+        ndspChnSetMix(ch, mix);
+
+        auto* base = static_cast<rd::u8*>(pcm.data);
+        auto bind_buf = [&](ndspWaveBuf& wb, rd::u32 offset, rd::u32 count, bool loop) {
+            std::memset(&wb, 0, sizeof(wb));
+            wb.data_pcm8 = reinterpret_cast<::s8*>(base + static_cast<std::size_t>(offset) * stride);
+            wb.nsamples = count;
+            wb.looping = loop;
+            wb.status = NDSP_WBUF_FREE;
+            ndspChnWaveBufAdd(ch, &wb);
+        };
+
+        const bool want_loop = (v.loop_remaining != 0) && (pcm.loop_start >= 0) &&
+                               (pcm.loop_length > 0) &&
+                               (static_cast<rd::i64>(pcm.loop_start) + pcm.loop_length <= pcm.length);
+        if (!want_loop) {
+            bind_buf(hs.wbuf[0], start_pos, total_len - start_pos, false);
+        } else {
+            const rd::u32 ls = static_cast<rd::u32>(pcm.loop_start);
+            const rd::u32 ll = static_cast<rd::u32>(pcm.loop_length);
+            const rd::u32 le = ls + ll;
+            if (start_pos < ls) {
+                bind_buf(hs.wbuf[0], start_pos, ls - start_pos, false);
+                bind_buf(hs.wbuf[1], ls, ll, true);
+            } else if (start_pos > ls && start_pos < le) {
+                bind_buf(hs.wbuf[0], start_pos, le - start_pos, false);
+                bind_buf(hs.wbuf[1], ls, ll, true);
+            } else {
+                bind_buf(hs.wbuf[0], ls, ll, true);
+            }
+        }
+
+        hs.voice_slot = vslot;
+        hs.generation = gen;
+        hs.sample_ptr = v.sample.get();
+        hs.sample_keepalive = v.sample;
+        hs.last_rate = static_cast<float>(v.frequency);
+        hs.last_gain = gain;
+        hs.looping = want_loop;
+    }
 };
 
 CtrAudio::CtrAudio() : impl_(std::make_unique<Impl>()) {}
@@ -36,56 +207,24 @@ bool CtrAudio::open(rd::u32 sample_rate) {
     close();
     if (!impl_) impl_ = std::make_unique<Impl>();
 
-    if (sample_rate >= 44100u) {
-        impl_->sample_rate = 44100u;
-        impl_->frames_per_buf = 2048u; // ~46.4 ms/buf, 4 bufs = ~185.8 ms (32 KiB LinRAM)
-        impl_->buf_count = 4;
-    } else {
-        impl_->sample_rate = 22050u;
-        impl_->frames_per_buf = 1024u; // ~46.4 ms/buf, 6 bufs = ~278.6 ms (24 KiB LinRAM)
-        impl_->buf_count = 6;
-    }
-
     // Missing sdmc:/3ds/dspfirm.cdc causes ndspInit() to fail gracefully on real 3DS.
     if (R_FAILED(ndspInit())) {
         impl_->available = false;
         return false;
     }
 
-    const std::size_t samples_per_buf = static_cast<std::size_t>(impl_->frames_per_buf) * 2u;
-    const std::size_t total_bytes = impl_->buf_count * samples_per_buf * sizeof(rd::i16);
-    impl_->pcm_slab = static_cast<rd::i16*>(linearAlloc(total_bytes));
-    if (!impl_->pcm_slab) {
-        ndspExit();
-        impl_->available = false;
-        return false;
-    }
-
-    std::memset(impl_->pcm_slab, 0, total_bytes);
-    std::memset(impl_->wave_bufs.data(), 0, sizeof(impl_->wave_bufs));
-
+    impl_->sample_rate = (sample_rate >= 11025u) ? sample_rate : 44100u;
     ndspSetOutputMode(NDSP_OUTPUT_STEREO);
-    ndspChnReset(kChannel);
-    ndspChnInitParams(kChannel);
-    ndspChnSetInterp(kChannel, NDSP_INTERP_LINEAR);
-    ndspChnSetRate(kChannel, static_cast<float>(impl_->sample_rate));
-    ndspChnSetFormat(kChannel, NDSP_FORMAT_STEREO_PCM16);
-
-    float mix[12] = {};
-    mix[0] = 1.0f;
-    mix[1] = 1.0f;
-    ndspChnSetMix(kChannel, mix);
-
-    for (std::size_t i = 0; i < impl_->buf_count; ++i) {
-        auto& wb = impl_->wave_bufs[i];
-        wb.data_pcm16 = impl_->pcm_slab + i * samples_per_buf;
-        wb.nsamples = impl_->frames_per_buf; // Stereo sample frames for NDSP_FORMAT_STEREO_PCM16
-        wb.looping = false;
-        wb.status = NDSP_WBUF_FREE;
+    for (std::size_t i = 0; i < kHwChCount; ++i) {
+        const int ch = kFirstHwCh + static_cast<int>(i);
+        ndspChnReset(ch);
+        ndspChnInitParams(ch);
+        ndspChnSetInterp(ch, NDSP_INTERP_LINEAR);
     }
 
-    impl_->next_buf = 0;
     impl_->mixed_frames = 0;
+    impl_->frac_frames = 0.0;
+    impl_->last_sync_tick = svcGetSystemTick();
     impl_->available = true;
     return true;
 }
@@ -93,17 +232,15 @@ bool CtrAudio::open(rd::u32 sample_rate) {
 void CtrAudio::close() {
     if (!impl_) return;
     if (impl_->available) {
-        ndspChnWaveBufClear(kChannel);
-        ndspChnReset(kChannel);
+        for (std::size_t i = 0; i < kHwChCount; ++i) {
+            impl_->stop_hw_slot(i);
+        }
+        impl_->clear_all_cache();
         ndspExit();
         impl_->available = false;
+    } else {
+        impl_->clear_all_cache();
     }
-    if (impl_->pcm_slab) {
-        linearFree(impl_->pcm_slab);
-        impl_->pcm_slab = nullptr;
-    }
-    std::memset(impl_->wave_bufs.data(), 0, sizeof(impl_->wave_bufs));
-    impl_->next_buf = 0;
 }
 
 bool CtrAudio::available() const noexcept {
@@ -111,7 +248,7 @@ bool CtrAudio::available() const noexcept {
 }
 
 rd::u32 CtrAudio::sample_rate() const noexcept {
-    return impl_ ? impl_->sample_rate : 22050u;
+    return impl_ ? impl_->sample_rate : 44100u;
 }
 
 rd::u64 CtrAudio::mixed_frames() const noexcept {
@@ -121,57 +258,120 @@ rd::u64 CtrAudio::mixed_frames() const noexcept {
 void CtrAudio::fill_audio(rd::Engine& engine) {
     if (!available()) return;
 
-    const std::size_t samples_per_buf = static_cast<std::size_t>(impl_->frames_per_buf) * 2u;
-    const std::size_t byte_size = samples_per_buf * sizeof(rd::i16);
+    auto& mixer = engine.context().mixer;
+    const ::u64 now_tick = svcGetSystemTick();
+    const ::u64 dt_ticks = (now_tick >= impl_->last_sync_tick) ? (now_tick - impl_->last_sync_tick) : 0ULL;
+    impl_->last_sync_tick = now_tick;
 
-    for (std::size_t iter = 0; iter < impl_->buf_count; ++iter) {
-        auto& buf = impl_->wave_bufs[impl_->next_buf];
-        if (buf.status != NDSP_WBUF_FREE && buf.status != NDSP_WBUF_DONE) {
-            break;
-        }
+    const double dt_sec = std::clamp(
+        static_cast<double>(dt_ticks) / static_cast<double>(SYSCLOCK_ARM11), 0.0, 0.1);
+    const double total_frames = dt_sec * static_cast<double>(mixer.sample_rate()) + impl_->frac_frames;
+    const rd::u32 frames = static_cast<rd::u32>(total_frames);
+    impl_->frac_frames = total_frames - static_cast<double>(frames);
 
-        engine.mix_audio(std::span<rd::i16>(buf.data_pcm16, samples_per_buf));
-        buf.nsamples = impl_->frames_per_buf;
-        buf.status = NDSP_WBUF_FREE;
-        DSP_FlushDataCache(buf.data_pcm16, byte_size);
-        ndspChnWaveBufAdd(kChannel, &buf);
-
-        impl_->mixed_frames += impl_->frames_per_buf;
-        impl_->next_buf = (impl_->next_buf + 1) % impl_->buf_count;
+    if (frames > 0) {
+        mixer.advance_voices(frames);
+        impl_->mixed_frames += frames;
     }
-}
 
-void CtrAudio::submit_pcm_s16(std::span<const rd::i16> interleaved_stereo) {
-    if (!available() || interleaved_stereo.size() < 2) return;
-
-    auto& buf = impl_->wave_bufs[impl_->next_buf];
-    if (buf.status != NDSP_WBUF_FREE && buf.status != NDSP_WBUF_DONE) {
+    if (mixer.disabled() || mixer.sample_rate() == 0) {
+        for (std::size_t i = 0; i < kHwChCount; ++i) {
+            if (impl_->hw_slots[i].voice_slot != 0xFFu) impl_->stop_hw_slot(i);
+        }
         return;
     }
 
-    const rd::u32 frames = static_cast<rd::u32>(
-        std::min<std::size_t>(interleaved_stereo.size() / 2u, impl_->frames_per_buf));
-    if (frames == 0) return;
+    const auto active = mixer.active_slots();
+    const std::size_t limit = std::min<std::size_t>(
+        std::max<rd::u32>(mixer.voice_limit(), 1u), kHwChCount);
+    const rd::i32 master = mixer.master_volume();
 
-    const std::size_t byte_size = static_cast<std::size_t>(frames) * 2u * sizeof(rd::i16);
-    std::memcpy(buf.data_pcm16, interleaved_stereo.data(), byte_size);
-    buf.nsamples = frames;
-    buf.status = NDSP_WBUF_FREE;
-    DSP_FlushDataCache(buf.data_pcm16, byte_size);
-    ndspChnWaveBufAdd(kChannel, &buf);
+    struct DesiredVoice {
+        rd::u8 slot;
+        rd::i16 gen;
+        const rd::audio::Voice* voice;
+        float gain;
+    };
+    std::array<DesiredVoice, kHwChCount> desired{};
+    std::size_t desired_count = 0;
 
-    impl_->mixed_frames += frames;
-    impl_->next_buf = (impl_->next_buf + 1) % impl_->buf_count;
+    for (std::size_t i = 0; i < active.size() && desired_count < limit; ++i) {
+        const rd::u8 vslot = active[i];
+        const auto& v = mixer.voice(vslot);
+        if (v.frequency == 0 || !v.sample || v.sample->length <= 0 ||
+            v.position_int >= static_cast<rd::u32>(v.sample->length)) {
+            continue;
+        }
+        const float gain = compute_gain(v.volume, master, mixer.voice_limit());
+        desired[desired_count++] = DesiredVoice{vslot, mixer.voice_generation(vslot), &v, gain};
+    }
+
+    // Stop any hardware channel whose core voice retired, was evicted, or finished playing.
+    std::array<bool, kHwChCount> matched_desired{};
+    for (std::size_t hi = 0; hi < kHwChCount; ++hi) {
+        auto& hs = impl_->hw_slots[hi];
+        if (hs.voice_slot == 0xFFu) continue;
+        const int ch = kFirstHwCh + static_cast<int>(hi);
+        int match = -1;
+        for (std::size_t di = 0; di < desired_count; ++di) {
+            if (!matched_desired[di] &&
+                desired[di].slot == hs.voice_slot &&
+                desired[di].gen == hs.generation &&
+                desired[di].voice->sample.get() == hs.sample_ptr) {
+                match = static_cast<int>(di);
+                break;
+            }
+        }
+        if (match < 0 || (!hs.looping && !ndspChnIsPlaying(ch))) {
+            impl_->stop_hw_slot(hi);
+            continue;
+        }
+        matched_desired[static_cast<std::size_t>(match)] = true;
+        const auto& d = desired[static_cast<std::size_t>(match)];
+        const float rate = static_cast<float>(d.voice->frequency);
+        if (std::fabs(rate - hs.last_rate) > 1.0f) {
+            ndspChnSetRate(ch, rate);
+            hs.last_rate = rate;
+        }
+        if (std::fabs(d.gain - hs.last_gain) > 0.002f) {
+            float mix[12]{};
+            mix[0] = d.gain;
+            mix[1] = d.gain;
+            ndspChnSetMix(ch, mix);
+            hs.last_gain = d.gain;
+        }
+    }
+
+    // Start newly audible voices on free hardware channels.
+    for (std::size_t di = 0; di < desired_count; ++di) {
+        if (matched_desired[di]) continue;
+        std::size_t free_hi = kHwChCount;
+        for (std::size_t hi = 0; hi < kHwChCount; ++hi) {
+            if (impl_->hw_slots[hi].voice_slot == 0xFFu) {
+                free_hi = hi;
+                break;
+            }
+        }
+        if (free_hi >= kHwChCount) break;
+        const auto& d = desired[di];
+        const CachedPcm* pcm = impl_->get_or_upload_pcm(d.voice->sample);
+        if (!pcm) continue;
+        impl_->start_hw_slot(free_hi, d.slot, d.gen, *d.voice, *pcm, d.gain);
+    }
+}
+
+void CtrAudio::submit_pcm_s16(std::span<const rd::i16>) {
+    // SFX voices now mix directly in TeakLite DSP hardware channels 2..9.
 }
 
 void CtrAudio::discard_queued_audio() {
     if (!available()) return;
-
-    ndspChnWaveBufClear(kChannel);
-    for (std::size_t i = 0; i < impl_->buf_count; ++i) {
-        impl_->wave_bufs[i].status = NDSP_WBUF_FREE;
+    for (std::size_t i = 0; i < kHwChCount; ++i) {
+        impl_->stop_hw_slot(i);
     }
-    impl_->next_buf = 0;
+    impl_->prune_expired_cache();
+    impl_->last_sync_tick = svcGetSystemTick();
+    impl_->frac_frames = 0.0;
 }
 
 } // namespace rd::ctr

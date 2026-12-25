@@ -107,12 +107,13 @@ void CtrInput::poll() {
     const bool select_held = (held & KEY_SELECT) != 0;
     if (select_held && (down & KEY_L)) aspect_toggle_ = true;
     if (select_held && (down & KEY_R)) filter_toggle_ = true;
+    if (select_held && (down & KEY_X)) screenshot_requested_ = true;
 
     const bool driving = hints_.in_race && !hints_.confirm_prompt && !hints_.results_advance;
 
     std::array<bool, 256> next{};
     if ((held & KEY_START) != 0) next[kScanEsc] = true;
-    if (select_held && !(held & (KEY_L | KEY_R))) next[kScanTab] = true;
+    if (select_held && !(held & (KEY_L | KEY_R | KEY_X))) next[kScanTab] = true;
 
     if (!driving) {
         if ((held & KEY_UP) != 0) next[kScanUp] = true;

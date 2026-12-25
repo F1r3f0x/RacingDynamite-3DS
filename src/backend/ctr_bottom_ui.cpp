@@ -49,6 +49,7 @@ struct CtrBottomUi::Impl {
     rd::u64 exit_arm_ms = 0;
     rd::u64 last_refresh_ms = 0;
     bool dirty = true;
+    int redraw_frames = 2;
 
     // Parsed text items (rebuilt only on telemetry/UI refresh).
     C2D_Text hdr_title{};
@@ -227,6 +228,7 @@ struct CtrBottomUi::Impl {
         parse_text(btn_sub[5], exit_armed ? "Tap Again" : "Homebrew");
 
         dirty = false;
+        redraw_frames = 2;
     }
 };
 
@@ -242,6 +244,7 @@ bool CtrBottomUi::init() {
     if (!impl_->text_buf) return false;
     impl_->initialized = true;
     impl_->dirty = true;
+    impl_->redraw_frames = 2;
     impl_->rebuild_text();
     return true;
 }
@@ -256,7 +259,20 @@ void CtrBottomUi::shutdown() {
 }
 
 void CtrBottomUi::mark_dirty() noexcept {
-    if (impl_) impl_->dirty = true;
+    if (impl_) {
+        impl_->dirty = true;
+        impl_->redraw_frames = 2;
+    }
+}
+
+bool CtrBottomUi::needs_redraw() const noexcept {
+    return impl_ && impl_->initialized && impl_->redraw_frames > 0;
+}
+
+void CtrBottomUi::consume_redraw() noexcept {
+    if (impl_ && impl_->redraw_frames > 0) {
+        --impl_->redraw_frames;
+    }
 }
 
 BottomUiActions CtrBottomUi::handle_touch(bool down, bool held, rd::u16 x, rd::u16 y,
@@ -268,6 +284,7 @@ BottomUiActions CtrBottomUi::handle_touch(bool down, bool held, rd::u16 x, rd::u
     if (impl_->exit_armed && (now_ms - impl_->exit_arm_ms) >= kExitConfirmWindowMs) {
         impl_->exit_armed = false;
         impl_->dirty = true;
+        impl_->redraw_frames = 2;
         actions.ui_dirty = true;
     }
 
@@ -283,6 +300,7 @@ BottomUiActions CtrBottomUi::handle_touch(bool down, bool held, rd::u16 x, rd::u
 
     if (impl_->pressed_btn != hit) {
         impl_->pressed_btn = hit;
+        impl_->redraw_frames = 2;
         actions.ui_dirty = true;
     }
 
@@ -322,6 +340,7 @@ BottomUiActions CtrBottomUi::handle_touch(bool down, bool held, rd::u16 x, rd::u
                 break;
         }
         impl_->dirty = true;
+        impl_->redraw_frames = 2;
         actions.ui_dirty = true;
     }
 

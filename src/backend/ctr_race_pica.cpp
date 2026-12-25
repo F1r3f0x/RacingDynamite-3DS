@@ -3,8 +3,15 @@
 #include "backend/ctr_log.hpp"
 #include "rd_pica_race3d_vsh_shbin.h"
 
+#include <rd/core/gfx/finish_hud.h>
+#include <rd/core/gfx/font_scan.h>
+#include <rd/core/gfx/hud_layout.h>
+#include <rd/core/gfx/hud_motion.h>
+#include <rd/core/gfx/pursue_hud.h>
+#include <rd/core/gfx/race_notices.h>
 #include <rd/enhanced/interpolation.hpp>
 #include <rd/enhanced/lut_blend.hpp>
+#include <rd/enhanced/track_seam_stitcher.hpp>
 
 #include <3ds.h>
 #include <citro3d.h>
@@ -12,8 +19,12 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
+#include <deque>
 #include <span>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace rd::ctr {
@@ -25,7 +36,26 @@ constexpr double kMaxViewDist = 11000.0;
 constexpr double kAngleScale = -0.0017453292519943333; // -pi / 1800
 constexpr std::array<rd::u8, 7> kTrackBg = {189, 41, 121, 103, 114, 190, 229};
 constexpr rd::i32 kNumBlendBuckets = 1024;
-constexpr std::size_t kMaxVerts = 24576; // 8192 triangles (~688 KiB per VBO)
+constexpr std::size_t kMaxDynVerts = 8192;    // ~320 KiB per dynamic VBO (2x = 640 KiB)
+constexpr std::size_t kMaxStaticVerts = 78642; // ~3.0 MiB static track/car VBO (26214 tris)
+constexpr std::size_t kVramReserveBytes = 512u * 1024u;
+constexpr std::size_t kStagingBytes = 256u * 256u * 4u; // 256 KiB temp upload staging
+
+constexpr std::array<float, 7> kZbBuckets = {
+    0.0f,       // 0: default opaque
+    0.00015f,   // 1: material>=100 / op==21 / extended_run
+    0.00018f,   // 2: cutout material>=100 / op==22
+    0.00005f,   // 3: default cutout
+    -0.00008f,  // 4: TrackSeamStitcher (behind valid road surface)
+    0.00025f,   // 5: baked static op==19/23 (.SHD translucent)
+    0.00045f,   // 6: baked static op==20 (.SHD solid shadow)
+};
+
+constexpr rd::i32 kWorldCellSize = 2500;
+
+inline rd::i32 floor_div_i32(rd::i32 x, rd::i32 cell) noexcept {
+    return (x >= 0) ? (x / cell) : -((-x + cell - 1) / cell);
+}
 
 // PICA200 8x8 tile Morton (Z-order) index table:
 // For a pixel at local (lx, ly) inside an 8x8 tile, its linear offset in the tile is kMortonLut[ly * 8 + lx].
@@ -39,6 +69,12 @@ constexpr std::array<rd::u8, 64> kMortonLut = {
     0x28, 0x29, 0x2C, 0x2D, 0x38, 0x39, 0x3C, 0x3D,
     0x2A, 0x2B, 0x2E, 0x2F, 0x3A, 0x3B, 0x3E, 0x3F,
 };
+
+inline uint16_t next_pow2_tex(rd::u32 v) noexcept {
+    rd::u32 p = 64;
+    while (p < v && p < 1024) p <<= 1;
+    return static_cast<uint16_t>(p);
+}
 
 inline bool read_u32_ptr(const rd::u8*& cur, const rd::u8* end, rd::u32& out) noexcept {
     if (cur + 4 > end) return false;
@@ -66,9 +102,9 @@ enum class DrawState : rd::u8 {
 struct PicaVert {
     float x, y, z, w;
     float u, v;
-    rd::u8 r, g, b, a;
+    float r, g, b, a;
 };
-static_assert(sizeof(PicaVert) == 28);
+static_assert(sizeof(PicaVert) == 40);
 
 struct TriVerts {
     PicaVert v0, v1, v2;
@@ -88,18 +124,129 @@ struct DrawBatch {
     rd::i32 page_id = -1;
 };
 
+struct BakedSlice {
+    rd::u32 first = 0;
+    rd::u32 count = 0;
+    DrawState state = DrawState::tex_opaque;
+    rd::i32 page_id = -1;
+    rd::u8 zb_bucket = 0;
+};
+
+struct BakedMeshKey {
+    rd::u16 sheet = 0;
+    rd::u8 mat_biased = 0;
+    rd::u8 adaptive = 0;
+    const rd::u8* mesh_ptr = nullptr;
+    std::size_t mesh_size = 0;
+
+    bool operator==(const BakedMeshKey& o) const noexcept {
+        return sheet == o.sheet && mat_biased == o.mat_biased && adaptive == o.adaptive &&
+               mesh_ptr == o.mesh_ptr && mesh_size == o.mesh_size;
+    }
+};
+
+struct BakedMeshKeyHash {
+    std::size_t operator()(const BakedMeshKey& k) const noexcept {
+        std::size_t h = reinterpret_cast<std::uintptr_t>(k.mesh_ptr);
+        h ^= (k.mesh_size * 2654435761u) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        h ^= (static_cast<std::size_t>(k.sheet) << 16) ^
+             (static_cast<std::size_t>(k.mat_biased) << 1) ^ k.adaptive;
+        return h;
+    }
+};
+
+struct BakedMesh {
+    std::vector<BakedSlice> slices;
+    const rd::u8* mesh_ptr = nullptr;
+    std::size_t mesh_size = 0;
+    rd::u16 sheet = 0;
+    bool has_dynamic_ops = false;
+    bool fully_baked = false;
+};
+
+struct ObjectMvp {
+    std::array<float, 4> rows[4];
+};
+
+struct StaticDrawCmd {
+    DrawState state = DrawState::tex_opaque;
+    rd::i32 page_id = -1;
+    rd::u8 zb_bucket = 0;
+    bool mirrored = false;
+    rd::u16 mvp_idx = 0;
+    rd::u32 first = 0;
+    rd::u32 count = 0;
+    float depth_zc = 0.0f;
+};
+
+struct WorldCellKey {
+    rd::i16 vis_region = 0;
+    rd::i32 gx = 0;
+    rd::i32 gz = 0;
+    bool operator==(const WorldCellKey& o) const noexcept {
+        return vis_region == o.vis_region && gx == o.gx && gz == o.gz;
+    }
+};
+
+struct WorldCellKeyHash {
+    std::size_t operator()(const WorldCellKey& k) const noexcept {
+        std::size_t h = static_cast<std::size_t>(k.gx) * 73856093u;
+        h ^= static_cast<std::size_t>(k.gz) * 19349663u;
+        h ^= static_cast<std::size_t>(static_cast<rd::u16>(k.vis_region)) * 83492791u;
+        return h;
+    }
+};
+
+struct WorldCell {
+    rd::i16 vis_region = 0;
+    float center_x = 0.0f;
+    float center_y = 0.0f;
+    float center_z = 0.0f;
+    float radius = 0.0f;
+    std::vector<BakedSlice> opaque_slices;
+    std::vector<BakedSlice> cutout_slices;
+    std::vector<BakedSlice> blend_slices;
+};
+
+struct HudBatch {
+    rd::u32 first = 0;
+    rd::u32 count = 0;
+    C3D_Tex* tex = nullptr; // nullptr = untextured solid/alpha color
+};
+
 struct ViewportPass {
     // PICA200 sideways framebuffer viewport coordinates.
     ::u32 px = 0, py = 0, pw = 240, ph = 400;
     bool scissor = false;
-    rd::u32 batch_begin = 0;
-    rd::u32 batch_end = 0;
+    rd::u32 static_opaque_begin = 0;
+    rd::u32 static_opaque_end = 0;
+    rd::u32 static_cutout_begin = 0;
+    rd::u32 static_cutout_end = 0;
+    rd::u32 static_blend_begin = 0;
+    rd::u32 static_blend_end = 0;
+    rd::u32 dyn_sky_begin = 0;
+    rd::u32 dyn_sky_end = 0;
+    rd::u32 dyn_opaque_begin = 0;
+    rd::u32 dyn_opaque_end = 0;
+    rd::u32 dyn_cutout_begin = 0;
+    rd::u32 dyn_cutout_end = 0;
+    rd::u32 dyn_blend_begin = 0;
+    rd::u32 dyn_blend_end = 0;
 };
 
 struct CachedPage {
     rd::u16 sheet = 0;
     rd::u32 page_offset = 0;
     rd::u8 kind = 0; // 0 = RGBA5551 (opaque+cutout), 1 = RGBA4 (.SHD), 2 = RGBA4 (.PAN)
+    bool in_vram = false;
+    C3D_Tex tex{};
+};
+
+struct HudTexEntry {
+    const rd::u8* key = nullptr;
+    uint16_t tw = 0;
+    uint16_t th = 0;
+    bool in_vram = false;
     C3D_Tex tex{};
 };
 
@@ -297,6 +444,21 @@ std::array<float, 9> build_object_matrix_interp_f32(const CameraBasis& basis,
     };
 }
 
+inline ObjectMvp build_object_mvp(const ProjParams& pp, const float* m,
+                                  float bx, float by, float bz, float depth_bias) noexcept {
+    const float cz_m = 0.5f * (pp.cz_a - 1.0f);
+    const float cz_off = 0.5f * pp.cz_b;
+    const float bw = bz + depth_bias;
+    const float cy_s = pp.cy_scale;
+    const float ncx_s = -pp.cx_scale;
+    ObjectMvp out{};
+    out.rows[0] = {cy_s * m[3], cy_s * m[4], cy_s * m[5], cy_s * by};
+    out.rows[1] = {ncx_s * m[0], ncx_s * m[1], ncx_s * m[2], ncx_s * bx};
+    out.rows[2] = {cz_m * m[6], cz_m * m[7], cz_m * m[8], cz_m * bw + cz_off};
+    out.rows[3] = {m[6], m[7], m[8], bw};
+    return out;
+}
+
 inline bool is_object_in_frustum_f64(const CameraBasis& basis,
                                      const std::array<double, 3>& obj_pos,
                                      double radius) noexcept {
@@ -316,6 +478,29 @@ inline bool is_object_in_frustum_f64(const CameraBasis& basis,
 
     const double yc = vm[3] * rx + vm[4] * ry + vm[5] * rz;
     if (std::abs(yc) > basis.half_tan_y * w_pos + radius * basis.hypot_y) return false;
+    return true;
+}
+
+inline bool is_object_in_frustum_f32(float cam_x, float cam_y, float cam_z,
+                                     const float* vm, float depth_bias,
+                                     float half_tan_x, float half_tan_y,
+                                     float hypot_x, float hypot_y,
+                                     float ox, float oy, float oz, float radius) noexcept {
+    const float rx = ox - cam_x;
+    const float ry = oy - cam_y;
+    const float rz = oz - cam_z;
+    const float zc = vm[6] * rx + vm[7] * ry + vm[8] * rz;
+    const float w = depth_bias + zc;
+
+    if (w + radius <= 1.0f) return false;
+    if (zc - radius > 12000.0f) return false;
+
+    const float w_pos = (w > 0.0f) ? w : 0.0f;
+    const float xc = vm[0] * rx + vm[1] * ry + vm[2] * rz;
+    if (std::abs(xc) > half_tan_x * w_pos + radius * hypot_x) return false;
+
+    const float yc = vm[3] * rx + vm[4] * ry + vm[5] * rz;
+    if (std::abs(yc) > half_tan_y * w_pos + radius * hypot_y) return false;
     return true;
 }
 
@@ -380,28 +565,143 @@ inline uint16_t pack_rgba4(const rd::enhanced::LutBlendEntry& e) noexcept {
                                  (to4(e.add_b) << 4) | to4(e.mul));
 }
 
+inline uint32_t pack_rgba8_blend(const rd::enhanced::LutBlendEntry& e) noexcept {
+    const auto to8 = [](float v) -> uint32_t {
+        const int q = static_cast<int>(std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f));
+        return static_cast<uint32_t>(std::clamp(q, 0, 255));
+    };
+    return (to8(e.add_r) << 24) | (to8(e.add_g) << 16) | (to8(e.add_b) << 8) | to8(e.mul);
+}
+
 inline rd::u8 to_u8(float v) noexcept {
     const int q = static_cast<int>(std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f));
     return static_cast<rd::u8>(std::clamp(q, 0, 255));
 }
 
-inline PicaVert make_clip_vert(const ProjParams& pp, const FastVert& v, float z_bias,
-                               float u, float v_uv,
-                               rd::u8 r, rd::u8 g, rd::u8 b, rd::u8 a) noexcept {
-    const float gl_x = pp.cx_scale * v.xc;
-    const float gl_y = pp.cy_scale * v.yc;
-    const float gl_z = pp.cz_a * v.w + pp.cz_b;
-    // PICA200 default DepthMap (-1, 0) maps pica_z/w = -1 (near) -> depth 1.0
-    // and pica_z/w = 0 (far) -> depth 0.0 (matching GPU_GREATER & clearDepth=0).
-    const float pica_z = 0.5f * (gl_z - v.w) - z_bias * v.w;
+struct ClipPolyVert {
+    float gx;
+    float gy;
+    float w;
+    float u;
+    float tv;
+};
+
+template <typename PlaneFn>
+inline int clip_poly_plane(const ClipPolyVert* in, int in_count, ClipPolyVert* out,
+                           PlaneFn eval_dist) noexcept {
+    if (in_count < 3) return 0;
+    int out_count = 0;
+    ClipPolyVert prev = in[in_count - 1];
+    float prev_d = eval_dist(prev);
+    bool prev_in = (prev_d >= 0.0f);
+
+    for (int i = 0; i < in_count; ++i) {
+        const ClipPolyVert& cur = in[i];
+        const float cur_d = eval_dist(cur);
+        const bool cur_in = (cur_d >= 0.0f);
+
+        if (cur_in != prev_in) {
+            const float denom = prev_d - cur_d;
+            const float t = (denom != 0.0f) ? std::clamp(prev_d / denom, 0.0f, 1.0f) : 0.0f;
+            if (out_count < 8) {
+                out[out_count++] = ClipPolyVert{
+                    prev.gx + (cur.gx - prev.gx) * t,
+                    prev.gy + (cur.gy - prev.gy) * t,
+                    prev.w + (cur.w - prev.w) * t,
+                    prev.u + (cur.u - prev.u) * t,
+                    prev.tv + (cur.tv - prev.tv) * t,
+                };
+            }
+        }
+        if (cur_in && out_count < 8) {
+            out[out_count++] = cur;
+        }
+        prev = cur;
+        prev_d = cur_d;
+        prev_in = cur_in;
+    }
+    return out_count;
+}
+
+inline unsigned clip_outcode(const ClipPolyVert& v, float near_w) noexcept {
+    unsigned code = 0;
+    if (v.w < near_w) code |= 1u;
+    if (v.gx < -v.w) code |= 2u;
+    if (v.gx > v.w) code |= 4u;
+    if (v.gy < -v.w) code |= 8u;
+    if (v.gy > v.w) code |= 16u;
+    return code;
+}
+
+inline int clip_tri_frustum(const ProjParams& pp,
+                            const FastVert& v0, float u0, float tv0,
+                            const FastVert& v1, float u1, float tv1,
+                            const FastVert& v2, float u2, float tv2,
+                            float near_w, ClipPolyVert out[8], bool& was_clipped) noexcept {
+    was_clipped = false;
+    const ClipPolyVert tri[3] = {
+        {pp.cx_scale * v0.xc, pp.cy_scale * v0.yc, v0.w, u0, tv0},
+        {pp.cx_scale * v1.xc, pp.cy_scale * v1.yc, v1.w, u1, tv1},
+        {pp.cx_scale * v2.xc, pp.cy_scale * v2.yc, v2.w, u2, tv2},
+    };
+
+    const unsigned c0 = clip_outcode(tri[0], near_w);
+    const unsigned c1 = clip_outcode(tri[1], near_w);
+    const unsigned c2 = clip_outcode(tri[2], near_w);
+
+    if ((c0 & c1 & c2) != 0u) return 0;
+    const unsigned cross = c0 | c1 | c2;
+    if (cross == 0u) {
+        out[0] = tri[0];
+        out[1] = tri[1];
+        out[2] = tri[2];
+        return 3;
+    }
+
+    was_clipped = true;
+    ClipPolyVert buf_a[8];
+    ClipPolyVert buf_b[8];
+    const ClipPolyVert* src = tri;
+    ClipPolyVert* dst = buf_a;
+    int n = 3;
+
+    auto run_plane = [&](auto eval_dist) noexcept -> bool {
+        n = clip_poly_plane(src, n, dst, eval_dist);
+        if (n < 3) return false;
+        src = dst;
+        dst = (dst == buf_a) ? buf_b : buf_a;
+        return true;
+    };
+
+    if ((cross & 1u) && !run_plane([near_w](const ClipPolyVert& v) { return v.w - near_w; })) return 0;
+    if ((cross & 2u) && !run_plane([](const ClipPolyVert& v) { return v.gx + v.w; })) return 0;
+    if ((cross & 4u) && !run_plane([](const ClipPolyVert& v) { return v.w - v.gx; })) return 0;
+    if ((cross & 8u) && !run_plane([](const ClipPolyVert& v) { return v.gy + v.w; })) return 0;
+    if ((cross & 16u) && !run_plane([](const ClipPolyVert& v) { return v.w - v.gy; })) return 0;
+
+    for (int i = 0; i < n; ++i) out[i] = src[i];
+    return n;
+}
+
+inline PicaVert make_clip_vert_raw(const ProjParams& pp, float gx, float gy, float w, float z_bias,
+                                   float u, float v_uv,
+                                   rd::u8 r, rd::u8 g, rd::u8 b, rd::u8 a) noexcept {
+    const float w_safe = std::max(static_cast<float>(kLisaNearW), w);
+    const float gl_z = pp.cz_a * w_safe + pp.cz_b;
+    const float raw_z = 0.5f * (gl_z - w_safe) - z_bias * w_safe;
+    const float pica_z = std::clamp(raw_z, -0.9999f * w_safe, -0.0001f * w_safe);
+    constexpr float kInv255 = 1.0f / 255.0f;
     return PicaVert{
-        gl_y,
-        -gl_x,
+        gy,
+        -gx,
         pica_z,
-        v.w,
+        w_safe,
         u * (1.0f / 256.0f),
         1.0f - v_uv * (1.0f / 256.0f),
-        r, g, b, a,
+        static_cast<float>(r) * kInv255,
+        static_cast<float>(g) * kInv255,
+        static_cast<float>(b) * kInv255,
+        static_cast<float>(a) * kInv255,
     };
 }
 
@@ -414,8 +714,13 @@ inline float pica_z_from_w(const ProjParams& pp, float w, float z_bias) noexcept
 inline PicaVert make_screen_vert(const ProjParams& pp, float sx, float sy, float pica_z,
                                  float u, float v_uv,
                                  rd::u8 r, rd::u8 g, rd::u8 b, rd::u8 a) noexcept {
-    const float gl_x = sx * pp.inv_vp_w * 2.0f - 1.0f;
-    const float gl_y = 1.0f - sy * pp.inv_vp_h * 2.0f;
+    const float vp_w = pp.half_vp_w * 2.0f;
+    const float vp_h = pp.half_vp_h * 2.0f;
+    const float cx = std::clamp(sx, 0.0f, vp_w);
+    const float cy = std::clamp(sy, 0.0f, vp_h);
+    const float gl_x = cx * pp.inv_vp_w * 2.0f - 1.0f;
+    const float gl_y = 1.0f - cy * pp.inv_vp_h * 2.0f;
+    constexpr float kInv255 = 1.0f / 255.0f;
     return PicaVert{
         gl_y,
         -gl_x,
@@ -423,15 +728,115 @@ inline PicaVert make_screen_vert(const ProjParams& pp, float sx, float sy, float
         1.0f,
         u * (1.0f / 256.0f),
         1.0f - v_uv * (1.0f / 256.0f),
+        static_cast<float>(r) * kInv255,
+        static_cast<float>(g) * kInv255,
+        static_cast<float>(b) * kInv255,
+        static_cast<float>(a) * kInv255,
+    };
+}
+
+inline PicaVert make_hud_vert(float canvas_w, float canvas_h, float sx, float sy,
+                              float u_norm, float v_norm,
+                              float r, float g, float b, float a) noexcept {
+    const float gl_x = (sx / canvas_w) * 2.0f - 1.0f;
+    const float gl_y = 1.0f - (sy / canvas_h) * 2.0f;
+    return PicaVert{
+        gl_y,
+        -gl_x,
+        -0.5f,
+        1.0f,
+        u_norm,
+        1.0f - v_norm,
         r, g, b, a,
     };
 }
 
+template <typename PixelT>
+void morton_swizzle_rect(const rd::u8* src, rd::u32 src_w, rd::u32 src_h, rd::u32 src_pitch,
+                         const PixelT* lut, PixelT* dst, uint16_t tw, uint16_t th) noexcept {
+    const std::size_t tiles_x = std::size_t(tw) >> 3;
+    const std::size_t tiles_y = std::size_t(th) >> 3;
+    const PixelT clear_px = lut[0];
+    if (src_w == tw && src_h == th && src_pitch == tw) {
+        for (std::size_t ty = 0; ty < tiles_y; ++ty) {
+            PixelT* tile_row = dst + ty * tiles_x * 64u;
+            const std::size_t sy_base = ty * 8u;
+            for (std::size_t tx = 0; tx < tiles_x; ++tx) {
+                PixelT* tile = tile_row + tx * 64u;
+                const std::size_t sx_base = tx * 8u;
+                for (std::size_t ly = 0; ly < 8u; ++ly) {
+                    const rd::u8* srow = src + (sy_base + ly) * src_pitch + sx_base;
+                    const rd::u8* mrow = kMortonLut.data() + ly * 8u;
+                    for (std::size_t lx = 0; lx < 8u; ++lx) {
+                        tile[mrow[lx]] = lut[srow[lx]];
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    for (std::size_t ty = 0; ty < tiles_y; ++ty) {
+        PixelT* tile_row = dst + ty * tiles_x * 64u;
+        const std::size_t sy_base = ty * 8u;
+        for (std::size_t tx = 0; tx < tiles_x; ++tx) {
+            PixelT* tile = tile_row + tx * 64u;
+            const std::size_t sx_base = tx * 8u;
+            if (sy_base >= src_h || sx_base >= src_w) {
+                std::fill_n(tile, 64u, clear_px);
+                continue;
+            }
+            for (std::size_t ly = 0; ly < 8u; ++ly) {
+                const std::size_t sy = sy_base + ly;
+                const rd::u8* mrow = kMortonLut.data() + ly * 8u;
+                if (sy >= src_h) {
+                    for (std::size_t lx = 0; lx < 8u; ++lx) tile[mrow[lx]] = clear_px;
+                    continue;
+                }
+                const rd::u8* srow = src + sy * src_pitch + sx_base;
+                for (std::size_t lx = 0; lx < 8u; ++lx) {
+                    tile[mrow[lx]] = (sx_base + lx < src_w) ? lut[srow[lx]] : clear_px;
+                }
+            }
+        }
+    }
+}
+
+bool upload_tex_2d(C3D_Tex& tex, uint16_t tw, uint16_t th, GPU_TEXCOLOR fmt,
+                   const void* morton_src, std::size_t bytes,
+                   GPU_TEXTURE_WRAP_PARAM wrap, GPU_TEXTURE_FILTER_PARAM filter,
+                   bool allow_vram, bool& out_in_vram) {
+    out_in_vram = false;
+    const bool try_vram = allow_vram && (vramSpaceFree() >= bytes + kVramReserveBytes);
+    if (try_vram && C3D_TexInitVRAM(&tex, tw, th, fmt)) {
+        C3D_TexSetWrap(&tex, wrap, wrap);
+        C3D_TexSetFilter(&tex, filter, filter);
+        GSPGPU_FlushDataCache(const_cast<void*>(morton_src), static_cast<::u32>(bytes));
+        C3D_TexLoadImage(&tex, morton_src, GPU_TEXFACE_2D, 0);
+        out_in_vram = true;
+        return true;
+    }
+    if (!C3D_TexInit(&tex, tw, th, fmt)) {
+        return false;
+    }
+    C3D_TexSetWrap(&tex, wrap, wrap);
+    C3D_TexSetFilter(&tex, filter, filter);
+    std::memcpy(tex.data, morton_src, bytes);
+    GSPGPU_FlushDataCache(tex.data, static_cast<::u32>(bytes));
+    return true;
+}
+
 inline void wait_gpu_idle() noexcept {
-    // Wait for any queued PICA200/GX commands to finish before freeing textures or VBOs.
     if (C3D_FrameBegin(0)) {
         C3D_FrameEnd(0);
     }
+}
+
+inline void set_identity_mvp(int uLoc_mvp) noexcept {
+    C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_mvp + 0, 1.0f, 0.0f, 0.0f, 0.0f);
+    C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_mvp + 1, 0.0f, 1.0f, 0.0f, 0.0f);
+    C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_mvp + 2, 0.0f, 0.0f, 1.0f, 0.0f);
+    C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_mvp + 3, 0.0f, 0.0f, 0.0f, 1.0f);
 }
 
 } // namespace
@@ -441,13 +846,22 @@ struct CtrRaceRendererPica::Impl {
     DVLB_s* vsh_dvlb = nullptr;
     shaderProgram_s program{};
     int uLoc_tintClr = -1;
+    int uLoc_mvp = -1;
+    int uLoc_zBias = -1;
 
     C3D_AttrInfo attr_info{};
-    C3D_BufInfo buf_info[2]{};
-    PicaVert* vbo[2] = {nullptr, nullptr};
+    C3D_BufInfo dyn_buf_info[2]{};
+    PicaVert* dyn_vbo[2] = {nullptr, nullptr};
     int vbo_idx = 0;
 
-    std::vector<CachedPage> pages;
+    C3D_BufInfo static_buf_info{};
+    PicaVert* static_vbo = nullptr;
+    std::size_t static_vert_count = 0;
+    bool static_cap_warned = false;
+
+    // Pointer-stable container: C3D_TexBind(0, &pages[id].tex) stores raw C3D_Tex*.
+    std::deque<CachedPage> pages;
+    rd::u32 vram_page_count = 0;
     bool last_linear_filter = true;
 
     // O(1) last-page lookup cache.
@@ -461,11 +875,34 @@ struct CtrRaceRendererPica::Impl {
     rd::hal::Palette256 base_palette{};
     std::array<rd::enhanced::LutBlendEntry, 256> shd_blend{};
     std::array<rd::enhanced::LutBlendEntry, 256> pan_blend{};
+    std::array<uint32_t, 256> pan_lut_rgba8{};
     bool blends_valid = false;
 
     float fade_r = 1.0f;
     float fade_g = 1.0f;
     float fade_b = 1.0f;
+    rd::hal::Palette256 last_fade_palette{};
+    bool fade_palette_valid = false;
+    rd::enhanced::TrackSeamStitcher seam_stitcher;
+
+    // Baked static/rigid mesh cache, coalesced world cells & per-object bindings.
+    std::array<rd::i32, 3> world_origin{};
+    std::vector<WorldCell> world_cells;
+    std::vector<uint8_t> obj_in_world_cell;
+    std::vector<uint8_t> obj_world_has_dyn;
+    std::vector<rd::u32> active_obj_indices;
+    std::unordered_map<BakedMeshKey, rd::i32, BakedMeshKeyHash> baked_mesh_map;
+    std::vector<BakedMesh> baked_meshes;
+    std::vector<rd::i32> obj_baked_mesh;
+    std::vector<std::vector<BakedSlice>> obj_stitch_slices;
+    std::vector<uint8_t> obj_is_dynamic;
+
+    // Native PICA200 HUD textures (.PAN-encoded GPU_RGBA8).
+    HudTexEntry hud_panel_tex{};
+    HudTexEntry hud_signs_tex{};
+    HudTexEntry hud_start_tex{};
+    std::deque<HudTexEntry> hud_sprite_tex;
+    bool hud_tex_ready = false;
 
     // Reusable per-frame scratch buffers.
     std::vector<rd::u32> candidates;
@@ -475,25 +912,71 @@ struct CtrRaceRendererPica::Impl {
     std::vector<std::vector<TriVerts>> cutout_bins;
     std::array<rd::i32, kNumBlendBuckets> blend_heads{};
     std::vector<BlendBucketTri> blend_items;
-    std::vector<DrawBatch> batches;
+    std::vector<ObjectMvp> frame_mvps;
+    std::vector<StaticDrawCmd> static_draws_opaque;
+    std::vector<StaticDrawCmd> static_draws_cutout;
+    std::vector<StaticDrawCmd> static_draws_blend;
+    std::vector<DrawBatch> dyn_batches;
+    std::vector<HudBatch> hud_batches;
+    std::vector<DrawBatch> last_drawn_batches;
+    int last_drawn_vbo_idx = 0;
     std::vector<ViewportPass> passes;
+    ::u32 hud_vp_px = 0, hud_vp_py = 0, hud_vp_pw = 240, hud_vp_ph = 400;
+    bool has_hud_pass = false;
     PicaRaceStats stats{};
     bool vbo_overflow_logged = false;
     bool page_alloc_fail_logged = false;
 
+    void clear_hud_textures_unlocked() {
+        auto del = [](HudTexEntry& e) {
+            if (e.tex.data) {
+                C3D_TexDelete(&e.tex);
+                e.tex = {};
+            }
+            e.key = nullptr;
+            e.tw = e.th = 0;
+            e.in_vram = false;
+        };
+        del(hud_panel_tex);
+        del(hud_signs_tex);
+        del(hud_start_tex);
+        for (auto& e : hud_sprite_tex) del(e);
+        hud_sprite_tex.clear();
+        hud_tex_ready = false;
+    }
+
     void clear_pages() {
-        if (!pages.empty()) {
+        const bool had_gpu_res = !pages.empty() || hud_panel_tex.tex.data ||
+                                 hud_signs_tex.tex.data || hud_start_tex.tex.data ||
+                                 !hud_sprite_tex.empty();
+        if (had_gpu_res) {
             const std::size_t count = pages.size();
             const rd::i32 trk = cached_track_idx;
+            C3D_TexBind(0, nullptr);
             wait_gpu_idle();
             for (auto& p : pages) {
                 C3D_TexDelete(&p.tex);
             }
             pages.clear();
-            log_printf("PICA", "cleared %lu cached pages (trk=%ld, lin_free=%lu KiB)",
+            clear_hud_textures_unlocked();
+            log_printf("PICA", "cleared %lu cached pages (trk=%ld, lin_free=%lu KiB, vram_free=%lu KiB)",
                        static_cast<unsigned long>(count), static_cast<long>(trk),
-                       static_cast<unsigned long>(linearSpaceFree() / 1024u));
+                       static_cast<unsigned long>(linearSpaceFree() / 1024u),
+                       static_cast<unsigned long>(vramSpaceFree() / 1024u));
         }
+        vram_page_count = 0;
+        static_vert_count = 0;
+        static_cap_warned = false;
+        world_origin = {0, 0, 0};
+        world_cells.clear();
+        obj_in_world_cell.clear();
+        obj_world_has_dyn.clear();
+        active_obj_indices.clear();
+        baked_mesh_map.clear();
+        baked_meshes.clear();
+        obj_baked_mesh.clear();
+        obj_stitch_slices.clear();
+        obj_is_dynamic.clear();
         opaque_bins.clear();
         cutout_bins.clear();
         last_page_sheet = 0xFFFFu;
@@ -503,6 +986,8 @@ struct CtrRaceRendererPica::Impl {
         cached_track_idx = -1;
         cached_sheet0_ptr = nullptr;
         blends_valid = false;
+        fade_palette_valid = false;
+        seam_stitcher.clear();
         vbo_overflow_logged = false;
         page_alloc_fail_logged = false;
     }
@@ -514,9 +999,21 @@ struct CtrRaceRendererPica::Impl {
         for (auto& p : pages) {
             C3D_TexSetFilter(&p.tex, f, f);
         }
+        if (hud_panel_tex.tex.data) C3D_TexSetFilter(&hud_panel_tex.tex, f, f);
+        if (hud_signs_tex.tex.data) C3D_TexSetFilter(&hud_signs_tex.tex, f, f);
+        if (hud_start_tex.tex.data) C3D_TexSetFilter(&hud_start_tex.tex, f, f);
+        for (auto& e : hud_sprite_tex) {
+            if (e.tex.data) C3D_TexSetFilter(&e.tex, f, f);
+        }
     }
 
     void update_fade(const rd::hal::Palette256& current_pal) noexcept {
+        if (fade_palette_valid &&
+            std::memcmp(last_fade_palette.data(), current_pal.data(), sizeof(last_fade_palette)) == 0) {
+            return;
+        }
+        last_fade_palette = current_pal;
+        fade_palette_valid = true;
         double sum_base_r = 0.0, sum_base_g = 0.0, sum_base_b = 0.0;
         double sum_cur_r = 0.0, sum_cur_g = 0.0, sum_cur_b = 0.0;
         for (std::size_t i = 1; i < 256; ++i) {
@@ -532,12 +1029,12 @@ struct CtrRaceRendererPica::Impl {
     }
 
     rd::i32 get_or_upload_page(const rd::gfx::LisaTextures& textures, rd::u16 sheet_idx,
-                               rd::u32 page_offset, rd::u8 kind) {
+                               rd::u32 page_offset, rd::u8 kind,
+                               void* staging = nullptr, bool allow_vram = false) {
         if (last_page_id >= 0 && last_page_sheet == sheet_idx &&
             last_page_offset == page_offset && last_page_kind == kind) {
             return last_page_id;
         }
-
         for (std::size_t i = 0; i < pages.size(); ++i) {
             const auto& p = pages[i];
             if (p.sheet == sheet_idx && p.page_offset == page_offset && p.kind == kind) {
@@ -554,28 +1051,8 @@ struct CtrRaceRendererPica::Impl {
 
         const std::size_t avail = std::min<std::size_t>(65536, pixels.size() - page_offset);
         const rd::u8* src = pixels.data() + page_offset;
-
         const GPU_TEXCOLOR gpu_fmt = (kind == 0) ? GPU_RGBA5551 : GPU_RGBA4;
-
-        CachedPage entry{};
-        entry.sheet = sheet_idx;
-        entry.page_offset = page_offset;
-        entry.kind = kind;
-        // Allocate in linear FCRAM for direct CPU 8x8 Morton swizzle (no GX_DisplayTransfer
-        // deadlock risk mid-race, and keeps VRAM free for framebuffers/depth buffers).
-        if (!C3D_TexInit(&entry.tex, 256, 256, gpu_fmt)) {
-            if (!page_alloc_fail_logged) {
-                page_alloc_fail_logged = true;
-                log_printf("PICA",
-                           "ERROR: C3D_TexInit(256x256, kind=%u) failed at %lu pages (lin_free=%lu KiB)",
-                           static_cast<unsigned>(kind), static_cast<unsigned long>(pages.size()),
-                           static_cast<unsigned long>(linearSpaceFree() / 1024u));
-            }
-            return -1;
-        }
-        C3D_TexSetWrap(&entry.tex, GPU_REPEAT, GPU_REPEAT);
         const GPU_TEXTURE_FILTER_PARAM f = last_linear_filter ? GPU_LINEAR : GPU_NEAREST;
-        C3D_TexSetFilter(&entry.tex, f, f);
 
         std::array<uint16_t, 256> lut{};
         if (kind == 0) {
@@ -590,60 +1067,124 @@ struct CtrRaceRendererPica::Impl {
             }
         }
 
-        // Direct CPU 8x8 Morton swizzle into PICA200 tiled linear texture.
-        // PICA200 row 0 maps to v = 1.0 (matching GX_TRANSFER_FLIP_VERT(0) & v_pica = 1 - v/256).
-        uint16_t* dst = static_cast<uint16_t*>(entry.tex.data);
-        constexpr std::size_t kTilesX = 32; // 256 / 8
-        constexpr std::size_t kTilesY = 32; // 256 / 8
-        if (avail >= 65536) {
-            for (std::size_t ty = 0; ty < kTilesY; ++ty) {
-                uint16_t* tile_row = dst + ty * kTilesX * 64u;
-                const std::size_t sy_base = ty * 8u;
-                for (std::size_t tx = 0; tx < kTilesX; ++tx) {
-                    uint16_t* tile = tile_row + tx * 64u;
-                    const std::size_t sx_base = tx * 8u;
-                    for (std::size_t ly = 0; ly < 8u; ++ly) {
-                        const rd::u8* srow = src + (sy_base + ly) * 256u + sx_base;
-                        const rd::u8* mrow = kMortonLut.data() + ly * 8u;
-                        for (std::size_t lx = 0; lx < 8u; ++lx) {
-                            tile[mrow[lx]] = lut[srow[lx]];
-                        }
-                    }
+        CachedPage entry{};
+        entry.sheet = sheet_idx;
+        entry.page_offset = page_offset;
+        entry.kind = kind;
+        constexpr ::u32 kBytes = 256u * 256u * sizeof(uint16_t);
+
+        if (allow_vram && staging != nullptr) {
+            uint16_t* dst = static_cast<uint16_t*>(staging);
+            const rd::u32 src_h = static_cast<rd::u32>(std::min<std::size_t>(256, (avail + 255u) / 256u));
+            morton_swizzle_rect(src, 256u, src_h, 256u, lut.data(), dst, 256u, 256u);
+            if (!upload_tex_2d(entry.tex, 256u, 256u, gpu_fmt, dst, kBytes,
+                               GPU_REPEAT, f, true, entry.in_vram)) {
+                if (!page_alloc_fail_logged) {
+                    page_alloc_fail_logged = true;
+                    log_printf("PICA", "ERROR: page alloc(256x256, kind=%u) failed at %lu pages",
+                               static_cast<unsigned>(kind), static_cast<unsigned long>(pages.size()));
                 }
+                return -1;
             }
         } else {
-            for (std::size_t ty = 0; ty < kTilesY; ++ty) {
-                uint16_t* tile_row = dst + ty * kTilesX * 64u;
-                const std::size_t sy_base = ty * 8u;
-                for (std::size_t tx = 0; tx < kTilesX; ++tx) {
-                    uint16_t* tile = tile_row + tx * 64u;
-                    const std::size_t sx_base = tx * 8u;
-                    for (std::size_t ly = 0; ly < 8u; ++ly) {
-                        const std::size_t row_off = (sy_base + ly) * 256u + sx_base;
-                        const rd::u8* mrow = kMortonLut.data() + ly * 8u;
-                        for (std::size_t lx = 0; lx < 8u; ++lx) {
-                            const std::size_t si = row_off + lx;
-                            tile[mrow[lx]] = (si < avail) ? lut[src[si]] : uint16_t{0};
-                        }
-                    }
+            if (!C3D_TexInit(&entry.tex, 256, 256, gpu_fmt)) {
+                if (!page_alloc_fail_logged) {
+                    page_alloc_fail_logged = true;
+                    log_printf("PICA",
+                               "ERROR: C3D_TexInit(256x256, kind=%u) failed at %lu pages (lin_free=%lu KiB)",
+                               static_cast<unsigned>(kind), static_cast<unsigned long>(pages.size()),
+                               static_cast<unsigned long>(linearSpaceFree() / 1024u));
                 }
+                return -1;
             }
+            C3D_TexSetWrap(&entry.tex, GPU_REPEAT, GPU_REPEAT);
+            C3D_TexSetFilter(&entry.tex, f, f);
+            uint16_t* dst = static_cast<uint16_t*>(entry.tex.data);
+            const rd::u32 src_h = static_cast<rd::u32>(std::min<std::size_t>(256, (avail + 255u) / 256u));
+            morton_swizzle_rect(src, 256u, src_h, 256u, lut.data(), dst, 256u, 256u);
+            GSPGPU_FlushDataCache(dst, kBytes);
+            entry.in_vram = false;
         }
 
-        constexpr ::u32 kBytes = 256u * 256u * sizeof(uint16_t);
-        GSPGPU_FlushDataCache(dst, kBytes);
-
+        if (entry.in_vram) ++vram_page_count;
         const rd::i32 id = static_cast<rd::i32>(pages.size());
         pages.push_back(entry);
         opaque_bins.emplace_back();
-        opaque_bins.back().reserve(128);
+        opaque_bins.back().reserve(64);
         cutout_bins.emplace_back();
-        cutout_bins.back().reserve(64);
+        cutout_bins.back().reserve(32);
         last_page_sheet = sheet_idx;
         last_page_offset = page_offset;
         last_page_kind = kind;
         last_page_id = id;
         return id;
+    }
+
+    HudTexEntry* get_or_upload_hud_sprite_tex(const rd::gfx::SpriteImageEntry& img,
+                                              void* staging, bool allow_vram) {
+        const rd::u8* key = img.atlas_page ? img.atlas_page : img.standalone_pixels.data();
+        if (!key) return nullptr;
+        for (auto& e : hud_sprite_tex) {
+            if (e.key == key) return &e;
+        }
+
+        uint16_t tw = 256, th = 256;
+        rd::u32 sw = 256, sh = 256, spitch = 256;
+        if (!img.atlas_page) {
+            if (img.width <= 0 || img.height <= 0 || img.stride < img.width ||
+                img.standalone_pixels.size() < std::size_t(img.stride) * img.height) {
+                return nullptr;
+            }
+            sw = static_cast<rd::u32>(img.width);
+            sh = static_cast<rd::u32>(img.height);
+            spitch = static_cast<rd::u32>(img.stride);
+            tw = next_pow2_tex(sw);
+            th = next_pow2_tex(sh);
+        }
+
+        const std::size_t bytes = std::size_t(tw) * std::size_t(th) * sizeof(uint32_t);
+        const GPU_TEXTURE_FILTER_PARAM f = last_linear_filter ? GPU_LINEAR : GPU_NEAREST;
+
+        HudTexEntry entry{};
+        entry.key = key;
+        entry.tw = tw;
+        entry.th = th;
+
+        if (allow_vram && staging != nullptr && bytes <= kStagingBytes) {
+            uint32_t* dst = static_cast<uint32_t*>(staging);
+            morton_swizzle_rect(key, sw, sh, spitch, pan_lut_rgba8.data(), dst, tw, th);
+            if (!upload_tex_2d(entry.tex, tw, th, GPU_RGBA8, dst, bytes,
+                               GPU_CLAMP_TO_EDGE, f, true, entry.in_vram)) {
+                return nullptr;
+            }
+        } else {
+            if (!C3D_TexInit(&entry.tex, tw, th, GPU_RGBA8)) return nullptr;
+            C3D_TexSetWrap(&entry.tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+            C3D_TexSetFilter(&entry.tex, f, f);
+            uint32_t* dst = static_cast<uint32_t*>(entry.tex.data);
+            morton_swizzle_rect(key, sw, sh, spitch, pan_lut_rgba8.data(), dst, tw, th);
+            GSPGPU_FlushDataCache(dst, static_cast<::u32>(bytes));
+            entry.in_vram = false;
+        }
+        hud_sprite_tex.push_back(entry);
+        return &hud_sprite_tex.back();
+    }
+
+    void upload_hud_sheet(HudTexEntry& out, const rd::u8* src, rd::u32 sw, rd::u32 sh,
+                          rd::u32 spitch, void* staging) {
+        if (!src || sw == 0 || sh == 0) return;
+        const uint16_t tw = next_pow2_tex(sw);
+        const uint16_t th = next_pow2_tex(sh);
+        const std::size_t bytes = std::size_t(tw) * std::size_t(th) * sizeof(uint32_t);
+        if (bytes > kStagingBytes) return;
+        const GPU_TEXTURE_FILTER_PARAM f = last_linear_filter ? GPU_LINEAR : GPU_NEAREST;
+        uint32_t* dst = static_cast<uint32_t*>(staging);
+        morton_swizzle_rect(src, sw, sh, spitch, pan_lut_rgba8.data(), dst, tw, th);
+        out.key = src;
+        out.tw = tw;
+        out.th = th;
+        upload_tex_2d(out.tex, tw, th, GPU_RGBA8, dst, bytes,
+                      GPU_CLAMP_TO_EDGE, f, true, out.in_vram);
     }
 
     void push_blend_tri(rd::i32 bucket, DrawState state, rd::i32 page_id,
@@ -654,21 +1195,22 @@ struct CtrRaceRendererPica::Impl {
         blend_heads[bi] = idx;
     }
 
-    void emit_vbo_tri(PicaVert* vbo_dst, std::size_t& vert_count,
+    void emit_dyn_tri(PicaVert* vbo_dst, std::size_t& vert_count,
                       DrawState state, rd::i32 page_id,
                       const PicaVert& a, const PicaVert& b, const PicaVert& c) {
-        if (vert_count + 3 > kMaxVerts) {
+        if (vert_count + 3 > kMaxDynVerts) {
             if (!vbo_overflow_logged) {
                 vbo_overflow_logged = true;
-                log_printf("PICA", "WARN: VBO vertex cap hit (%lu verts)",
-                           static_cast<unsigned long>(kMaxVerts));
+                log_printf("PICA", "WARN: dynamic VBO cap hit (%lu verts)",
+                           static_cast<unsigned long>(kMaxDynVerts));
             }
             return;
         }
-        if (!batches.empty() && batches.back().state == state && batches.back().page_id == page_id) {
-            batches.back().count += 3;
+        if (!dyn_batches.empty() && dyn_batches.back().state == state &&
+            dyn_batches.back().page_id == page_id) {
+            dyn_batches.back().count += 3;
         } else {
-            batches.push_back(DrawBatch{static_cast<rd::u32>(vert_count), 3u, state, page_id});
+            dyn_batches.push_back(DrawBatch{static_cast<rd::u32>(vert_count), 3u, state, page_id});
         }
         vbo_dst[vert_count + 0] = a;
         vbo_dst[vert_count + 1] = b;
@@ -679,7 +1221,7 @@ struct CtrRaceRendererPica::Impl {
     void emit_bin_batch(PicaVert* vbo_dst, std::size_t& vert_count,
                         DrawState state, rd::i32 page_id, const std::vector<TriVerts>& tris) {
         if (tris.empty()) return;
-        const std::size_t max_tris = (kMaxVerts > vert_count) ? ((kMaxVerts - vert_count) / 3u) : 0u;
+        const std::size_t max_tris = (kMaxDynVerts > vert_count) ? ((kMaxDynVerts - vert_count) / 3u) : 0u;
         const std::size_t n = std::min(tris.size(), max_tris);
         if (n == 0) return;
         const rd::u32 first = static_cast<rd::u32>(vert_count);
@@ -689,7 +1231,305 @@ struct CtrRaceRendererPica::Impl {
             vbo_dst[vert_count + 2] = tris[i].v2;
             vert_count += 3;
         }
-        batches.push_back(DrawBatch{first, static_cast<rd::u32>(n * 3u), state, page_id});
+        dyn_batches.push_back(DrawBatch{first, static_cast<rd::u32>(n * 3u), state, page_id});
+    }
+
+    void emit_hud_quad(PicaVert* vbo_dst, std::size_t& vert_count, C3D_Tex* tex,
+                       float canvas_w, float canvas_h,
+                       float x0, float y0, float x1, float y1,
+                       float u0, float v0, float u1, float v1,
+                       float r = 1.0f, float g = 1.0f, float b = 1.0f, float a = 1.0f) {
+        if (vert_count + 6 > kMaxDynVerts) return;
+        const PicaVert q0 = make_hud_vert(canvas_w, canvas_h, x0, y0, u0, v0, r, g, b, a);
+        const PicaVert q1 = make_hud_vert(canvas_w, canvas_h, x1, y0, u1, v0, r, g, b, a);
+        const PicaVert q2 = make_hud_vert(canvas_w, canvas_h, x1, y1, u1, v1, r, g, b, a);
+        const PicaVert q3 = make_hud_vert(canvas_w, canvas_h, x0, y1, u0, v1, r, g, b, a);
+        if (!hud_batches.empty() && hud_batches.back().tex == tex) {
+            hud_batches.back().count += 6;
+        } else {
+            hud_batches.push_back(HudBatch{static_cast<rd::u32>(vert_count), 6u, tex});
+        }
+        vbo_dst[vert_count + 0] = q0;
+        vbo_dst[vert_count + 1] = q1;
+        vbo_dst[vert_count + 2] = q2;
+        vbo_dst[vert_count + 3] = q0;
+        vbo_dst[vert_count + 4] = q2;
+        vbo_dst[vert_count + 5] = q3;
+        vert_count += 6;
+    }
+
+    void emit_hud_tri(PicaVert* vbo_dst, std::size_t& vert_count, C3D_Tex* tex,
+                      const PicaVert& v0, const PicaVert& v1, const PicaVert& v2) {
+        if (vert_count + 3 > kMaxDynVerts) return;
+        if (!hud_batches.empty() && hud_batches.back().tex == tex) {
+            hud_batches.back().count += 3;
+        } else {
+            hud_batches.push_back(HudBatch{static_cast<rd::u32>(vert_count), 3u, tex});
+        }
+        vbo_dst[vert_count + 0] = v0;
+        vbo_dst[vert_count + 1] = v1;
+        vbo_dst[vert_count + 2] = v2;
+        vert_count += 3;
+    }
+
+    void emit_hud_sprite(PicaVert* vbo_dst, std::size_t& vert_count,
+                         const rd::gfx::SpriteAtlas& sprites, rd::gfx::SpriteHandleId handle,
+                         float canvas_w, float canvas_h, float sx_scale, float sy_scale,
+                         rd::i32 pos_x_fp8, rd::i32 pos_y_fp8, float scale = 1.0f) {
+        const auto* rec = sprites.get_handle(handle);
+        if (!rec || rec->image_id == 0) return;
+        const auto img = sprites.get_image(rec->image_id);
+        if (img.width <= 0 || img.height <= 0) return;
+        HudTexEntry* tex = get_or_upload_hud_sprite_tex(img, nullptr, false);
+        if (!tex || !tex->tex.data) return;
+
+        const float ox = static_cast<float>(rec->origin_x) * (1.0f / 256.0f);
+        const float oy = static_cast<float>(rec->origin_y) * (1.0f / 256.0f);
+        const float px = static_cast<float>(pos_x_fp8) * (1.0f / 256.0f);
+        const float py = static_cast<float>(pos_y_fp8) * (1.0f / 256.0f);
+        const float x0 = px - ox * scale;
+        const float y0 = py - oy * scale;
+        const float x1 = x0 + static_cast<float>(img.width) * scale;
+        const float y1 = y0 + static_cast<float>(img.height) * scale;
+        const float u0 = img.atlas_page ? static_cast<float>(img.atlas_u) / 256.0f : 0.0f;
+        const float v0 = img.atlas_page ? static_cast<float>(img.atlas_v) / 256.0f : 0.0f;
+        const float u1 = u0 + static_cast<float>(img.width) / static_cast<float>(tex->tw);
+        const float v1 = v0 + static_cast<float>(img.height) / static_cast<float>(tex->th);
+        emit_hud_quad(vbo_dst, vert_count, &tex->tex, canvas_w, canvas_h,
+                      x0 * sx_scale, y0 * sy_scale, x1 * sx_scale, y1 * sy_scale,
+                      u0, v0, u1, v1);
+    }
+
+    void emit_hud_wipe(PicaVert* vbo_dst, std::size_t& vert_count,
+                       float canvas_w, float canvas_h, float progress) {
+        if (progress >= 100.0f) return;
+        const float scale_h = canvas_h / 200.0f;
+        const float ry = std::max(0.0f, 4.0f * progress * scale_h);
+        const float rx = std::max(0.0f, 0.75f * ry * (canvas_w / std::max(1.0f, canvas_h)));
+        const float cx = canvas_w * 0.5f;
+        const float cy = canvas_h * 0.5f;
+        // Skip once the ellipse completely covers the canvas corners.
+        if (rx > 0.0f && ry > 0.0f) {
+            const float dx = cx / rx;
+            const float dy = cy / ry;
+            if (dx * dx + dy * dy <= 0.96f) return;
+        }
+
+        const float feather = 12.0f * scale_h;
+        const float in_rx = std::max(0.0f, rx - feather);
+        const float in_ry = std::max(0.0f, ry - feather);
+        const float far_r = std::hypot(cx, cy) + 16.0f;
+        constexpr int kSegs = 40;
+        constexpr float kTwoPi = 6.28318530717958647692f;
+
+        if (rx <= 0.5f || ry <= 0.5f) {
+            emit_hud_quad(vbo_dst, vert_count, nullptr, canvas_w, canvas_h,
+                          0.0f, 0.0f, canvas_w, canvas_h, 0.0f, 0.0f, 0.0f, 0.0f,
+                          0.0f, 0.0f, 0.0f, 0.0f);
+            return;
+        }
+
+        for (int i = 0; i < kSegs; ++i) {
+            const float a0 = (static_cast<float>(i) / static_cast<float>(kSegs)) * kTwoPi;
+            const float a1 = (static_cast<float>(i + 1) / static_cast<float>(kSegs)) * kTwoPi;
+            const float c0 = std::cos(a0), s0 = std::sin(a0);
+            const float c1 = std::cos(a1), s1 = std::sin(a1);
+
+            const PicaVert p_in0 = make_hud_vert(canvas_w, canvas_h, cx + in_rx * c0, cy + in_ry * s0, 0, 0, 0, 0, 0, 1.0f);
+            const PicaVert p_in1 = make_hud_vert(canvas_w, canvas_h, cx + in_rx * c1, cy + in_ry * s1, 0, 0, 0, 0, 0, 1.0f);
+            const PicaVert p_mid0 = make_hud_vert(canvas_w, canvas_h, cx + rx * c0, cy + ry * s0, 0, 0, 0, 0, 0, 0.0f);
+            const PicaVert p_mid1 = make_hud_vert(canvas_w, canvas_h, cx + rx * c1, cy + ry * s1, 0, 0, 0, 0, 0, 0.0f);
+            const PicaVert p_far0 = make_hud_vert(canvas_w, canvas_h, cx + far_r * c0, cy + far_r * s0, 0, 0, 0, 0, 0, 0.0f);
+            const PicaVert p_far1 = make_hud_vert(canvas_w, canvas_h, cx + far_r * c1, cy + far_r * s1, 0, 0, 0, 0, 0, 0.0f);
+
+            // Feathered rim (transparent inner edge -> black outer edge).
+            emit_hud_tri(vbo_dst, vert_count, nullptr, p_in0, p_mid0, p_mid1);
+            emit_hud_tri(vbo_dst, vert_count, nullptr, p_in0, p_mid1, p_in1);
+            // Solid black outer mask.
+            emit_hud_tri(vbo_dst, vert_count, nullptr, p_mid0, p_far0, p_far1);
+            emit_hud_tri(vbo_dst, vert_count, nullptr, p_mid0, p_far1, p_mid1);
+        }
+    }
+
+    rd::i32 bake_mesh(const rd::gfx::LisaTextures& textures,
+                      const rd::gfx::LisaObjectDescriptor&, // unused
+                      const rd::gfx::LisaSpatialObject& obj,
+                      bool adaptive_batches, void* staging) {
+        (void)staging;
+        const rd::u16 sheet_idx = static_cast<rd::u16>(obj.binding.texture_sheet);
+        const rd::i16 material = static_cast<rd::i16>(obj.binding.option_a);
+        const BakedMeshKey key{
+            sheet_idx,
+            static_cast<rd::u8>(material >= 100 ? 1u : 0u),
+            static_cast<rd::u8>(adaptive_batches ? 1u : 0u),
+            obj.binding.mesh.data(),
+            obj.binding.mesh.size(),
+        };
+        if (auto it = baked_mesh_map.find(key); it != baked_mesh_map.end()) {
+            return it->second;
+        }
+        if (!static_vbo || obj.binding.mesh.empty()) return -1;
+
+        const rd::u8* cur = obj.binding.mesh.data();
+        const rd::u8* end = cur + obj.binding.mesh.size();
+        rd::u32 vcount = 0, pcount = 0;
+        if (!read_u32_ptr(cur, end, vcount) || !read_u32_ptr(cur, end, pcount) ||
+            vcount > static_cast<rd::u32>(end - cur) / 12u) {
+            return -1;
+        }
+
+        std::vector<std::array<float, 3>> verts(vcount);
+        for (rd::u32 vi = 0; vi < vcount; ++vi) {
+            rd::i32 vx = 0, vy = 0, vz = 0;
+            read_i32_ptr(cur, end, vx);
+            read_i32_ptr(cur, end, vy);
+            read_i32_ptr(cur, end, vz);
+            verts[vi] = {static_cast<float>(vx), static_cast<float>(vy), static_cast<float>(vz)};
+        }
+
+        struct LocalTri {
+            DrawState state;
+            rd::i32 page_id;
+            rd::u8 zb_bucket;
+            PicaVert v0, v1, v2;
+        };
+        std::vector<LocalTri> collected;
+        collected.reserve(pcount);
+        bool has_dyn = false;
+        bool extended_run = false;
+        constexpr float kInv255 = 1.0f / 255.0f;
+
+        for (rd::u32 pi = 0; pi < pcount; ++pi) {
+            rd::u32 header = 0;
+            if (!read_u32_ptr(cur, end, header)) break;
+            const rd::u8 op = static_cast<rd::u8>(header);
+            const rd::i32 nverts = polygon_vertex_count(op);
+            if (nverts == 0) break;
+            rd::u32 vi[3]{};
+            bool valid = true;
+            for (rd::i32 j = 0; j < nverts; ++j) {
+                if (!read_u32_ptr(cur, end, vi[j]) || vi[j] >= vcount) {
+                    valid = false;
+                    break;
+                }
+            }
+            if (!valid) break;
+            if (op != 17) extended_run = (op == 21 && adaptive_batches);
+
+            if (op == 1 || op == 2) {
+                cur += 4;
+                has_dyn = true;
+            } else if (op == 11 || op == 12) {
+                cur += 4;
+                has_dyn = true;
+            } else if (op == 13) {
+                cur += 12;
+                has_dyn = true;
+            } else if (op == 7 || op == 8) {
+                cur += 28;
+                has_dyn = true;
+            } else if (op == 20) {
+                cur += 4;
+                has_dyn = true;
+            } else if (op == 19 || op == 23) {
+                cur += 28;
+                has_dyn = true;
+            } else if (op == 15 || op == 16) {
+                rd::u32 payload = 0;
+                if (!read_u32_ptr(cur, end, payload)) break;
+                const auto col = base_palette[static_cast<rd::u8>(payload & 255u)];
+                const float r = static_cast<float>(col.r) * kInv255;
+                const float g = static_cast<float>(col.g) * kInv255;
+                const float b = static_cast<float>(col.b) * kInv255;
+                const rd::u8 zb = (material >= 100) ? 1u : 0u;
+                const auto& p0 = verts[vi[0]];
+                const auto& p1 = verts[vi[1]];
+                const auto& p2 = verts[vi[2]];
+                collected.push_back(LocalTri{
+                    DrawState::solid_opaque, -1, zb,
+                    PicaVert{p0[0], p0[1], p0[2], 1.0f, 0.0f, 0.0f, r, g, b, 1.0f},
+                    PicaVert{p1[0], p1[1], p1[2], 1.0f, 0.0f, 0.0f, r, g, b, 1.0f},
+                    PicaVert{p2[0], p2[1], p2[2], 1.0f, 0.0f, 0.0f, r, g, b, 1.0f},
+                });
+            } else if (op == 17 || op == 18 || op == 21 || op == 22) {
+                rd::i32 uv[6]{};
+                rd::u32 page_offset = 0;
+                bool ok = true;
+                for (int j = 0; j < 6; ++j) {
+                    if (!read_i32_ptr(cur, end, uv[j])) ok = false;
+                }
+                if (!ok || !read_u32_ptr(cur, end, page_offset)) break;
+                const rd::i32 pid = get_or_upload_page(textures, sheet_idx, page_offset, 0u, staging, true);
+                if (pid < 0) {
+                    has_dyn = true;
+                    continue;
+                }
+                const bool opaque = (op == 17 || op == 21);
+                const DrawState st = opaque ? DrawState::tex_opaque : DrawState::tex_cutout;
+                const rd::u8 zb = opaque
+                                      ? ((material >= 100 || op == 21 || extended_run) ? 1u : 0u)
+                                      : ((material >= 100 || op == 22) ? 2u : 3u);
+                const float inv_uv = 1.0f / 65536.0f;
+                const auto& p0 = verts[vi[0]];
+                const auto& p1 = verts[vi[1]];
+                const auto& p2 = verts[vi[2]];
+                collected.push_back(LocalTri{
+                    st, pid, zb,
+                    PicaVert{p0[0], p0[1], p0[2], 1.0f, uv[0] * inv_uv, 1.0f - uv[1] * inv_uv, 1, 1, 1, 1},
+                    PicaVert{p1[0], p1[1], p1[2], 1.0f, uv[2] * inv_uv, 1.0f - uv[3] * inv_uv, 1, 1, 1, 1},
+                    PicaVert{p2[0], p2[1], p2[2], 1.0f, uv[4] * inv_uv, 1.0f - uv[5] * inv_uv, 1, 1, 1, 1},
+                });
+            }
+        }
+
+        BakedMesh bm{};
+        bm.mesh_ptr = obj.binding.mesh.data();
+        bm.mesh_size = obj.binding.mesh.size();
+        bm.sheet = sheet_idx;
+        bm.has_dynamic_ops = has_dyn;
+        if (collected.empty()) {
+            bm.fully_baked = true;
+            const rd::i32 id = static_cast<rd::i32>(baked_meshes.size());
+            baked_meshes.push_back(std::move(bm));
+            baked_mesh_map.emplace(key, id);
+            return id;
+        }
+
+        const std::size_t need_verts = collected.size() * 3u;
+        if (static_vert_count + need_verts > kMaxStaticVerts) {
+            if (!static_cap_warned) {
+                static_cap_warned = true;
+                log_printf("PICA", "WARN: static VBO cap hit (%lu/%lu verts); overflow stays dynamic",
+                           static_cast<unsigned long>(static_vert_count),
+                           static_cast<unsigned long>(kMaxStaticVerts));
+            }
+            return -1;
+        }
+
+        std::sort(collected.begin(), collected.end(), [](const LocalTri& a, const LocalTri& b) {
+            if (a.state != b.state) return a.state < b.state;
+            if (a.page_id != b.page_id) return a.page_id < b.page_id;
+            return a.zb_bucket < b.zb_bucket;
+        });
+
+        for (const auto& t : collected) {
+            const rd::u32 first = static_cast<rd::u32>(static_vert_count);
+            static_vbo[static_vert_count + 0] = t.v0;
+            static_vbo[static_vert_count + 1] = t.v1;
+            static_vbo[static_vert_count + 2] = t.v2;
+            static_vert_count += 3u;
+            if (!bm.slices.empty() && bm.slices.back().state == t.state &&
+                bm.slices.back().page_id == t.page_id && bm.slices.back().zb_bucket == t.zb_bucket) {
+                bm.slices.back().count += 3u;
+            } else {
+                bm.slices.push_back(BakedSlice{first, 3u, t.state, t.page_id, t.zb_bucket});
+            }
+        }
+        bm.fully_baked = true;
+        const rd::i32 id = static_cast<rd::i32>(baked_meshes.size());
+        baked_meshes.push_back(std::move(bm));
+        baked_mesh_map.emplace(key, id);
+        return id;
     }
 };
 
@@ -710,47 +1550,70 @@ bool CtrRaceRendererPica::init() {
     shaderProgramInit(&impl_->program);
     shaderProgramSetVsh(&impl_->program, &impl_->vsh_dvlb->DVLE[0]);
     impl_->uLoc_tintClr = shaderInstanceGetUniformLocation(impl_->program.vertexShader, "tintClr");
+    impl_->uLoc_mvp = shaderInstanceGetUniformLocation(impl_->program.vertexShader, "mvp");
+    impl_->uLoc_zBias = shaderInstanceGetUniformLocation(impl_->program.vertexShader, "zBias");
 
     AttrInfo_Init(&impl_->attr_info);
-    AttrInfo_AddLoader(&impl_->attr_info, 0, GPU_FLOAT, 4);         // v0: clip pos
-    AttrInfo_AddLoader(&impl_->attr_info, 1, GPU_FLOAT, 2);         // v1: uv
-    AttrInfo_AddLoader(&impl_->attr_info, 2, GPU_UNSIGNED_BYTE, 4); // v2: rgba
+    AttrInfo_AddLoader(&impl_->attr_info, 0, GPU_FLOAT, 4); // v0: pos (local or clip)
+    AttrInfo_AddLoader(&impl_->attr_info, 1, GPU_FLOAT, 2); // v1: uv
+    AttrInfo_AddLoader(&impl_->attr_info, 2, GPU_FLOAT, 4); // v2: rgba
 
-    const std::size_t vbo_bytes = kMaxVerts * sizeof(PicaVert);
+    const std::size_t dyn_bytes = kMaxDynVerts * sizeof(PicaVert);
     for (int i = 0; i < 2; ++i) {
-        impl_->vbo[i] = static_cast<PicaVert*>(linearAlloc(vbo_bytes));
-        if (!impl_->vbo[i]) {
-            log_printf("PICA", "ERROR: vbo[%d] (%lu KiB) linearAlloc failed (lin_free=%lu KiB)",
-                       i, static_cast<unsigned long>(vbo_bytes / 1024u),
+        impl_->dyn_vbo[i] = static_cast<PicaVert*>(linearAlloc(dyn_bytes));
+        if (!impl_->dyn_vbo[i]) {
+            log_printf("PICA", "ERROR: dyn_vbo[%d] (%lu KiB) linearAlloc failed (lin_free=%lu KiB)",
+                       i, static_cast<unsigned long>(dyn_bytes / 1024u),
                        static_cast<unsigned long>(linearSpaceFree() / 1024u));
             shutdown();
             return false;
         }
-        BufInfo_Init(&impl_->buf_info[i]);
-        BufInfo_Add(&impl_->buf_info[i], impl_->vbo[i], sizeof(PicaVert), 3, 0x210);
+        BufInfo_Init(&impl_->dyn_buf_info[i]);
+        BufInfo_Add(&impl_->dyn_buf_info[i], impl_->dyn_vbo[i], sizeof(PicaVert), 3, 0x210);
     }
 
-    impl_->solid_opaque_tris.reserve(512);
-    impl_->blend_items.reserve(1024);
-    impl_->batches.reserve(128);
+    const std::size_t static_bytes = kMaxStaticVerts * sizeof(PicaVert);
+    impl_->static_vbo = static_cast<PicaVert*>(linearAlloc(static_bytes));
+    if (!impl_->static_vbo) {
+        log_printf("PICA", "WARN: static_vbo (%lu KiB) linearAlloc failed; falling back to dynamic path",
+                   static_cast<unsigned long>(static_bytes / 1024u));
+    } else {
+        BufInfo_Init(&impl_->static_buf_info);
+        BufInfo_Add(&impl_->static_buf_info, impl_->static_vbo, sizeof(PicaVert), 3, 0x210);
+    }
+
+    impl_->solid_opaque_tris.reserve(256);
+    impl_->blend_items.reserve(512);
+    impl_->frame_mvps.reserve(256);
+    impl_->static_draws_opaque.reserve(256);
+    impl_->static_draws_cutout.reserve(128);
+    impl_->static_draws_blend.reserve(128);
+    impl_->dyn_batches.reserve(128);
+    impl_->hud_batches.reserve(32);
     impl_->initialized = true;
-    log_printf("PICA", "initialized (vbo=%lu KiB x2, lin_free=%lu KiB)",
-               static_cast<unsigned long>(vbo_bytes / 1024u),
-               static_cast<unsigned long>(linearSpaceFree() / 1024u));
+    log_printf("PICA", "initialized (dyn=%lu KiB x2, static=%lu KiB, lin_free=%lu KiB, vram_free=%lu KiB)",
+               static_cast<unsigned long>(dyn_bytes / 1024u),
+               static_cast<unsigned long>(impl_->static_vbo ? (static_bytes / 1024u) : 0u),
+               static_cast<unsigned long>(linearSpaceFree() / 1024u),
+               static_cast<unsigned long>(vramSpaceFree() / 1024u));
     return true;
 }
 
 void CtrRaceRendererPica::shutdown() {
     if (!impl_) return;
-    if (!impl_->pages.empty() || impl_->vbo[0] || impl_->vbo[1]) {
+    if (!impl_->pages.empty() || impl_->dyn_vbo[0] || impl_->dyn_vbo[1] || impl_->static_vbo) {
         wait_gpu_idle();
     }
     impl_->clear_pages();
     for (int i = 0; i < 2; ++i) {
-        if (impl_->vbo[i]) {
-            linearFree(impl_->vbo[i]);
-            impl_->vbo[i] = nullptr;
+        if (impl_->dyn_vbo[i]) {
+            linearFree(impl_->dyn_vbo[i]);
+            impl_->dyn_vbo[i] = nullptr;
         }
+    }
+    if (impl_->static_vbo) {
+        linearFree(impl_->static_vbo);
+        impl_->static_vbo = nullptr;
     }
     if (impl_->vsh_dvlb) {
         shaderProgramFree(&impl_->program);
@@ -764,43 +1627,609 @@ void CtrRaceRendererPica::release_track_textures() {
     if (impl_) impl_->clear_pages();
 }
 
-bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_aspect,
-                                        bool linear_filter,
-                                        const rd::enhanced::InterpolationState* interp,
-                                        double alpha) {
+bool CtrRaceRendererPica::ensure_track_ready(const rd::EngineContext& ctx, bool linear_filter) {
     if (!impl_->initialized) return false;
     const auto& w = ctx.world;
     const auto& lisa = ctx.lisa;
     if (w.racers.empty() || w.cameras.empty() || lisa.textures.sheets.empty()) return false;
 
+    const rd::i32 track_idx = std::clamp<rd::i32>(w.track.index, 0, 6);
+    const rd::u8* sheet0_ptr = lisa.textures.sheets[0].mip_level(0).data();
+    if (impl_->cached_track_idx == track_idx && impl_->cached_sheet0_ptr == sheet0_ptr &&
+        impl_->blends_valid) {
+        impl_->update_filter_all(linear_filter);
+        return true;
+    }
+
+    const ::u64 t0 = svcGetSystemTick();
+    impl_->clear_pages();
+    impl_->last_linear_filter = linear_filter;
+    impl_->cached_track_idx = track_idx;
+    impl_->cached_sheet0_ptr = sheet0_ptr;
+
+    bool clear_nonzero = false;
+    for (const auto& c : w.scene.weather.clear_palette) {
+        if (c.r || c.g || c.b) { clear_nonzero = true; break; }
+    }
+    impl_->base_palette = clear_nonzero ? w.scene.weather.clear_palette : ctx.primary_surface.palette;
+    rd::enhanced::fit_lut_blend_table(w.raster.shade, impl_->base_palette, impl_->shd_blend);
+    rd::enhanced::fit_lut_blend_table(w.raster.panel_lookup, impl_->base_palette, impl_->pan_blend);
+    impl_->pan_blend[0] = {0.0f, 0.0f, 0.0f, 1.0f};
+    for (std::size_t i = 0; i < 256; ++i) {
+        impl_->pan_lut_rgba8[i] = pack_rgba8_blend(impl_->pan_blend[i]);
+    }
+    impl_->blends_valid = true;
+
+    impl_->seam_stitcher.ensure_built(ctx);
+
+    void* staging = linearAlloc(kStagingBytes);
+    const auto& objs = lisa.spatial_objects;
+    impl_->obj_baked_mesh.assign(objs.size(), -1);
+    impl_->obj_stitch_slices.assign(objs.size(), {});
+    impl_->obj_is_dynamic.assign(objs.size(), 0);
+    impl_->obj_in_world_cell.assign(objs.size(), 0);
+    impl_->obj_world_has_dyn.assign(objs.size(), 0);
+
+    auto mark_dyn = [&](rd::u32 idx) {
+        if (idx < impl_->obj_is_dynamic.size()) impl_->obj_is_dynamic[idx] = 1;
+    };
+    for (const auto& v : w.scene.vehicles) {
+        mark_dyn(v.body.object.value);
+        for (const auto& wh : v.wheels) mark_dyn(wh.object.value);
+        mark_dyn(v.shadow.object.value);
+        mark_dyn(v.projection.object.value);
+        mark_dyn(v.name.object.value);
+    }
+    for (const auto& d : w.scene.scenery_particles) mark_dyn(d.object.value);
+    for (const auto& d : w.scene.weather.objects) mark_dyn(d.object.value);
+    for (const auto& d : w.scene.arrows) mark_dyn(d.object.value);
+    for (const auto& d : w.scene.flares) mark_dyn(d.object.value);
+    for (const auto& d : w.scene.skids) mark_dyn(d.object.value);
+    for (const auto& d : w.replay.parts) mark_dyn(d.object.value);
+    for (const auto& tr : w.track.animations.tracks) {
+        if (tr.object_index < w.scene.placements.size()) {
+            mark_dyn(w.scene.placements[tr.object_index].object.value);
+        }
+    }
+    for (std::size_t pi = 0; pi < w.scene.placements.size() && pi < w.track.animations.offsets.size(); ++pi) {
+        if (w.track.animations.offsets[pi] != -1) {
+            mark_dyn(w.scene.placements[pi].object.value);
+        }
+    }
+    for (const auto& cp : w.scene.checkpoints) {
+        if (cp.placement >= 0 && static_cast<std::size_t>(cp.placement) < w.scene.placements.size()) {
+            mark_dyn(w.scene.placements[static_cast<std::size_t>(cp.placement)].object.value);
+        }
+    }
+
+    // Compute world origin (midpoint of eligible static objects) so baked floats stay small/exact.
+    bool have_origin = false;
+    rd::i32 min_ox = 0, max_ox = 0, min_oy = 0, max_oy = 0, min_oz = 0, max_oz = 0;
+    for (rd::u32 oi = 0; oi < objs.size(); ++oi) {
+        const auto& obj = objs[oi];
+        if (impl_->obj_is_dynamic[oi] || !obj.linked || obj.released || obj.binding.mesh.empty()) continue;
+        if (obj.parameter[0] != 0 || obj.parameter[1] != 0 || obj.parameter[2] != 0) continue;
+        if (!have_origin) {
+            min_ox = max_ox = obj.position[0];
+            min_oy = max_oy = obj.position[1];
+            min_oz = max_oz = obj.position[2];
+            have_origin = true;
+        } else {
+            min_ox = std::min(min_ox, obj.position[0]);
+            max_ox = std::max(max_ox, obj.position[0]);
+            min_oy = std::min(min_oy, obj.position[1]);
+            max_oy = std::max(max_oy, obj.position[1]);
+            min_oz = std::min(min_oz, obj.position[2]);
+            max_oz = std::max(max_oz, obj.position[2]);
+        }
+    }
+    if (have_origin) {
+        impl_->world_origin = {
+            static_cast<rd::i32>((static_cast<rd::i64>(min_ox) + max_ox) / 2),
+            static_cast<rd::i32>((static_cast<rd::i64>(min_oy) + max_oy) / 2),
+            static_cast<rd::i32>((static_cast<rd::i64>(min_oz) + max_oz) / 2),
+        };
+    }
+
+    // Phase 1 of bake: coalesce immovable unrotated track chunks (+ stitch + static translucents)
+    // into coarse spatial WorldCells sharing one world_mvp per viewport.
+    const bool adaptive_batches = lisa.textures.adaptive_batches();
+    if (impl_->static_vbo && have_origin) {
+        struct CellTri {
+            DrawState state;
+            rd::i32 page_id;
+            rd::u8 zb_bucket;
+            PicaVert v0, v1, v2;
+        };
+        struct CellAccum {
+            std::vector<rd::u32> objects;
+            std::vector<CellTri> tris;
+            float min_x = 1e30f, max_x = -1e30f;
+            float min_y = 1e30f, max_y = -1e30f;
+            float min_z = 1e30f, max_z = -1e30f;
+        };
+        std::unordered_map<WorldCellKey, CellAccum, WorldCellKeyHash> cell_map;
+        const rd::i32 wox = impl_->world_origin[0];
+        const rd::i32 woy = impl_->world_origin[1];
+        const rd::i32 woz = impl_->world_origin[2];
+        constexpr float kInv255 = 1.0f / 255.0f;
+        constexpr float kInvUv = 1.0f / 65536.0f;
+
+        for (rd::u32 oi = 0; oi < objs.size(); ++oi) {
+            const auto& obj = objs[oi];
+            if (impl_->obj_is_dynamic[oi] || !obj.linked || obj.released || obj.binding.mesh.empty()) continue;
+            if (obj.parameter[0] != 0 || obj.parameter[1] != 0 || obj.parameter[2] != 0) continue;
+
+            const WorldCellKey key{
+                static_cast<rd::i16>(obj.binding.option_c),
+                floor_div_i32(obj.position[0], kWorldCellSize),
+                floor_div_i32(obj.position[2], kWorldCellSize),
+            };
+            auto& acc = cell_map[key];
+            acc.objects.push_back(oi);
+
+            const rd::u16 sheet_idx = static_cast<rd::u16>(obj.binding.texture_sheet);
+            const rd::i16 material = static_cast<rd::i16>(obj.binding.option_a);
+            const rd::u8* cur = obj.binding.mesh.data();
+            const rd::u8* end = cur + obj.binding.mesh.size();
+            rd::u32 vcount = 0, pcount = 0;
+            if (!read_u32_ptr(cur, end, vcount) || !read_u32_ptr(cur, end, pcount) ||
+                vcount > static_cast<rd::u32>(end - cur) / 12u) {
+                continue;
+            }
+
+            const float ox_rel = static_cast<float>(obj.position[0] - wox);
+            const float oy_rel = static_cast<float>(obj.position[1] - woy);
+            const float oz_rel = static_cast<float>(obj.position[2] - woz);
+            std::vector<std::array<float, 3>> wverts(vcount);
+            for (rd::u32 vi = 0; vi < vcount; ++vi) {
+                rd::i32 vx = 0, vy = 0, vz = 0;
+                read_i32_ptr(cur, end, vx);
+                read_i32_ptr(cur, end, vy);
+                read_i32_ptr(cur, end, vz);
+                // Match !has_rot column-1 negation directly in world-relative space.
+                wverts[vi] = {
+                    ox_rel + static_cast<float>(vx),
+                    oy_rel - static_cast<float>(vy),
+                    oz_rel + static_cast<float>(vz),
+                };
+            }
+
+            auto expand_bounds = [&](const std::array<float, 3>& p) {
+                // Convert back to true Y sign only for frustum-sphere bounds (world_origin + p).
+                const float fx = static_cast<float>(wox) + p[0];
+                const float fy = static_cast<float>(woy) + p[1];
+                const float fz = static_cast<float>(woz) + p[2];
+                if (fx < acc.min_x) acc.min_x = fx;
+                if (fx > acc.max_x) acc.max_x = fx;
+                if (fy < acc.min_y) acc.min_y = fy;
+                if (fy > acc.max_y) acc.max_y = fy;
+                if (fz < acc.min_z) acc.min_z = fz;
+                if (fz > acc.max_z) acc.max_z = fz;
+            };
+
+            bool extended_run = false;
+            bool obj_has_dyn = false;
+            for (rd::u32 pi = 0; pi < pcount; ++pi) {
+                rd::u32 header = 0;
+                if (!read_u32_ptr(cur, end, header)) break;
+                const rd::u8 op = static_cast<rd::u8>(header);
+                const rd::i32 nverts = polygon_vertex_count(op);
+                if (nverts == 0) break;
+                rd::u32 vi[3]{};
+                bool valid = true;
+                for (rd::i32 j = 0; j < nverts; ++j) {
+                    if (!read_u32_ptr(cur, end, vi[j]) || vi[j] >= vcount) {
+                        valid = false;
+                        break;
+                    }
+                }
+                if (!valid) break;
+                if (op != 17) extended_run = (op == 21 && adaptive_batches);
+
+                if (op == 1 || op == 2 || op == 11 || op == 12) {
+                    cur += 4;
+                    obj_has_dyn = true;
+                } else if (op == 13) {
+                    cur += 12;
+                    obj_has_dyn = true;
+                } else if (op == 7 || op == 8) {
+                    rd::u32 pl[7]{};
+                    bool ok = true;
+                    for (int j = 0; j < 7; ++j) {
+                        if (!read_u32_ptr(cur, end, pl[j])) ok = false;
+                    }
+                    if (!ok) break;
+                    impl_->get_or_upload_page(lisa.textures, sheet_idx, pl[4],
+                                              op == 7 ? 1u : 2u, staging, true);
+                    obj_has_dyn = true;
+                } else if (op == 15 || op == 16 || op == 20) {
+                    rd::u32 payload = 0;
+                    if (!read_u32_ptr(cur, end, payload)) break;
+                    const rd::u8 cidx = static_cast<rd::u8>(payload & 255u);
+                    const auto& p0 = wverts[vi[0]];
+                    const auto& p1 = wverts[vi[1]];
+                    const auto& p2 = wverts[vi[2]];
+                    expand_bounds(p0);
+                    expand_bounds(p1);
+                    expand_bounds(p2);
+                    if (op == 20) {
+                        const auto& e = impl_->shd_blend[cidx];
+                        acc.tris.push_back(CellTri{
+                            DrawState::solid_blend, -1, 6u,
+                            PicaVert{p0[0], p0[1], p0[2], 1.0f, 0.0f, 0.0f, e.add_r, e.add_g, e.add_b, e.mul},
+                            PicaVert{p1[0], p1[1], p1[2], 1.0f, 0.0f, 0.0f, e.add_r, e.add_g, e.add_b, e.mul},
+                            PicaVert{p2[0], p2[1], p2[2], 1.0f, 0.0f, 0.0f, e.add_r, e.add_g, e.add_b, e.mul},
+                        });
+                    } else {
+                        const auto col = impl_->base_palette[cidx];
+                        const float r = static_cast<float>(col.r) * kInv255;
+                        const float g = static_cast<float>(col.g) * kInv255;
+                        const float b = static_cast<float>(col.b) * kInv255;
+                        const rd::u8 zb = (material >= 100) ? 1u : 0u;
+                        acc.tris.push_back(CellTri{
+                            DrawState::solid_opaque, -1, zb,
+                            PicaVert{p0[0], p0[1], p0[2], 1.0f, 0.0f, 0.0f, r, g, b, 1.0f},
+                            PicaVert{p1[0], p1[1], p1[2], 1.0f, 0.0f, 0.0f, r, g, b, 1.0f},
+                            PicaVert{p2[0], p2[1], p2[2], 1.0f, 0.0f, 0.0f, r, g, b, 1.0f},
+                        });
+                    }
+                } else {
+                    rd::i32 uv[6]{};
+                    rd::u32 page_offset = 0;
+                    bool ok = true;
+                    for (int j = 0; j < 6; ++j) {
+                        if (!read_i32_ptr(cur, end, uv[j])) ok = false;
+                    }
+                    if (!ok || !read_u32_ptr(cur, end, page_offset)) break;
+                    const bool opaque = (op == 17 || op == 21);
+                    const bool cutout = (op == 18 || op == 22);
+                    const rd::u8 kind = (opaque || cutout) ? 0u : 1u;
+                    const rd::i32 pid = impl_->get_or_upload_page(
+                        lisa.textures, sheet_idx, page_offset, kind, staging, true);
+                    if (pid < 0) {
+                        obj_has_dyn = true;
+                        continue;
+                    }
+                    const DrawState st = opaque ? DrawState::tex_opaque
+                                                : (cutout ? DrawState::tex_cutout : DrawState::tex_blend);
+                    const rd::u8 zb = opaque
+                                          ? ((material >= 100 || op == 21 || extended_run) ? 1u : 0u)
+                                          : (cutout ? ((material >= 100 || op == 22) ? 2u : 3u) : 5u);
+                    const auto& p0 = wverts[vi[0]];
+                    const auto& p1 = wverts[vi[1]];
+                    const auto& p2 = wverts[vi[2]];
+                    expand_bounds(p0);
+                    expand_bounds(p1);
+                    expand_bounds(p2);
+                    acc.tris.push_back(CellTri{
+                        st, pid, zb,
+                        PicaVert{p0[0], p0[1], p0[2], 1.0f, uv[0] * kInvUv, 1.0f - uv[1] * kInvUv, 1, 1, 1, 1},
+                        PicaVert{p1[0], p1[1], p1[2], 1.0f, uv[2] * kInvUv, 1.0f - uv[3] * kInvUv, 1, 1, 1, 1},
+                        PicaVert{p2[0], p2[1], p2[2], 1.0f, uv[4] * kInvUv, 1.0f - uv[5] * kInvUv, 1, 1, 1, 1},
+                    });
+                }
+            }
+            if (obj_has_dyn) impl_->obj_world_has_dyn[oi] = 1;
+
+            // Coalesce TrackSeamStitcher triangles directly into the same world cell.
+            const auto st_range = impl_->seam_stitcher.range_for_object(oi);
+            if (st_range.count > 0) {
+                const auto& st_tris = impl_->seam_stitcher.triangles();
+                const rd::u8* mesh_base = obj.binding.mesh.data();
+                const std::size_t mesh_size = obj.binding.mesh.size();
+                for (rd::u32 si = 0; si < st_range.count; ++si) {
+                    const auto& st = st_tris[static_cast<std::size_t>(st_range.first + si)];
+                    if (static_cast<std::size_t>(st.src_uv_byte_offset) + 28u > mesh_size) continue;
+                    const rd::u8* uvp = mesh_base + st.src_uv_byte_offset;
+                    rd::i32 uv[6]{};
+                    rd::u32 page_offset = 0;
+                    std::memcpy(uv, uvp, 24);
+                    std::memcpy(&page_offset, uvp + 24, 4);
+                    const rd::i32 pid = impl_->get_or_upload_page(
+                        lisa.textures, sheet_idx, page_offset, 0u, staging, true);
+                    if (pid < 0) continue;
+                    const rd::u8 ea = st.edge_vi[0], eb = st.edge_vi[1], ec = st.edge_vi[2];
+                    const float ua = uv[2 * ea] * kInvUv, va = uv[2 * ea + 1] * kInvUv;
+                    const float ub = uv[2 * eb] * kInvUv, vb = uv[2 * eb + 1] * kInvUv;
+                    const float uc = uv[2 * ec] * kInvUv, vc = uv[2 * ec + 1] * kInvUv;
+                    PicaVert sv[3]{};
+                    for (int k = 0; k < 3; ++k) {
+                        const float t = st.uv_t[k];
+                        const float eu = ua + (ub - ua) * t;
+                        const float ev = va + (vb - va) * t;
+                        const float su = eu + (uc - eu) * 0.02f;
+                        const float sv_t = ev + (vc - ev) * 0.02f;
+                        // world_mvp uses vm_f directly (no Y negate).
+                        const std::array<float, 3> wp = {
+                            static_cast<float>(st.world_pos[k][0] - wox),
+                            static_cast<float>(st.world_pos[k][1] - woy),
+                            static_cast<float>(st.world_pos[k][2] - woz),
+                        };
+                        expand_bounds(wp);
+                        sv[k] = PicaVert{wp[0], wp[1], wp[2], 1.0f, su, 1.0f - sv_t, 1.0f, 1.0f, 1.0f, 1.0f};
+                    }
+                    acc.tris.push_back(CellTri{DrawState::tex_opaque, pid, 4u, sv[0], sv[1], sv[2]});
+                }
+            }
+        }
+
+        // Flush accumulated world cells into static_vbo sorted by (state, page_id, zb_bucket).
+        for (auto& kv : cell_map) {
+            auto& acc = kv.second;
+            if (acc.tris.empty()) {
+                for (rd::u32 oi : acc.objects) impl_->obj_in_world_cell[oi] = 1;
+                continue;
+            }
+            const std::size_t need_verts = acc.tris.size() * 3u;
+            if (impl_->static_vert_count + need_verts > kMaxStaticVerts) {
+                if (!impl_->static_cap_warned) {
+                    impl_->static_cap_warned = true;
+                    log_printf("PICA", "WARN: static VBO cap hit during world cell bake (%lu/%lu)",
+                               static_cast<unsigned long>(impl_->static_vert_count),
+                               static_cast<unsigned long>(kMaxStaticVerts));
+                }
+                continue;
+            }
+            std::sort(acc.tris.begin(), acc.tris.end(), [](const CellTri& a, const CellTri& b) {
+                if (a.state != b.state) return a.state < b.state;
+                if (a.page_id != b.page_id) return a.page_id < b.page_id;
+                return a.zb_bucket < b.zb_bucket;
+            });
+
+            WorldCell cell{};
+            cell.vis_region = kv.first.vis_region;
+            cell.center_x = 0.5f * (acc.min_x + acc.max_x);
+            cell.center_y = 0.5f * (acc.min_y + acc.max_y);
+            cell.center_z = 0.5f * (acc.min_z + acc.max_z);
+            const float dx = 0.5f * (acc.max_x - acc.min_x);
+            const float dy = 0.5f * (acc.max_y - acc.min_y);
+            const float dz = 0.5f * (acc.max_z - acc.min_z);
+            cell.radius = std::sqrt(dx * dx + dy * dy + dz * dz) + 64.0f;
+
+            auto push_slice = [](std::vector<BakedSlice>& list, rd::u32 first,
+                                 DrawState st, rd::i32 pid, rd::u8 zb) {
+                if (!list.empty() && list.back().state == st &&
+                    list.back().page_id == pid && list.back().zb_bucket == zb) {
+                    list.back().count += 3u;
+                } else {
+                    list.push_back(BakedSlice{first, 3u, st, pid, zb});
+                }
+            };
+            for (const auto& t : acc.tris) {
+                const rd::u32 first = static_cast<rd::u32>(impl_->static_vert_count);
+                impl_->static_vbo[impl_->static_vert_count + 0] = t.v0;
+                impl_->static_vbo[impl_->static_vert_count + 1] = t.v1;
+                impl_->static_vbo[impl_->static_vert_count + 2] = t.v2;
+                impl_->static_vert_count += 3u;
+                if (t.state == DrawState::tex_cutout) {
+                    push_slice(cell.cutout_slices, first, t.state, t.page_id, t.zb_bucket);
+                } else if (t.state == DrawState::solid_blend || t.state == DrawState::tex_blend) {
+                    push_slice(cell.blend_slices, first, t.state, t.page_id, t.zb_bucket);
+                } else {
+                    push_slice(cell.opaque_slices, first, t.state, t.page_id, t.zb_bucket);
+                }
+            }
+            for (rd::u32 oi : acc.objects) impl_->obj_in_world_cell[oi] = 1;
+            impl_->world_cells.push_back(std::move(cell));
+        }
+    }
+
+    const std::size_t world_verts = impl_->static_vert_count;
+
+    // Phase 2 of bake: instanced meshes for cars, rotated props, particles, and any overflow.
+    rd::gfx::LisaObjectDescriptor dummy_desc{};
+    impl_->active_obj_indices.clear();
+    for (rd::u32 oi = 0; oi < objs.size(); ++oi) {
+        const auto& obj = objs[oi];
+        const bool in_cell = impl_->obj_in_world_cell[oi] != 0;
+        if (!in_cell || impl_->obj_world_has_dyn[oi]) {
+            impl_->active_obj_indices.push_back(oi);
+        }
+        if (in_cell || obj.released || obj.binding.mesh.empty()) continue;
+
+        impl_->obj_baked_mesh[oi] = impl_->bake_mesh(lisa.textures, dummy_desc, obj,
+                                                     adaptive_batches, staging);
+
+        // Pre-upload any .SHD/.PAN pages referenced by dynamic/instanced meshes into VRAM.
+        const rd::u16 sheet_idx = static_cast<rd::u16>(obj.binding.texture_sheet);
+        const rd::u8* cur = obj.binding.mesh.data();
+        const rd::u8* end = cur + obj.binding.mesh.size();
+        rd::u32 vcount = 0, pcount = 0;
+        if (read_u32_ptr(cur, end, vcount) && read_u32_ptr(cur, end, pcount) &&
+            vcount <= static_cast<rd::u32>(end - cur) / 12u) {
+            cur += std::size_t(vcount) * 12u;
+            for (rd::u32 pi = 0; pi < pcount; ++pi) {
+                rd::u32 header = 0;
+                if (!read_u32_ptr(cur, end, header)) break;
+                const rd::u8 op = static_cast<rd::u8>(header);
+                const rd::i32 nv = polygon_vertex_count(op);
+                if (nv == 0) break;
+                if (cur + std::size_t(nv) * 4u > end) break;
+                cur += std::size_t(nv) * 4u;
+                if (op == 1 || op == 2 || op == 11 || op == 12 || op == 15 || op == 16 || op == 20) {
+                    cur += 4;
+                } else if (op == 13) {
+                    cur += 12;
+                } else if (op == 7 || op == 8) {
+                    rd::u32 pl[7]{};
+                    bool ok = true;
+                    for (int j = 0; j < 7; ++j) {
+                        if (!read_u32_ptr(cur, end, pl[j])) ok = false;
+                    }
+                    if (!ok) break;
+                    impl_->get_or_upload_page(lisa.textures, sheet_idx, pl[4],
+                                              op == 7 ? 1u : 2u, staging, true);
+                } else if (op == 19 || op == 23) {
+                    rd::u32 pl[7]{};
+                    bool ok = true;
+                    for (int j = 0; j < 7; ++j) {
+                        if (!read_u32_ptr(cur, end, pl[j])) ok = false;
+                    }
+                    if (!ok) break;
+                    impl_->get_or_upload_page(lisa.textures, sheet_idx, pl[6], 1u, staging, true);
+                } else {
+                    cur += 28;
+                }
+            }
+        }
+
+        // Bake TrackSeamStitcher triangles for non-cell static non-rotated fallback objects.
+        const bool has_rot = (obj.parameter[0] != 0 || obj.parameter[1] != 0 || obj.parameter[2] != 0);
+        if (impl_->static_vbo && !impl_->obj_is_dynamic[oi] && !has_rot) {
+            const auto st_range = impl_->seam_stitcher.range_for_object(oi);
+            if (st_range.count > 0) {
+                const auto& st_tris = impl_->seam_stitcher.triangles();
+                const rd::u8* mesh_base = obj.binding.mesh.data();
+                const std::size_t mesh_size = obj.binding.mesh.size();
+                auto& out_slices = impl_->obj_stitch_slices[oi];
+                for (rd::u32 si = 0; si < st_range.count; ++si) {
+                    if (impl_->static_vert_count + 3u > kMaxStaticVerts) break;
+                    const auto& st = st_tris[static_cast<std::size_t>(st_range.first + si)];
+                    if (static_cast<std::size_t>(st.src_uv_byte_offset) + 28u > mesh_size) continue;
+                    const rd::u8* uvp = mesh_base + st.src_uv_byte_offset;
+                    rd::i32 uv[6]{};
+                    rd::u32 page_offset = 0;
+                    std::memcpy(uv, uvp, 24);
+                    std::memcpy(&page_offset, uvp + 24, 4);
+                    const rd::i32 pid = impl_->get_or_upload_page(
+                        lisa.textures, sheet_idx, page_offset, 0u, staging, true);
+                    if (pid < 0) continue;
+
+                    const rd::u8 ea = st.edge_vi[0], eb = st.edge_vi[1], ec = st.edge_vi[2];
+                    const float ua = uv[2 * ea] * (1.0f / 65536.0f), va = uv[2 * ea + 1] * (1.0f / 65536.0f);
+                    const float ub = uv[2 * eb] * (1.0f / 65536.0f), vb = uv[2 * eb + 1] * (1.0f / 65536.0f);
+                    const float uc = uv[2 * ec] * (1.0f / 65536.0f), vc = uv[2 * ec + 1] * (1.0f / 65536.0f);
+                    const rd::u32 first = static_cast<rd::u32>(impl_->static_vert_count);
+                    for (int k = 0; k < 3; ++k) {
+                        const float t = st.uv_t[k];
+                        const float su = (ua + (ub - ua) * t) + (uc - (ua + (ub - ua) * t)) * 0.02f;
+                        const float sv = (va + (vb - va) * t) + (vc - (va + (vb - va) * t)) * 0.02f;
+                        const float lx = static_cast<float>(st.world_pos[k][0] - obj.position[0]);
+                        const float ly = -static_cast<float>(st.world_pos[k][1] - obj.position[1]);
+                        const float lz = static_cast<float>(st.world_pos[k][2] - obj.position[2]);
+                        impl_->static_vbo[impl_->static_vert_count++] = PicaVert{
+                            lx, ly, lz, 1.0f, su, 1.0f - sv, 1.0f, 1.0f, 1.0f, 1.0f,
+                        };
+                    }
+                    if (!out_slices.empty() && out_slices.back().page_id == pid) {
+                        out_slices.back().count += 3u;
+                    } else {
+                        out_slices.push_back(BakedSlice{first, 3u, DrawState::tex_opaque, pid, 4u});
+                    }
+                }
+            }
+        }
+    }
+    const std::size_t inst_verts = impl_->static_vert_count - world_verts;
+
+    if (impl_->static_vbo && impl_->static_vert_count > 0) {
+        const std::size_t raw_bytes = impl_->static_vert_count * sizeof(PicaVert);
+        const std::size_t flush_bytes =
+            std::min<std::size_t>((raw_bytes + 31u) & ~std::size_t{31u},
+                                  kMaxStaticVerts * sizeof(PicaVert));
+        GSPGPU_FlushDataCache(impl_->static_vbo, static_cast<::u32>(flush_bytes));
+    }
+
+    // Pre-upload native HUD textures into VRAM (with FCRAM fallback) while outside C3D_FrameBegin.
+    if (staging) {
+        if (w.raster.small_panel.size() >= 123u * 139u) {
+            impl_->upload_hud_sheet(impl_->hud_panel_tex, w.raster.small_panel.data(),
+                                    123u, 139u, 123u, staging);
+        }
+        if (w.raster.signs[0].size() >= 56u * 56u) {
+            impl_->upload_hud_sheet(impl_->hud_signs_tex, w.raster.signs[0].data(),
+                                    56u, 56u, 56u, staging);
+        }
+        if (!w.raster.normal_panel.empty()) {
+            const auto& h0 = rd_hud_layouts[0];
+            const rd::i32* srect = h0.rectangles + 132;
+            const rd::i32 npitch = rd_hud_layouts[1].pitch;
+            const rd::i32 sw = srect[2];
+            const rd::i32 sh_all = srect[3] * 4;
+            if (sw > 0 && sh_all > 0 && srect[0] >= 0 && srect[1] >= 0 &&
+                srect[0] + sw <= npitch &&
+                std::size_t(srect[1] + sh_all) * npitch <= w.raster.normal_panel.size()) {
+                impl_->upload_hud_sheet(impl_->hud_start_tex,
+                                        w.raster.normal_panel.data() + std::size_t(srect[1]) * npitch + srect[0],
+                                        static_cast<rd::u32>(sw), static_cast<rd::u32>(sh_all),
+                                        static_cast<rd::u32>(npitch), staging);
+            }
+        }
+        // Pre-upload atlas pages for HUD fonts (matching prepare_frame's hud_fonts) and screen corners.
+        const std::array<rd::i32, 4> preload_fonts = {
+            w.instruments[0][0], w.instruments[0][1], w.instruments[0][2],
+            ctx.fonts.system_fonts[6],
+        };
+        for (rd::i32 fid : preload_fonts) {
+            if (fid < 0 || static_cast<std::size_t>(fid) >= ctx.fonts.fonts.size()) continue;
+            const auto& fslot = ctx.fonts.fonts[static_cast<std::size_t>(fid)];
+            for (int g = 0; g < 224; ++g) {
+                if (!fslot.glyph_present[g]) continue;
+                const auto* rec = ctx.sprites.get_handle(fslot.glyph_handles[g]);
+                if (!rec || rec->image_id == 0) continue;
+                const auto img = ctx.sprites.get_image(rec->image_id);
+                if (img.atlas_page) {
+                    impl_->get_or_upload_hud_sprite_tex(img, staging, true);
+                }
+            }
+        }
+        for (int ci = 0; ci < 4; ++ci) {
+            const auto* rec = ctx.sprites.get_handle(ctx.menu_graphics.corners[ci]);
+            if (!rec || rec->image_id == 0) continue;
+            const auto img = ctx.sprites.get_image(rec->image_id);
+            if (img.atlas_page) {
+                impl_->get_or_upload_hud_sprite_tex(img, staging, true);
+            }
+        }
+        impl_->hud_tex_ready = true;
+        linearFree(staging);
+    }
+
+    const double bake_ms =
+        static_cast<double>(svcGetSystemTick() - t0) * 1000.0 / static_cast<double>(SYSCLOCK_ARM11);
+    const auto m = query_mem_stats();
+    log_printf("PICA",
+               "track %ld baked in %.1fms (pal=%s, cells=%lu, w_verts=%lu, i_verts=%lu, "
+               "active=%lu/%lu, pages=%lu/%lu vram, hud_tex=%lu, lin_free=%lu KiB, vram_free=%lu KiB)",
+               static_cast<long>(track_idx), bake_ms, clear_nonzero ? "clear" : "surface",
+               static_cast<unsigned long>(impl_->world_cells.size()),
+               static_cast<unsigned long>(world_verts),
+               static_cast<unsigned long>(inst_verts),
+               static_cast<unsigned long>(impl_->active_obj_indices.size()),
+               static_cast<unsigned long>(objs.size()),
+               static_cast<unsigned long>(impl_->vram_page_count),
+               static_cast<unsigned long>(impl_->pages.size()),
+               static_cast<unsigned long>(impl_->hud_sprite_tex.size()),
+               static_cast<unsigned long>(m.linear_free_kib),
+               static_cast<unsigned long>(m.vram_free_kib));
+    return true;
+}
+
+bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_aspect,
+                                        bool linear_filter,
+                                        const rd::enhanced::InterpolationState* interp,
+                                        double alpha, bool draw_hud) {
+    if (!impl_->initialized) return false;
+    impl_->dyn_batches.clear();
+    impl_->hud_batches.clear();
+    impl_->static_draws_opaque.clear();
+    impl_->static_draws_cutout.clear();
+    impl_->static_draws_blend.clear();
+    impl_->frame_mvps.clear();
+    impl_->passes.clear();
+    impl_->has_hud_pass = false;
+
+    const auto& w = ctx.world;
+    const auto& lisa = ctx.lisa;
+    if (w.racers.empty() || w.cameras.empty() || lisa.textures.sheets.empty() ||
+        !impl_->blends_valid) {
+        return false;
+    }
+
     const ::u64 t0 = svcGetSystemTick();
 
     const rd::i32 track_idx = std::clamp<rd::i32>(w.track.index, 0, 6);
-    const rd::u8* sheet0_ptr = lisa.textures.sheets[0].mip_level(0).data();
-    if (impl_->cached_track_idx != track_idx || impl_->cached_sheet0_ptr != sheet0_ptr ||
-        !impl_->blends_valid) {
-        impl_->clear_pages();
-        impl_->cached_track_idx = track_idx;
-        impl_->cached_sheet0_ptr = sheet0_ptr;
-
-        bool clear_nonzero = false;
-        for (const auto& c : w.scene.weather.clear_palette) {
-            if (c.r || c.g || c.b) { clear_nonzero = true; break; }
-        }
-        impl_->base_palette = clear_nonzero ? w.scene.weather.clear_palette
-                                            : ctx.primary_surface.palette;
-        rd::enhanced::fit_lut_blend_table(w.raster.shade, impl_->base_palette, impl_->shd_blend);
-        rd::enhanced::fit_lut_blend_table(w.raster.panel_lookup, impl_->base_palette, impl_->pan_blend);
-        impl_->blends_valid = true;
-        const auto m = query_mem_stats();
-        log_printf("PICA", "track %ld ready (pal=%s, sheets=%lu, heap=%lu/%lu KiB, lin_free=%lu KiB)",
-                   static_cast<long>(track_idx), clear_nonzero ? "clear" : "surface",
-                   static_cast<unsigned long>(lisa.textures.sheets.size()),
-                   static_cast<unsigned long>(m.heap_used_kib),
-                   static_cast<unsigned long>(m.heap_total_kib),
-                   static_cast<unsigned long>(m.linear_free_kib));
-    }
-
     impl_->update_filter_all(linear_filter);
     impl_->update_fade(ctx.primary_surface.palette);
 
@@ -836,10 +2265,11 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
             ? (static_cast<double>(ref_proj.height) / w.scene.projection.height) * (scale_y / 550.0)
             : (scale_y / 550.0);
 
-    PicaVert* vbo_dst = impl_->vbo[impl_->vbo_idx];
+    PicaVert* vbo_dst = impl_->dyn_vbo[impl_->vbo_idx];
     std::size_t vert_count = 0;
-    impl_->batches.clear();
-    impl_->passes.clear();
+    rd::u32 static_tri_count = 0;
+    rd::u32 frame_op_mask = 0;
+    rd::u32 frame_clipped_tris = 0;
 
     const bool use_interp = (interp != nullptr) && interp->ready();
     const bool adaptive_batches = lisa.textures.adaptive_batches();
@@ -857,7 +2287,6 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
         pass.pw = static_cast<::u32>(vr.lh);
         pass.ph = static_cast<::u32>(vr.lw);
         pass.scissor = (vr.lw < 400 || vr.lh < 240);
-        pass.batch_begin = static_cast<rd::u32>(impl_->batches.size());
 
         rd::gfx::LisaCamera cam = lisa.camera;
         if (use_interp) {
@@ -881,17 +2310,17 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
             basis.mirrored,
         };
 
-        // Pass 1: Sky background quad (depth test OFF so depth remains cleared to 0 = far).
+        // Dynamic sky background quads (depth test OFF).
+        pass.dyn_sky_begin = static_cast<rd::u32>(impl_->dyn_batches.size());
         {
             const auto bg = pal[kTrackBg[static_cast<std::size_t>(track_idx)]];
             const PicaVert q0 = make_screen_vert(pp, 0.0f, 0.0f, -0.9999f, 0.0f, 0.0f, bg.r, bg.g, bg.b, 255);
             const PicaVert q1 = make_screen_vert(pp, vp_w, 0.0f, -0.9999f, 0.0f, 0.0f, bg.r, bg.g, bg.b, 255);
             const PicaVert q2 = make_screen_vert(pp, vp_w, vp_h, -0.9999f, 0.0f, 0.0f, bg.r, bg.g, bg.b, 255);
             const PicaVert q3 = make_screen_vert(pp, 0.0f, vp_h, -0.9999f, 0.0f, 0.0f, bg.r, bg.g, bg.b, 255);
-            impl_->emit_vbo_tri(vbo_dst, vert_count, DrawState::sky_solid, -1, q0, q1, q2);
-            impl_->emit_vbo_tri(vbo_dst, vert_count, DrawState::sky_solid, -1, q0, q2, q3);
+            impl_->emit_dyn_tri(vbo_dst, vert_count, DrawState::sky_solid, -1, q0, q1, q2);
+            impl_->emit_dyn_tri(vbo_dst, vert_count, DrawState::sky_solid, -1, q0, q2, q3);
         }
-
         if (track_idx == 2) {
             const float band_h = static_cast<float>(std::lround(vp_h * 25.0f / 200.0f));
             const auto sky = pal[114];
@@ -899,11 +2328,11 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
             const PicaVert q1 = make_screen_vert(pp, vp_w, 0.0f, -0.9999f, 0.0f, 0.0f, sky.r, sky.g, sky.b, 255);
             const PicaVert q2 = make_screen_vert(pp, vp_w, band_h, -0.9999f, 0.0f, 0.0f, sky.r, sky.g, sky.b, 255);
             const PicaVert q3 = make_screen_vert(pp, 0.0f, band_h, -0.9999f, 0.0f, 0.0f, sky.r, sky.g, sky.b, 255);
-            impl_->emit_vbo_tri(vbo_dst, vert_count, DrawState::sky_solid, -1, q0, q1, q2);
-            impl_->emit_vbo_tri(vbo_dst, vert_count, DrawState::sky_solid, -1, q0, q2, q3);
+            impl_->emit_dyn_tri(vbo_dst, vert_count, DrawState::sky_solid, -1, q0, q1, q2);
+            impl_->emit_dyn_tri(vbo_dst, vert_count, DrawState::sky_solid, -1, q0, q2, q3);
         }
+        pass.dyn_sky_end = static_cast<rd::u32>(impl_->dyn_batches.size());
 
-        // Active visibility region matching rd_core's RaceWorldState::configure_viewport.
         const std::size_t leader_idx =
             (static_cast<std::size_t>(w.results.leader) < w.cameras.size())
                 ? static_cast<std::size_t>(w.results.leader)
@@ -914,36 +2343,116 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                 : (w.timing.finish < 120.0 ? static_cast<rd::i16>(w.cameras[leader_idx].region)
                                            : rd::i16{0});
 
-        // Frustum + visibility_region + XZ distance cull objects.
-        impl_->candidates.clear();
-        for (rd::u32 i = 0; i < objs.size(); ++i) {
-            const auto& obj = objs[i];
-            if (!obj.linked || obj.released || obj.binding.mesh.empty()) continue;
-            const rd::i16 obj_region = static_cast<rd::i16>(obj.binding.option_c);
-            if (vis_region && obj_region && obj_region != vis_region) continue;
-            const double rad =
-                std::max<double>(obj.binding.radius ? static_cast<double>(obj.binding.radius) : 500.0, 500.0) +
-                256.0;
-            if (use_interp) {
-                const auto pose = interp->interpolated_object(i, alpha);
-                if (std::abs(pose.position[0] - basis.cam_pos[0]) > kMaxViewDist + rad ||
-                    std::abs(pose.position[2] - basis.cam_pos[2]) > kMaxViewDist + rad) {
+        const float f_cam_x = static_cast<float>(basis.cam_pos[0]);
+        const float f_cam_y = static_cast<float>(basis.cam_pos[1]);
+        const float f_cam_z = static_cast<float>(basis.cam_pos[2]);
+        const float f_half_tan_x = static_cast<float>(basis.half_tan_x);
+        const float f_half_tan_y = static_cast<float>(basis.half_tan_y);
+        const float f_hypot_x = static_cast<float>(basis.hypot_x);
+        const float f_hypot_y = static_cast<float>(basis.hypot_y);
+        const float f_depth_bias = static_cast<float>(basis.depth_bias);
+        const float f_min_depth = static_cast<float>(basis.min_depth);
+        const float f_near_w = static_cast<float>(kLisaNearW);
+        const float f_max_dist = static_cast<float>(kMaxViewDist);
+        const auto& vm = basis.view_mat;
+        const float vm_f[9] = {
+            static_cast<float>(vm[0]), static_cast<float>(vm[1]), static_cast<float>(vm[2]),
+            static_cast<float>(vm[3]), static_cast<float>(vm[4]), static_cast<float>(vm[5]),
+            static_cast<float>(vm[6]), static_cast<float>(vm[7]), static_cast<float>(vm[8]),
+        };
+        const float vm_neg_y[9] = {
+            vm_f[0], -vm_f[1], vm_f[2],
+            vm_f[3], -vm_f[4], vm_f[5],
+            vm_f[6], -vm_f[7], vm_f[8],
+        };
+        const float vm0 = vm_f[0], vm1 = vm_f[1], vm2 = vm_f[2];
+        const float vm3 = vm_f[3], vm4 = vm_f[4], vm5 = vm_f[5];
+        const float vm6 = vm_f[6], vm7 = vm_f[7], vm8 = vm_f[8];
+        const float extra_pad = use_interp ? 384.0f : 256.0f;
+
+        pass.static_opaque_begin = static_cast<rd::u32>(impl_->static_draws_opaque.size());
+        pass.static_cutout_begin = static_cast<rd::u32>(impl_->static_draws_cutout.size());
+        pass.static_blend_begin = static_cast<rd::u32>(impl_->static_draws_blend.size());
+
+        // Single shared MVP for all coalesced static track WorldCells in this viewport.
+        if (!impl_->world_cells.empty()) {
+            const rd::u16 world_mvp_idx = static_cast<rd::u16>(impl_->frame_mvps.size());
+            const double wrx = static_cast<double>(impl_->world_origin[0]) - basis.cam_pos[0];
+            const double wry = static_cast<double>(impl_->world_origin[1]) - basis.cam_pos[1];
+            const double wrz = static_cast<double>(impl_->world_origin[2]) - basis.cam_pos[2];
+            const float wbx = static_cast<float>(vm[0] * wrx + vm[1] * wry + vm[2] * wrz);
+            const float wby = static_cast<float>(vm[3] * wrx + vm[4] * wry + vm[5] * wrz);
+            const float wbz = static_cast<float>(vm[6] * wrx + vm[7] * wry + vm[8] * wrz);
+            impl_->frame_mvps.push_back(build_object_mvp(pp, vm_f, wbx, wby, wbz, f_depth_bias));
+
+            for (const auto& cell : impl_->world_cells) {
+                if (vis_region && cell.vis_region && cell.vis_region != vis_region) continue;
+                if (std::abs(cell.center_x - f_cam_x) > f_max_dist + cell.radius ||
+                    std::abs(cell.center_z - f_cam_z) > f_max_dist + cell.radius) {
                     continue;
                 }
-                if (!is_object_in_frustum_f64(basis, pose.position, rad)) continue;
-            } else {
-                const double ox = static_cast<double>(obj.position[0]);
-                const double oz = static_cast<double>(obj.position[2]);
-                if (std::abs(ox - basis.cam_pos[0]) > kMaxViewDist + rad ||
-                    std::abs(oz - basis.cam_pos[2]) > kMaxViewDist + rad) {
+                if (!is_object_in_frustum_f32(f_cam_x, f_cam_y, f_cam_z, vm_f, f_depth_bias,
+                                              f_half_tan_x, f_half_tan_y, f_hypot_x, f_hypot_y,
+                                              cell.center_x, cell.center_y, cell.center_z,
+                                              cell.radius)) {
                     continue;
                 }
-                if (!is_object_in_frustum(basis, obj.position, rad)) continue;
+                for (const auto& sl : cell.opaque_slices) {
+                    impl_->static_draws_opaque.push_back(
+                        StaticDrawCmd{sl.state, sl.page_id, sl.zb_bucket, basis.mirrored,
+                                      world_mvp_idx, sl.first, sl.count, 0.0f});
+                    static_tri_count += sl.count / 3u;
+                }
+                for (const auto& sl : cell.cutout_slices) {
+                    impl_->static_draws_cutout.push_back(
+                        StaticDrawCmd{sl.state, sl.page_id, sl.zb_bucket, basis.mirrored,
+                                      world_mvp_idx, sl.first, sl.count, 0.0f});
+                    static_tri_count += sl.count / 3u;
+                }
+                if (!cell.blend_slices.empty()) {
+                    const float crx = cell.center_x - f_cam_x;
+                    const float cry = cell.center_y - f_cam_y;
+                    const float crz = cell.center_z - f_cam_z;
+                    const float zc = vm6 * crx + vm7 * cry + vm8 * crz;
+                    for (const auto& sl : cell.blend_slices) {
+                        impl_->static_draws_blend.push_back(
+                            StaticDrawCmd{sl.state, sl.page_id, sl.zb_bucket, basis.mirrored,
+                                          world_mvp_idx, sl.first, sl.count, zc});
+                        static_tri_count += sl.count / 3u;
+                    }
+                }
             }
-            impl_->candidates.push_back(i);
         }
 
-        // Countdown arrow on starting grid.
+        impl_->candidates.clear();
+        auto consider_obj = [&](rd::u32 i) {
+            const auto& obj = objs[i];
+            if (!obj.linked || obj.released || obj.binding.mesh.empty()) return;
+            const rd::i16 obj_region = static_cast<rd::i16>(obj.binding.option_c);
+            if (vis_region && obj_region && obj_region != vis_region) return;
+            const float rad =
+                std::max<float>(obj.binding.radius ? static_cast<float>(obj.binding.radius) : 500.0f, 500.0f) +
+                extra_pad;
+            const float ox = static_cast<float>(obj.position[0]);
+            const float oz = static_cast<float>(obj.position[2]);
+            if (std::abs(ox - f_cam_x) > f_max_dist + rad ||
+                std::abs(oz - f_cam_z) > f_max_dist + rad) {
+                return;
+            }
+            if (!is_object_in_frustum_f32(f_cam_x, f_cam_y, f_cam_z, vm_f, f_depth_bias,
+                                          f_half_tan_x, f_half_tan_y, f_hypot_x, f_hypot_y,
+                                          ox, static_cast<float>(obj.position[1]), oz, rad)) {
+                return;
+            }
+            impl_->candidates.push_back(i);
+        };
+        for (rd::u32 i : impl_->active_obj_indices) {
+            if (i < objs.size()) consider_obj(i);
+        }
+        for (rd::u32 i = static_cast<rd::u32>(impl_->obj_in_world_cell.size()); i < objs.size(); ++i) {
+            consider_obj(i);
+        }
+
         if (static_cast<std::size_t>(vi_idx) < w.scene.arrows.size() &&
             w.timing.countdown >= 60.0 && w.timing.countdown < 130.0 &&
             (static_cast<rd::i32>(w.timing.countdown * 0.125) % 2) == 0) {
@@ -967,26 +2476,30 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
 
         constexpr float kPtHalf = 0.75f;
         constexpr float kLineHalf = 0.65f;
-        const float f_depth_bias = static_cast<float>(basis.depth_bias);
-        const float f_min_depth = static_cast<float>(basis.min_depth);
-        const float f_near_w = static_cast<float>(kLisaNearW);
-        const auto& vm = basis.view_mat;
-        const float vm0 = static_cast<float>(vm[0]), vm1 = static_cast<float>(vm[1]), vm2 = static_cast<float>(vm[2]);
-        const float vm3 = static_cast<float>(vm[3]), vm4 = static_cast<float>(vm[4]), vm5 = static_cast<float>(vm[5]);
-        const float vm6 = static_cast<float>(vm[6]), vm7 = static_cast<float>(vm[7]), vm8 = static_cast<float>(vm[8]);
 
         for (rd::u32 obj_idx : impl_->candidates) {
             const auto& obj = objs[obj_idx];
             const rd::u16 sheet_idx = static_cast<rd::u16>(obj.binding.texture_sheet);
             const rd::i16 material = static_cast<rd::i16>(obj.binding.option_a);
 
-            const rd::u8* cur = obj.binding.mesh.data();
-            const rd::u8* end = cur + obj.binding.mesh.size();
-            rd::u32 vcount = 0, pcount = 0;
-            if (!read_u32_ptr(cur, end, vcount) || !read_u32_ptr(cur, end, pcount) ||
-                vcount > static_cast<rd::u32>(end - cur) / 12u) {
-                continue;
-            }
+            const bool in_world_cell =
+                (obj_idx < impl_->obj_in_world_cell.size() && impl_->obj_in_world_cell[obj_idx] != 0);
+            const rd::i32 baked_id =
+                (!in_world_cell && obj_idx < impl_->obj_baked_mesh.size())
+                    ? impl_->obj_baked_mesh[obj_idx]
+                    : -1;
+            const BakedMesh* baked =
+                (baked_id >= 0 && static_cast<std::size_t>(baked_id) < impl_->baked_meshes.size())
+                    ? &impl_->baked_meshes[static_cast<std::size_t>(baked_id)]
+                    : nullptr;
+            const bool skip_baked_ops =
+                (baked != nullptr && baked->fully_baked &&
+                 baked->mesh_ptr == obj.binding.mesh.data() &&
+                 baked->mesh_size == obj.binding.mesh.size() &&
+                 baked->sheet == sheet_idx);
+            const bool has_stitch_slices =
+                (!in_world_cell && obj_idx < impl_->obj_stitch_slices.size() &&
+                 !impl_->obj_stitch_slices[obj_idx].empty());
 
             double obj_pos_x, obj_pos_y, obj_pos_z;
             bool has_rot = false;
@@ -998,7 +2511,13 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                 obj_pos_z = pose.position[2];
                 has_rot = pose.has_rotation;
                 if (has_rot) {
-                    om = build_object_matrix_interp_f32(basis, pose.angles_tenths, true);
+                    const bool exact_static_rot =
+                        pose.angles_tenths[0] == static_cast<double>(static_cast<rd::i16>(obj.parameter[0])) &&
+                        pose.angles_tenths[1] == static_cast<double>(static_cast<rd::i16>(obj.parameter[1])) &&
+                        pose.angles_tenths[2] == static_cast<double>(static_cast<rd::i16>(obj.parameter[2]));
+                    om = exact_static_rot
+                             ? build_object_matrix_f32(basis, obj.parameter, lisa.sine)
+                             : build_object_matrix_interp_f32(basis, pose.angles_tenths, true);
                 }
             } else {
                 obj_pos_x = static_cast<double>(obj.position[0]);
@@ -1016,6 +2535,42 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
             const float bx = static_cast<float>(vm[0] * rx + vm[1] * ry + vm[2] * rz);
             const float by = static_cast<float>(vm[3] * rx + vm[4] * ry + vm[5] * rz);
             const float bz = static_cast<float>(vm[6] * rx + vm[7] * ry + vm[8] * rz);
+
+            // Queue GPU-transformed static slices for this object (zero CPU vertex work!).
+            if (skip_baked_ops && (!baked->slices.empty() || has_stitch_slices)) {
+                const rd::u16 mvp_idx = static_cast<rd::u16>(impl_->frame_mvps.size());
+                const float* m_ptr = has_rot ? om.data() : vm_neg_y;
+                impl_->frame_mvps.push_back(build_object_mvp(pp, m_ptr, bx, by, bz, f_depth_bias));
+                for (const auto& sl : baked->slices) {
+                    StaticDrawCmd cmd{sl.state, sl.page_id, sl.zb_bucket, basis.mirrored,
+                                      mvp_idx, sl.first, sl.count, 0.0f};
+                    if (sl.state == DrawState::tex_cutout) {
+                        impl_->static_draws_cutout.push_back(cmd);
+                    } else {
+                        impl_->static_draws_opaque.push_back(cmd);
+                    }
+                    static_tri_count += sl.count / 3u;
+                }
+                if (has_stitch_slices) {
+                    for (const auto& sl : impl_->obj_stitch_slices[obj_idx]) {
+                        impl_->static_draws_opaque.push_back(
+                            StaticDrawCmd{sl.state, sl.page_id, sl.zb_bucket, basis.mirrored,
+                                          mvp_idx, sl.first, sl.count, 0.0f});
+                        static_tri_count += sl.count / 3u;
+                    }
+                }
+                if (!baked->has_dynamic_ops) {
+                    continue; // Pure static/rigid mesh: skip CPU mesh parse completely!
+                }
+            }
+
+            const rd::u8* cur = obj.binding.mesh.data();
+            const rd::u8* end = cur + obj.binding.mesh.size();
+            rd::u32 vcount = 0, pcount = 0;
+            if (!read_u32_ptr(cur, end, vcount) || !read_u32_ptr(cur, end, pcount) ||
+                vcount > static_cast<rd::u32>(end - cur) / 12u) {
+                continue;
+            }
 
             impl_->proj_verts.resize(vcount);
             if (!has_rot) {
@@ -1074,6 +2629,27 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                 if (!valid_indices) break;
 
                 if (op != 17) extended_run = (op == 21 && adaptive_batches);
+                if (op < 32u) frame_op_mask |= (1u << op);
+
+                if (in_world_cell) {
+                    if (op == 15 || op == 16 || op == 20) {
+                        cur += 4;
+                        continue;
+                    }
+                    if (op == 17 || op == 18 || op == 19 || op == 21 || op == 22 || op == 23) {
+                        cur += 28;
+                        continue;
+                    }
+                } else if (skip_baked_ops) {
+                    if (op == 15 || op == 16) {
+                        cur += 4;
+                        continue;
+                    }
+                    if (op == 17 || op == 18 || op == 21 || op == 22) {
+                        cur += 28;
+                        continue;
+                    }
+                }
 
                 if (op == 1 || op == 2) {
                     rd::u32 color = 0;
@@ -1083,6 +2659,7 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                     const float inv_w = 1.0f / std::max(1.0f, pv.w);
                     const float sx = pp.half_vp_w + pp.scale_x * pv.xc * inv_w;
                     const float sy = pp.half_vp_h + pp.scale_y * pv.yc * inv_w;
+                    if (sx < -4.0f || sx > vp_w + 4.0f || sy < -4.0f || sy > vp_h + 4.0f) continue;
                     const float pz = pica_z_from_w(pp, pv.w, 0.0003f);
                     const rd::u8 cidx = static_cast<rd::u8>(color & 255u);
                     if (op == 1) {
@@ -1186,29 +2763,47 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                         const double factor = 4.0 / static_cast<double>(pv.depth_lisa);
                         w_fp16 = factor * (w_in * proj_norm_w);
                         h_fp16 = factor * (h_in * proj_norm_h);
-                        kind = 1; // .SHD
+                        kind = 1;
                     } else {
                         w_fp16 = 0.003952569328248501 * basis.scale_y * w_in;
                         h_fp16 = 0.004820206304829848 * basis.scale_y * h_in;
-                        kind = 2; // .PAN
+                        kind = 2;
                     }
                     const float half_w = static_cast<float>(std::abs(du * (w_fp16 / 65536.0)) * 0.5);
                     const float half_h = static_cast<float>(std::abs(dv * (h_fp16 / 65536.0)) * 0.5);
                     if (half_w < 0.1f || half_h < 0.1f) continue;
-                    const rd::i32 pid = impl_->get_or_upload_page(lisa.textures, sheet_idx, page_offset, kind);
-                    if (pid < 0) continue;
                     const float inv_w = 1.0f / std::max(1.0f, pv.w);
                     const float sx = pp.half_vp_w + pp.scale_x * pv.xc * inv_w;
                     const float sy = pp.half_vp_h + pp.scale_y * pv.yc * inv_w;
+                    if (sx + half_w < 0.0f || sx - half_w > vp_w ||
+                        sy + half_h < 0.0f || sy - half_h > vp_h) {
+                        continue;
+                    }
+                    const float raw_x0 = sx - half_w;
+                    const float raw_x1 = sx + half_w;
+                    const float raw_y0 = sy - half_h;
+                    const float raw_y1 = sy + half_h;
+                    const float x0 = std::clamp(raw_x0, 0.0f, vp_w);
+                    const float x1 = std::clamp(raw_x1, 0.0f, vp_w);
+                    const float y0 = std::clamp(raw_y0, 0.0f, vp_h);
+                    const float y1 = std::clamp(raw_y1, 0.0f, vp_h);
+                    if (x1 - x0 < 0.05f || y1 - y0 < 0.05f) continue;
+
+                    const rd::i32 pid = impl_->get_or_upload_page(lisa.textures, sheet_idx, page_offset, kind);
+                    if (pid < 0) continue;
                     const float pz = pica_z_from_w(pp, pv.w, 0.0003f);
                     rd::i32 d = static_cast<rd::i32>(pv.depth_lisa * 2.8f) >> 4;
                     if (material >= 100) d -= 92;
-                    const float fu0 = static_cast<float>(u0), fv0 = static_cast<float>(v0);
-                    const float fu1 = static_cast<float>(u1), fv1 = static_cast<float>(v1);
-                    const PicaVert q0 = make_screen_vert(pp, sx - half_w, sy - half_h, pz, fu0, fv0, 255, 255, 255, 255);
-                    const PicaVert q1 = make_screen_vert(pp, sx + half_w, sy - half_h, pz, fu1, fv0, 255, 255, 255, 255);
-                    const PicaVert q2 = make_screen_vert(pp, sx + half_w, sy + half_h, pz, fu1, fv1, 255, 255, 255, 255);
-                    const PicaVert q3 = make_screen_vert(pp, sx - half_w, sy + half_h, pz, fu0, fv1, 255, 255, 255, 255);
+                    const float inv_w_span = 1.0f / (raw_x1 - raw_x0);
+                    const float inv_h_span = 1.0f / (raw_y1 - raw_y0);
+                    const float tu0 = static_cast<float>(u0 + (u1 - u0) * ((x0 - raw_x0) * inv_w_span));
+                    const float tu1 = static_cast<float>(u0 + (u1 - u0) * ((x1 - raw_x0) * inv_w_span));
+                    const float tv0 = static_cast<float>(v0 + (v1 - v0) * ((y0 - raw_y0) * inv_h_span));
+                    const float tv1 = static_cast<float>(v0 + (v1 - v0) * ((y1 - raw_y0) * inv_h_span));
+                    const PicaVert q0 = make_screen_vert(pp, x0, y0, pz, tu0, tv0, 255, 255, 255, 255);
+                    const PicaVert q1 = make_screen_vert(pp, x1, y0, pz, tu1, tv0, 255, 255, 255, 255);
+                    const PicaVert q2 = make_screen_vert(pp, x1, y1, pz, tu1, tv1, 255, 255, 255, 255);
+                    const PicaVert q3 = make_screen_vert(pp, x0, y1, pz, tu0, tv1, 255, 255, 255, 255);
                     impl_->push_blend_tri(d, DrawState::tex_blend, pid, q0, q1, q2);
                     impl_->push_blend_tri(d, DrawState::tex_blend, pid, q0, q2, q3);
                 } else if (op == 15 || op == 16 || op == 20) {
@@ -1222,28 +2817,39 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                     if (p0.w <= f_near_w && p1.w <= f_near_w && p2.w <= f_near_w) continue;
                     if (!is_front_facing_f32(pp.mirrored, p0, p1, p2)) continue;
                     const rd::u8 cidx = static_cast<rd::u8>(payload & 255u);
-                    if (op == 20) {
-                        rd::i32 d = static_cast<rd::i32>(depth_sum) >> 4;
-                        if (material >= 100) d -= 76;
-                        const auto& e = impl_->shd_blend[cidx];
-                        const rd::u8 r = to_u8(e.add_r), g = to_u8(e.add_g), b = to_u8(e.add_b), a = to_u8(e.mul);
-                        constexpr float kShadowBias = 0.00045f;
-                        impl_->push_blend_tri(
-                            d, DrawState::solid_blend, -1,
-                            make_clip_vert(pp, p0, kShadowBias, 0.0f, 0.0f, r, g, b, a),
-                            make_clip_vert(pp, p1, kShadowBias, 0.0f, 0.0f, r, g, b, a),
-                            make_clip_vert(pp, p2, kShadowBias, 0.0f, 0.0f, r, g, b, a));
-                    } else {
-                        const auto c = pal[cidx];
-                        const float zb = (material >= 100) ? 0.00015f : 0.0f;
-                        impl_->solid_opaque_tris.push_back({
-                            make_clip_vert(pp, p0, zb, 0.0f, 0.0f, c.r, c.g, c.b, 255),
-                            make_clip_vert(pp, p1, zb, 0.0f, 0.0f, c.r, c.g, c.b, 255),
-                            make_clip_vert(pp, p2, zb, 0.0f, 0.0f, c.r, c.g, c.b, 255),
-                        });
+                    ClipPolyVert clipped[8];
+                    bool was_clipped = false;
+                    const int n_out = clip_tri_frustum(
+                        pp, p0, 0.0f, 0.0f, p1, 0.0f, 0.0f, p2, 0.0f, 0.0f,
+                        f_near_w, clipped, was_clipped);
+                    if (n_out < 3) continue;
+                    if (was_clipped) frame_clipped_tris += static_cast<rd::u32>(n_out - 2);
+                    for (int ci = 1; ci + 1 < n_out; ++ci) {
+                        const auto& a = clipped[0];
+                        const auto& b = clipped[ci];
+                        const auto& c = clipped[ci + 1];
+                        if (op == 20) {
+                            rd::i32 d = static_cast<rd::i32>(depth_sum) >> 4;
+                            if (material >= 100) d -= 76;
+                            const auto& e = impl_->shd_blend[cidx];
+                            const rd::u8 r = to_u8(e.add_r), g = to_u8(e.add_g), b_c = to_u8(e.add_b), al = to_u8(e.mul);
+                            constexpr float kShadowBias = 0.00045f;
+                            impl_->push_blend_tri(
+                                d, DrawState::solid_blend, -1,
+                                make_clip_vert_raw(pp, a.gx, a.gy, a.w, kShadowBias, 0.0f, 0.0f, r, g, b_c, al),
+                                make_clip_vert_raw(pp, b.gx, b.gy, b.w, kShadowBias, 0.0f, 0.0f, r, g, b_c, al),
+                                make_clip_vert_raw(pp, c.gx, c.gy, c.w, kShadowBias, 0.0f, 0.0f, r, g, b_c, al));
+                        } else {
+                            const auto col = pal[cidx];
+                            const float zb = (material >= 100) ? 0.00015f : 0.0f;
+                            impl_->solid_opaque_tris.push_back({
+                                make_clip_vert_raw(pp, a.gx, a.gy, a.w, zb, 0.0f, 0.0f, col.r, col.g, col.b, 255),
+                                make_clip_vert_raw(pp, b.gx, b.gy, b.w, zb, 0.0f, 0.0f, col.r, col.g, col.b, 255),
+                                make_clip_vert_raw(pp, c.gx, c.gy, c.w, zb, 0.0f, 0.0f, col.r, col.g, col.b, 255),
+                            });
+                        }
                     }
                 } else {
-                    // Opcodes 17, 18, 19, 21, 22, 23: textured triangles.
                     rd::i32 uv[6]{};
                     rd::u32 page_offset = 0;
                     bool ok = true;
@@ -1259,77 +2865,495 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                     if (p0.w <= f_near_w && p1.w <= f_near_w && p2.w <= f_near_w) continue;
                     if (!is_front_facing_f32(pp.mirrored, p0, p1, p2)) continue;
 
+                    const float u0 = uv[0] * (1.0f / 256.0f), v0 = uv[1] * (1.0f / 256.0f);
+                    const float u1 = uv[2] * (1.0f / 256.0f), v1 = uv[3] * (1.0f / 256.0f);
+                    const float u2 = uv[4] * (1.0f / 256.0f), v2 = uv[5] * (1.0f / 256.0f);
+
+                    ClipPolyVert clipped[8];
+                    bool was_clipped = false;
+                    const int n_out = clip_tri_frustum(
+                        pp, p0, u0, v0, p1, u1, v1, p2, u2, v2,
+                        f_near_w, clipped, was_clipped);
+                    if (n_out < 3) continue;
+                    if (was_clipped) frame_clipped_tris += static_cast<rd::u32>(n_out - 2);
+
                     const bool opaque = (op == 17 || op == 21);
                     const bool cutout = (op == 18 || op == 22);
                     const rd::u8 kind = (opaque || cutout) ? 0u : 1u;
                     const rd::i32 pid = impl_->get_or_upload_page(lisa.textures, sheet_idx, page_offset, kind);
                     if (pid < 0) continue;
 
-                    const float u0 = uv[0] * (1.0f / 256.0f), v0 = uv[1] * (1.0f / 256.0f);
-                    const float u1 = uv[2] * (1.0f / 256.0f), v1 = uv[3] * (1.0f / 256.0f);
-                    const float u2 = uv[4] * (1.0f / 256.0f), v2 = uv[5] * (1.0f / 256.0f);
+                    for (int ci = 1; ci + 1 < n_out; ++ci) {
+                        const auto& a = clipped[0];
+                        const auto& b = clipped[ci];
+                        const auto& c = clipped[ci + 1];
+                        if (opaque) {
+                            const float zb = (material >= 100 || op == 21 || extended_run) ? 0.00015f : 0.0f;
+                            impl_->opaque_bins[static_cast<std::size_t>(pid)].push_back({
+                                make_clip_vert_raw(pp, a.gx, a.gy, a.w, zb, a.u, a.tv, 255, 255, 255, 255),
+                                make_clip_vert_raw(pp, b.gx, b.gy, b.w, zb, b.u, b.tv, 255, 255, 255, 255),
+                                make_clip_vert_raw(pp, c.gx, c.gy, c.w, zb, c.u, c.tv, 255, 255, 255, 255),
+                            });
+                        } else if (cutout) {
+                            const float zb = (material >= 100 || op == 22) ? 0.00018f : 0.00005f;
+                            impl_->cutout_bins[static_cast<std::size_t>(pid)].push_back({
+                                make_clip_vert_raw(pp, a.gx, a.gy, a.w, zb, a.u, a.tv, 255, 255, 255, 255),
+                                make_clip_vert_raw(pp, b.gx, b.gy, b.w, zb, b.u, b.tv, 255, 255, 255, 255),
+                                make_clip_vert_raw(pp, c.gx, c.gy, c.w, zb, c.u, c.tv, 255, 255, 255, 255),
+                            });
+                        } else {
+                            rd::i32 d = static_cast<rd::i32>(depth_sum) >> 4;
+                            if (op == 23) d -= 80;
+                            if (material >= 100) d -= 92;
+                            constexpr float kBlendBias = 0.00025f;
+                            impl_->push_blend_tri(
+                                d, DrawState::tex_blend, pid,
+                                make_clip_vert_raw(pp, a.gx, a.gy, a.w, kBlendBias, a.u, a.tv, 255, 255, 255, 255),
+                                make_clip_vert_raw(pp, b.gx, b.gy, b.w, kBlendBias, b.u, b.tv, 255, 255, 255, 255),
+                                make_clip_vert_raw(pp, c.gx, c.gy, c.w, kBlendBias, c.u, c.tv, 255, 255, 255, 255));
+                        }
+                    }
+                }
+            }
 
-                    if (opaque) {
-                        const float zb = (material >= 100 || op == 21 || extended_run) ? 0.00015f : 0.0f;
-                        impl_->opaque_bins[static_cast<std::size_t>(pid)].push_back({
-                            make_clip_vert(pp, p0, zb, u0, v0, 255, 255, 255, 255),
-                            make_clip_vert(pp, p1, zb, u1, v1, 255, 255, 255, 255),
-                            make_clip_vert(pp, p2, zb, u2, v2, 255, 255, 255, 255),
-                        });
-                    } else if (cutout) {
-                        const float zb = (material >= 100 || op == 22) ? 0.00018f : 0.00005f;
-                        impl_->cutout_bins[static_cast<std::size_t>(pid)].push_back({
-                            make_clip_vert(pp, p0, zb, u0, v0, 255, 255, 255, 255),
-                            make_clip_vert(pp, p1, zb, u1, v1, 255, 255, 255, 255),
-                            make_clip_vert(pp, p2, zb, u2, v2, 255, 255, 255, 255),
-                        });
-                    } else {
-                        rd::i32 d = static_cast<rd::i32>(depth_sum) >> 4;
-                        if (op == 23) d -= 80;
-                        if (material >= 100) d -= 92;
-                        constexpr float kBlendBias = 0.00025f;
-                        impl_->push_blend_tri(
-                            d, DrawState::tex_blend, pid,
-                            make_clip_vert(pp, p0, kBlendBias, u0, v0, 255, 255, 255, 255),
-                            make_clip_vert(pp, p1, kBlendBias, u1, v1, 255, 255, 255, 255),
-                            make_clip_vert(pp, p2, kBlendBias, u2, v2, 255, 255, 255, 255));
+            // Fallback dynamic stitch triangles only when not baked into static_vbo.
+            if (!has_stitch_slices) {
+                const auto st_range = impl_->seam_stitcher.range_for_object(obj_idx);
+                if (st_range.count > 0) {
+                    const auto& st_tris = impl_->seam_stitcher.triangles();
+                    const rd::u8* mesh_base = obj.binding.mesh.data();
+                    const std::size_t mesh_size = obj.binding.mesh.size();
+                    for (rd::u32 si = 0; si < st_range.count; ++si) {
+                        const auto& st = st_tris[static_cast<std::size_t>(st_range.first + si)];
+                        if (static_cast<std::size_t>(st.src_uv_byte_offset) + 28u > mesh_size) continue;
+                        const rd::u8* uvp = mesh_base + st.src_uv_byte_offset;
+                        rd::i32 uv[6]{};
+                        rd::u32 page_offset = 0;
+                        std::memcpy(uv, uvp, 24);
+                        std::memcpy(&page_offset, uvp + 24, 4);
+
+                        FastVert spv[3]{};
+                        for (int k = 0; k < 3; ++k) {
+                            const float wx = static_cast<float>(st.world_pos[k][0] - basis.cam_pos[0]);
+                            const float wy = static_cast<float>(st.world_pos[k][1] - basis.cam_pos[1]);
+                            const float wz = static_cast<float>(st.world_pos[k][2] - basis.cam_pos[2]);
+                            const float xc = vm0 * wx + vm1 * wy + vm2 * wz;
+                            const float yc = vm3 * wx + vm4 * wy + vm5 * wz;
+                            const float zc = vm6 * wx + vm7 * wy + vm8 * wz;
+                            const float wv = f_depth_bias + zc;
+                            const float dl = std::max(f_min_depth, f_min_depth + 4.0f * zc);
+                            spv[k] = FastVert{xc, yc, wv, dl};
+                        }
+                        const float depth_sum = spv[0].depth_lisa + spv[1].depth_lisa + spv[2].depth_lisa;
+                        if (depth_sum <= 600.0f) continue;
+                        if (spv[0].w <= f_near_w && spv[1].w <= f_near_w && spv[2].w <= f_near_w) continue;
+                        if (!is_front_facing_f32(pp.mirrored, spv[0], spv[1], spv[2])) continue;
+
+                        const rd::u8 ea = st.edge_vi[0], eb = st.edge_vi[1], ec = st.edge_vi[2];
+                        const float ua = uv[2 * ea] * (1.0f / 256.0f), va = uv[2 * ea + 1] * (1.0f / 256.0f);
+                        const float ub = uv[2 * eb] * (1.0f / 256.0f), vb = uv[2 * eb + 1] * (1.0f / 256.0f);
+                        const float uc = uv[2 * ec] * (1.0f / 256.0f), vc = uv[2 * ec + 1] * (1.0f / 256.0f);
+                        float su[3]{}, sv[3]{};
+                        for (int k = 0; k < 3; ++k) {
+                            const float t = st.uv_t[k];
+                            su[k] = (ua + (ub - ua) * t) + (uc - (ua + (ub - ua) * t)) * 0.02f;
+                            sv[k] = (va + (vb - va) * t) + (vc - (va + (vb - va) * t)) * 0.02f;
+                        }
+                        ClipPolyVert clipped[8];
+                        bool was_clipped = false;
+                        const int n_out = clip_tri_frustum(
+                            pp, spv[0], su[0], sv[0], spv[1], su[1], sv[1], spv[2], su[2], sv[2],
+                            f_near_w, clipped, was_clipped);
+                        if (n_out < 3) continue;
+                        if (was_clipped) frame_clipped_tris += static_cast<rd::u32>(n_out - 2);
+                        const rd::i32 pid = impl_->get_or_upload_page(lisa.textures, sheet_idx, page_offset, 0u);
+                        if (pid < 0) continue;
+                        constexpr float kStitchBias = -0.00008f;
+                        auto& bin = impl_->opaque_bins[static_cast<std::size_t>(pid)];
+                        for (int ci = 1; ci + 1 < n_out; ++ci) {
+                            const auto& a = clipped[0];
+                            const auto& b = clipped[ci];
+                            const auto& c = clipped[ci + 1];
+                            bin.push_back({
+                                make_clip_vert_raw(pp, a.gx, a.gy, a.w, kStitchBias, a.u, a.tv, 255, 255, 255, 255),
+                                make_clip_vert_raw(pp, b.gx, b.gy, b.w, kStitchBias, b.u, b.tv, 255, 255, 255, 255),
+                                make_clip_vert_raw(pp, c.gx, c.gy, c.w, kStitchBias, c.u, c.tv, 255, 255, 255, 255),
+                            });
+                        }
                     }
                 }
             }
         }
 
-        // Pass 2: Emit solid opaque + per-page opaque + per-page cutout (Z-buffered, ~15-25 batches).
+        pass.static_opaque_end = static_cast<rd::u32>(impl_->static_draws_opaque.size());
+        pass.static_cutout_end = static_cast<rd::u32>(impl_->static_draws_cutout.size());
+        pass.static_blend_end = static_cast<rd::u32>(impl_->static_draws_blend.size());
+
+        auto sort_static = [](std::vector<StaticDrawCmd>& list, rd::u32 begin, rd::u32 end) {
+            std::sort(list.begin() + begin, list.begin() + end,
+                      [](const StaticDrawCmd& a, const StaticDrawCmd& b) {
+                          if (a.state != b.state) return a.state < b.state;
+                          if (a.page_id != b.page_id) return a.page_id < b.page_id;
+                          if (a.zb_bucket != b.zb_bucket) return a.zb_bucket < b.zb_bucket;
+                          return a.mvp_idx < b.mvp_idx;
+                      });
+        };
+        sort_static(impl_->static_draws_opaque, pass.static_opaque_begin, pass.static_opaque_end);
+        sort_static(impl_->static_draws_cutout, pass.static_cutout_begin, pass.static_cutout_end);
+        std::sort(impl_->static_draws_blend.begin() + pass.static_blend_begin,
+                  impl_->static_draws_blend.begin() + pass.static_blend_end,
+                  [](const StaticDrawCmd& a, const StaticDrawCmd& b) {
+                      if (a.zb_bucket != b.zb_bucket) return a.zb_bucket < b.zb_bucket;
+                      if (a.depth_zc != b.depth_zc) return a.depth_zc > b.depth_zc; // far-to-near
+                      if (a.state != b.state) return a.state < b.state;
+                      return a.page_id < b.page_id;
+                  });
+
+        pass.dyn_opaque_begin = static_cast<rd::u32>(impl_->dyn_batches.size());
         impl_->emit_bin_batch(vbo_dst, vert_count, DrawState::solid_opaque, -1, impl_->solid_opaque_tris);
         for (std::size_t p = 0; p < impl_->opaque_bins.size(); ++p) {
             impl_->emit_bin_batch(vbo_dst, vert_count, DrawState::tex_opaque,
                                   static_cast<rd::i32>(p), impl_->opaque_bins[p]);
         }
+        pass.dyn_opaque_end = static_cast<rd::u32>(impl_->dyn_batches.size());
+
+        pass.dyn_cutout_begin = static_cast<rd::u32>(impl_->dyn_batches.size());
         for (std::size_t p = 0; p < impl_->cutout_bins.size(); ++p) {
             impl_->emit_bin_batch(vbo_dst, vert_count, DrawState::tex_cutout,
                                   static_cast<rd::i32>(p), impl_->cutout_bins[p]);
         }
+        pass.dyn_cutout_end = static_cast<rd::u32>(impl_->dyn_batches.size());
 
-        // Pass 3: Emit translucent/blended tris far-to-near (depth-tested, depth-write OFF).
+        pass.dyn_blend_begin = static_cast<rd::u32>(impl_->dyn_batches.size());
         for (rd::i32 b = kNumBlendBuckets - 1; b >= 0; --b) {
             for (rd::i32 idx = impl_->blend_heads[b]; idx >= 0; idx = impl_->blend_items[idx].next) {
                 const auto& item = impl_->blend_items[idx];
-                impl_->emit_vbo_tri(vbo_dst, vert_count, item.state, item.page_id,
+                impl_->emit_dyn_tri(vbo_dst, vert_count, item.state, item.page_id,
                                     item.v0, item.v1, item.v2);
             }
         }
+        pass.dyn_blend_end = static_cast<rd::u32>(impl_->dyn_batches.size());
 
-        pass.batch_end = static_cast<rd::u32>(impl_->batches.size());
         impl_->passes.push_back(pass);
     }
 
+    // Phase 3: Native PICA200 HUD + feathered circular wipe + rounded corners.
+    if (draw_hud) {
+        const float cw = static_cast<float>(canvas_w);
+        const float ch = static_cast<float>(kCanvasH);
+        impl_->hud_vp_px = 0;
+        impl_->hud_vp_py = static_cast<::u32>(400 - (canvas_x + canvas_w));
+        impl_->hud_vp_pw = static_cast<::u32>(kCanvasH);
+        impl_->hud_vp_ph = static_cast<::u32>(canvas_w);
+
+        const auto& h0 = rd_hud_layouts[0];
+        const auto* coords = h0.coordinates;
+        const auto& inst = w.instruments[0];
+        const auto& sys = ctx.fonts.system_fonts;
+        const std::array<rd::i32, 9> hud_fonts = {
+            inst[0], inst[1], inst[2], sys[0], sys[1], sys[4], sys[3], sys[6], sys[7],
+        };
+
+        const float sx_scale = cw / 320.0f;
+        const float sy_scale = ch / 200.0f;
+        const bool show_hud = w.replay.ghost.records.empty();
+        for (int vi_idx = 0; show_hud && vi_idx < view_count; ++vi_idx) {
+            if (static_cast<std::size_t>(vi_idx) >= w.racers.size() ||
+                static_cast<std::size_t>(vi_idx) >= w.cameras.size() ||
+                static_cast<std::size_t>(vi_idx) >= w.physics.size()) {
+                continue;
+            }
+            const auto& r = w.racers[static_cast<std::size_t>(vi_idx)];
+            if (r.has_quit_or_finished && w.timing.finish > 120.0) continue;
+
+            const auto& vr = view_rects[static_cast<std::size_t>(vi_idx)];
+            const float vp_sx = static_cast<float>(vr.lw) / 320.0f;
+            const float vp_sy = static_cast<float>(vr.lh) / 200.0f;
+            const float vp_ox = static_cast<float>(vr.lx - canvas_x);
+            const float vp_oy = static_cast<float>(vr.ly);
+            auto to_x = [&](float lx) { return vp_ox + lx * vp_sx; };
+            auto to_y = [&](float ly) { return vp_oy + ly * vp_sy; };
+            auto emit_rect_vp = [&](HudTexEntry& tex, int rx, int ry, int rw, int rh, float dx, float dy) {
+                if (!tex.tex.data || tex.tw == 0 || tex.th == 0 || rw <= 0 || rh <= 0) return;
+                const float inv_tw = 1.0f / static_cast<float>(tex.tw);
+                const float inv_th = 1.0f / static_cast<float>(tex.th);
+                impl_->emit_hud_quad(vbo_dst, vert_count, &tex.tex, cw, ch,
+                                     to_x(dx), to_y(dy),
+                                     to_x(dx + static_cast<float>(rw)),
+                                     to_y(dy + static_cast<float>(rh)),
+                                     static_cast<float>(rx) * inv_tw,
+                                     static_cast<float>(ry) * inv_th,
+                                     static_cast<float>(rx + rw) * inv_tw,
+                                     static_cast<float>(ry + rh) * inv_th);
+            };
+            auto emit_panel_rect = [&](int rect_idx, float dx, float dy) {
+                const auto* rc = h0.rectangles + 4 * rect_idx;
+                emit_rect_vp(impl_->hud_panel_tex, rc[0], rc[1], rc[2], rc[3], dx, dy);
+            };
+            auto emit_text_vp = [&](const char* txt, rd::i32 fid, int lx, int ly, int align) {
+                if (!txt || !txt[0] || fid < 0 || static_cast<std::size_t>(fid) >= ctx.fonts.fonts.size()) return;
+                struct VpTextCtx {
+                    Impl* self;
+                    PicaVert* vbo;
+                    std::size_t* vc;
+                    const rd::gfx::SpriteAtlas* spr;
+                    float cw, ch, vp_ox, vp_oy, vp_sx, vp_sy;
+                } tc{impl_.get(), vbo_dst, &vert_count, &ctx.sprites, cw, ch, vp_ox, vp_oy, vp_sx, vp_sy};
+                auto* slots = const_cast<RdFontSlot*>(ctx.fonts.fonts.data());
+                const int saved = slots[fid].alignment;
+                slots[fid].alignment = align;
+                rd_font_draw(
+                    slots, fid, txt, std::strlen(txt), lx, ly, &tc,
+                    [](void* ptr, uint32_t glyph, int32_t gx, int32_t gy) {
+                        auto* t = static_cast<VpTextCtx*>(ptr);
+                        const auto* rec = t->spr->get_handle(glyph);
+                        if (!rec || rec->image_id == 0) return;
+                        const auto img = t->spr->get_image(rec->image_id);
+                        if (img.width <= 0 || img.height <= 0) return;
+                        HudTexEntry* tex = t->self->get_or_upload_hud_sprite_tex(img, nullptr, false);
+                        if (!tex || !tex->tex.data) return;
+                        const float x0 = static_cast<float>(gx - rec->origin_x) * (1.0f / 256.0f);
+                        const float y0 = static_cast<float>(gy - rec->origin_y) * (1.0f / 256.0f);
+                        const float u0 = img.atlas_page ? static_cast<float>(img.atlas_u) / 256.0f : 0.0f;
+                        const float v0 = img.atlas_page ? static_cast<float>(img.atlas_v) / 256.0f : 0.0f;
+                        const float u1 = u0 + static_cast<float>(img.width) / static_cast<float>(tex->tw);
+                        const float v1 = v0 + static_cast<float>(img.height) / static_cast<float>(tex->th);
+                        t->self->emit_hud_quad(
+                            t->vbo, *t->vc, &tex->tex, t->cw, t->ch,
+                            t->vp_ox + x0 * t->vp_sx, t->vp_oy + y0 * t->vp_sy,
+                            t->vp_ox + (x0 + img.width) * t->vp_sx,
+                            t->vp_oy + (y0 + img.height) * t->vp_sy,
+                            u0, v0, u1, v1);
+                    });
+                slots[fid].alignment = saved;
+            };
+
+            rd::u32 local_seed = w.ai_random;
+            const auto bounds = rd_hud_bounds(0, 0, 320, 200,
+                                              w.cameras[static_cast<std::size_t>(vi_idx)].height_offset,
+                                              ctx.platform.race_paused, &local_seed);
+
+            // Readouts (lap/time/pos/splits).
+            const RdHudTimes times{r.completed_laps, r.current_standing_rank, r.has_quit_or_finished,
+                                   r.finish_position, r.race_time_snapshot, r.lap_elapsed,
+                                   {r.splits[0], r.splits[1], r.splits[2]}};
+            RdHudReadout draws[8]{};
+            const rd::i32 rcount = rd_hud_readouts(
+                draws, &times, 0, bounds.left, bounds.top, bounds.bottom, w.settings.game_mode,
+                static_cast<int>(w.racers.size()), w.replay.opponent_pose() != nullptr,
+                w.pursuit.remaining, w.timing.countdown);
+            for (rd::i32 i = 0; i < rcount; ++i) {
+                const auto& d = draws[i];
+                if (d.handle < 3) {
+                    emit_panel_rect(d.handle, static_cast<float>(d.x), static_cast<float>(d.y));
+                } else {
+                    emit_text_vp(d.label, hud_fonts[d.handle >= 23 ? 1 : 0], d.x, d.y, 0);
+                }
+            }
+
+            // Speedometer dial background.
+            emit_panel_rect(3, static_cast<float>(bounds.dial_right + coords[5]),
+                            static_cast<float>(bounds.dial_bottom + coords[6]));
+
+            // Vector tachometer needle (interpolated on smooth frames).
+            {
+                const double local_angle =
+                    use_interp ? interp->interpolated_needle(static_cast<std::size_t>(vi_idx), alpha)
+                               : r.needle_angle;
+                const double angle = std::min(local_angle, 270.0);
+                constexpr double kDegToRad = 0.017453292519943334;
+                const double cx_n = static_cast<double>(bounds.dial_right + coords[9]);
+                const double cy_n = static_cast<double>(bounds.dial_bottom + coords[10]);
+                const double r1 = static_cast<double>(coords[11]);
+                const double r2 = static_cast<double>(coords[12]);
+                const double a1 = (angle + 180.0) * kDegToRad;
+                const double a2 = (angle + 90.0) * kDegToRad;
+                const double a3 = angle * kDegToRad;
+                const auto& ne = impl_->pan_blend[196];
+                impl_->emit_hud_tri(
+                    vbo_dst, vert_count, nullptr,
+                    make_hud_vert(cw, ch, to_x(static_cast<float>(std::cos(a1) * r1 + cx_n)),
+                                  to_y(static_cast<float>(std::sin(a1) * r1 + cy_n)),
+                                  0, 0, ne.add_r, ne.add_g, ne.add_b, ne.mul),
+                    make_hud_vert(cw, ch, to_x(static_cast<float>(std::cos(a2) * r2 + cx_n)),
+                                  to_y(static_cast<float>(std::sin(a2) * r2 + cy_n)),
+                                  0, 0, ne.add_r, ne.add_g, ne.add_b, ne.mul),
+                    make_hud_vert(cw, ch, to_x(static_cast<float>(std::cos(a3) * r1 + cx_n)),
+                                  to_y(static_cast<float>(std::sin(a3) * r1 + cy_n)),
+                                  0, 0, ne.add_r, ne.add_g, ne.add_b, ne.mul));
+            }
+
+            // Dial hub + speed digits + gear.
+            emit_panel_rect(26, static_cast<float>(bounds.dial_right + coords[7]),
+                            static_cast<float>(bounds.dial_bottom + coords[8]));
+            const auto spd_str = rd::RacerState::speed_text(w.physics[static_cast<std::size_t>(vi_idx)].speed);
+            emit_text_vp(spd_str.c_str(), hud_fonts[2], 320 + h0.text[6], 200 + h0.text[7], 0);
+            const rd::i32 gear = static_cast<rd::i32>(r.gear_frame);
+            if (gear >= 0 && gear <= 8) {
+                emit_panel_rect(4 + gear, static_cast<float>(bounds.right + coords[3]),
+                                static_cast<float>(bounds.bottom + coords[4]));
+            }
+
+            // 2-triangle vector turbo bar.
+            {
+                uint32_t bar_packets[24]{};
+                rd_hud_bar(bar_packets, coords, 0, bounds.right, bounds.bottom, r.turbo_charge);
+                for (int bi = 0; bi < 2; ++bi) {
+                    const uint32_t* pkt = bar_packets + 12 * bi;
+                    const auto& be = impl_->pan_blend[pkt[10] & 255u];
+                    impl_->emit_hud_tri(
+                        vbo_dst, vert_count, nullptr,
+                        make_hud_vert(cw, ch, to_x(static_cast<rd::i32>(pkt[1]) / 256.0f),
+                                      to_y(static_cast<rd::i32>(pkt[2]) / 256.0f),
+                                      0, 0, be.add_r, be.add_g, be.add_b, be.mul),
+                        make_hud_vert(cw, ch, to_x(static_cast<rd::i32>(pkt[4]) / 256.0f),
+                                      to_y(static_cast<rd::i32>(pkt[5]) / 256.0f),
+                                      0, 0, be.add_r, be.add_g, be.add_b, be.mul),
+                        make_hud_vert(cw, ch, to_x(static_cast<rd::i32>(pkt[7]) / 256.0f),
+                                      to_y(static_cast<rd::i32>(pkt[8]) / 256.0f),
+                                      0, 0, be.add_r, be.add_g, be.add_b, be.mul));
+                }
+            }
+
+            // Boost bezel + icon.
+            emit_panel_rect(27, static_cast<float>(bounds.right + coords[13]),
+                            static_cast<float>(bounds.bottom + coords[14]));
+            if (r.turbo_icon == 0 || r.turbo_icon == 1) {
+                emit_panel_rect(28 + r.turbo_icon, static_cast<float>(bounds.right + coords[15]),
+                                static_cast<float>(bounds.bottom + coords[16]));
+            }
+
+            // Road sign.
+            if (r.sign_tile >= 0 && r.sign_tile < 16 && impl_->hud_signs_tex.tex.data) {
+                const rd::i32* srect = h0.rectangles + 136;
+                emit_rect_vp(impl_->hud_signs_tex,
+                             srect[0] + (r.sign_tile % 4) * srect[2],
+                             srect[1] + (r.sign_tile / 4) * srect[3],
+                             srect[2], srect[3],
+                             static_cast<float>(160 - srect[2] / 2),
+                             static_cast<float>(bounds.top + coords[27]));
+            }
+
+            // Pursuit mode bar.
+            if (w.settings.game_mode == 3 && w.raster.result_sprites && w.racers.size() <= 8) {
+                RdProgressCar cars[8]{};
+                for (std::size_t i = 0; i < w.racers.size(); ++i) {
+                    const auto& car = w.racers[i];
+                    cars[i] = {static_cast<int>(w.players[i].car_model_id), car.road_section_index,
+                               car.current_standing_rank, car.has_quit_or_finished,
+                               car.finish_position, car.elimination_frame};
+                }
+                RdProgressDraw pdraws[18]{};
+                const int pcount = rd_progress_draw(&w.raster.progress, cars,
+                                                    static_cast<int>(w.racers.size()),
+                                                    vi_idx, 0, 0, 0,
+                                                    static_cast<int>(w.track.splines.size()),
+                                                    w.timing.elapsed, pdraws);
+                for (int i = 0; i < pcount; ++i) {
+                    impl_->emit_hud_sprite(vbo_dst, vert_count, *w.raster.result_sprites,
+                                           pdraws[i].sprite, cw, ch, vp_sx, vp_sy,
+                                           pdraws[i].x + static_cast<rd::i32>(vp_ox * 256.0f / vp_sx),
+                                           pdraws[i].y + static_cast<rd::i32>(vp_oy * 256.0f / vp_sy),
+                                           1.0f);
+                }
+            }
+
+            // Start countdown lights.
+            if (r.start_panel >= 0 && r.start_panel < 4 && impl_->hud_start_tex.tex.data) {
+                const rd::i32* srect = h0.rectangles + 132;
+                emit_rect_vp(impl_->hud_start_tex, 0, r.start_panel * srect[3], srect[2], srect[3],
+                             static_cast<float>(160 - coords[24] / 2),
+                             static_cast<float>(bounds.top + coords[25]));
+            }
+
+            // Finish panel.
+            if (w.raster.result_sprites) {
+                RdFinishHud local_fh = w.finish_hud;
+                const auto finish = rd_finish_draw(&local_fh, vi_idx, w.settings.game_mode,
+                                                   static_cast<int>(w.racers.size()),
+                                                   r.finish_position, r.has_quit_or_finished,
+                                                   w.timing.finish, 0, 320,
+                                                   bounds.top, bounds.bottom, &local_seed);
+                if (finish.place >= 1 && finish.place <= 3) {
+                    impl_->emit_hud_sprite(vbo_dst, vert_count, *w.raster.result_sprites,
+                                           w.raster.finish_panels[finish.place - 1],
+                                           cw, ch, vp_sx, vp_sy,
+                                           finish.x + static_cast<rd::i32>(vp_ox * 256.0f / vp_sx),
+                                           finish.y + static_cast<rd::i32>(vp_oy * 256.0f / vp_sy),
+                                           finish.scale > 0.0f ? finish.scale : 1.0f);
+                }
+            }
+
+            // Centered race notifications.
+            {
+                const RdNoticeView nviews[2] = {{0, 320, 200}, {0, 320, 200}};
+                RdRaceTextPosition npos[5]{};
+                rd_notice_draw(w.notifications.data(), nviews, 320, 6, npos);
+                for (std::size_t i = 0; i < w.notifications.size(); ++i) {
+                    if (!npos[i].visible) continue;
+                    emit_text_vp(w.notifications[i].text, hud_fonts[7], npos[i].x, npos[i].y, 1);
+                }
+            }
+        }
+
+        // 60 FPS feathered elliptical/circular iris wipe.
+        const double cd = use_interp ? interp->interpolated_countdown(alpha) : w.timing.countdown;
+        if (cd >= 0.0 && cd < 100.0) {
+            impl_->emit_hud_wipe(vbo_dst, vert_count, cw, ch, static_cast<float>(cd));
+        }
+
+        // Rounded screen corners (when single-screen or merged view).
+        const bool border = (!w.settings.screen_size || w.results.page) &&
+                            (!w.settings.game_splitscreen || w.timing.merged_view);
+        if (border) {
+            for (int ci = 0; ci < 4; ++ci) {
+                const auto handle = ctx.menu_graphics.corners[ci];
+                const auto* rec = ctx.sprites.get_handle(handle);
+                if (!rec || rec->image_id == 0) continue;
+                const auto img = ctx.sprites.get_image(rec->image_id);
+                const float lx = (ci & 1) ? (320.0f - static_cast<float>(img.width)) : 0.0f;
+                const float ly = (ci & 2) ? (200.0f - static_cast<float>(img.height)) : 0.0f;
+                impl_->emit_hud_sprite(vbo_dst, vert_count, ctx.sprites, handle,
+                                       cw, ch, sx_scale, sy_scale,
+                                       static_cast<rd::i32>(lx * 256.0f),
+                                       static_cast<rd::i32>(ly * 256.0f), 1.0f);
+            }
+        }
+
+        if (w.results_fading()) {
+            const double fade = use_interp ? interp->interpolated_results_fade(alpha)
+                                           : static_cast<double>(w.results.fade);
+            impl_->emit_hud_wipe(vbo_dst, vert_count, cw, ch, static_cast<float>(fade));
+        }
+
+        impl_->has_hud_pass = !impl_->hud_batches.empty();
+    }
+
     if (vert_count > 0) {
-        GSPGPU_FlushDataCache(vbo_dst, static_cast<::u32>(vert_count * sizeof(PicaVert)));
+        const std::size_t raw_bytes = vert_count * sizeof(PicaVert);
+        const std::size_t flush_bytes =
+            std::min<std::size_t>((raw_bytes + 31u) & ~std::size_t{31u},
+                                  kMaxDynVerts * sizeof(PicaVert));
+        GSPGPU_FlushDataCache(vbo_dst, static_cast<::u32>(flush_bytes));
     }
 
     const ::u64 t1 = svcGetSystemTick();
-    impl_->stats.triangles = static_cast<rd::u32>(vert_count / 3u);
-    impl_->stats.batches = static_cast<rd::u32>(impl_->batches.size());
+    impl_->stats.triangles = static_tri_count + static_cast<rd::u32>(vert_count / 3u);
+    impl_->stats.batches = static_cast<rd::u32>(
+        impl_->static_draws_opaque.size() + impl_->static_draws_cutout.size() +
+        impl_->static_draws_blend.size() + impl_->dyn_batches.size() + impl_->hud_batches.size());
     impl_->stats.cached_pages = static_cast<rd::u32>(impl_->pages.size());
+    impl_->stats.vram_pages = impl_->vram_page_count;
+    impl_->stats.baked_verts = static_cast<rd::u32>(impl_->static_vert_count);
+    impl_->stats.op_mask = frame_op_mask;
+    impl_->stats.state_mask = 0;
+    impl_->stats.clipped_tris = frame_clipped_tris;
+    impl_->stats.nonfinite_verts = 0;
+    impl_->stats.min_w = 1.0f;
+    impl_->stats.max_abs_ndc = 1.0f;
+    impl_->stats.min_z_ndc = -1.0f;
+    impl_->stats.max_z_ndc = 0.0f;
+    impl_->stats.max_abs_uv = 1.0f;
     impl_->stats.cpu_build_ms =
         static_cast<double>(t1 - t0) * 1000.0 / static_cast<double>(SYSCLOCK_ARM11);
     return true;
@@ -1340,113 +3364,260 @@ void CtrRaceRendererPica::draw_prepared() {
 
     C3D_BindProgram(&impl_->program);
     C3D_SetAttrInfo(&impl_->attr_info);
-    C3D_SetBufInfo(&impl_->buf_info[impl_->vbo_idx]);
     C3D_FVUnifSet(GPU_VERTEX_SHADER, impl_->uLoc_tintClr, impl_->fade_r, impl_->fade_g,
                   impl_->fade_b, 1.0f);
+    C3D_FVUnifSet(GPU_VERTEX_SHADER, impl_->uLoc_zBias, 0.0f, 0.0f, 0.0f, 0.0f);
+    set_identity_mvp(impl_->uLoc_mvp);
 
-    C3D_CullFace(GPU_CULL_NONE);
-
-    // Clear unused TEV stages left over from citro2d.
     for (int stage = 1; stage < 6; ++stage) {
         C3D_TexEnvInit(C3D_GetTexEnv(stage));
     }
 
-    bool state_bound = false;
+    auto apply_state = [](DrawState st) {
+        C3D_TexEnv* env = C3D_GetTexEnv(0);
+        C3D_TexEnvInit(env);
+        switch (st) {
+            case DrawState::sky_solid:
+                C3D_TexEnvSrc(env, C3D_Both, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+                C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+                C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+                C3D_AlphaTest(false, GPU_ALWAYS, 0);
+                C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+                break;
+            case DrawState::solid_opaque:
+                C3D_TexEnvSrc(env, C3D_Both, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+                C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+                C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
+                C3D_AlphaTest(false, GPU_ALWAYS, 0);
+                C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+                break;
+            case DrawState::tex_opaque:
+                C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+                C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
+                C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
+                C3D_AlphaTest(false, GPU_ALWAYS, 0);
+                C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+                break;
+            case DrawState::tex_cutout:
+                C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+                C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
+                C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
+                C3D_AlphaTest(true, GPU_GREATER, 0);
+                C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+                break;
+            case DrawState::solid_blend:
+                C3D_TexEnvSrc(env, C3D_Both, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+                C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+                C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_COLOR);
+                C3D_AlphaTest(false, GPU_ALWAYS, 0);
+                C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_SRC_ALPHA, GPU_ZERO, GPU_ONE);
+                break;
+            case DrawState::tex_blend:
+                C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+                C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
+                C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_COLOR);
+                C3D_AlphaTest(false, GPU_ALWAYS, 0);
+                C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_SRC_ALPHA, GPU_ZERO, GPU_ONE);
+                break;
+        }
+    };
+
+    bool state_valid = false;
     DrawState cur_state = DrawState::sky_solid;
     rd::i32 cur_page = -2;
+    rd::u8 cur_zb = 0xFF;
+    rd::i32 cur_mvp = -2; // -1 = identity
+    int cur_buf = -1;     // 0 = dyn, 1 = static
+    GPU_CULLMODE cur_cull = static_cast<GPU_CULLMODE>(-1);
 
-    for (const auto& pass : impl_->passes) {
-        C3D_SetViewport(pass.px, pass.py, pass.pw, pass.ph);
-        if (pass.scissor) {
-            C3D_SetScissor(GPU_SCISSOR_NORMAL, pass.px, pass.py, pass.px + pass.pw,
-                           pass.py + pass.ph);
+    auto bind_buf = [&](int which) {
+        if (cur_buf == which) return;
+        C3D_SetBufInfo(which == 1 ? &impl_->static_buf_info : &impl_->dyn_buf_info[impl_->vbo_idx]);
+        cur_buf = which;
+    };
+    auto bind_cull = [&](GPU_CULLMODE mode) {
+        if (cur_cull == mode) return;
+        C3D_CullFace(mode);
+        cur_cull = mode;
+    };
+    auto bind_mvp = [&](rd::i32 idx) {
+        if (cur_mvp == idx) return;
+        if (idx < 0) {
+            set_identity_mvp(impl_->uLoc_mvp);
         } else {
-            C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
-        }
-
-        for (rd::u32 bi = pass.batch_begin; bi < pass.batch_end; ++bi) {
-            const auto& b = impl_->batches[bi];
-            if (b.count == 0) continue;
-
-            if (!state_bound || cur_state != b.state) {
-                C3D_TexEnv* env = C3D_GetTexEnv(0);
-                C3D_TexEnvInit(env);
-                switch (b.state) {
-                    case DrawState::sky_solid:
-                        C3D_TexEnvSrc(env, C3D_Both, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR,
-                                      GPU_PRIMARY_COLOR);
-                        C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
-                        C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
-                        C3D_AlphaTest(false, GPU_ALWAYS, 0);
-                        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE,
-                                       GPU_ZERO);
-                        break;
-                    case DrawState::solid_opaque:
-                        C3D_TexEnvSrc(env, C3D_Both, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR,
-                                      GPU_PRIMARY_COLOR);
-                        C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
-                        C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
-                        C3D_AlphaTest(false, GPU_ALWAYS, 0);
-                        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE,
-                                       GPU_ZERO);
-                        break;
-                    case DrawState::tex_opaque:
-                        C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, GPU_PRIMARY_COLOR,
-                                      GPU_PRIMARY_COLOR);
-                        C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
-                        C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
-                        C3D_AlphaTest(false, GPU_ALWAYS, 0);
-                        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE,
-                                       GPU_ZERO);
-                        break;
-                    case DrawState::tex_cutout:
-                        C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, GPU_PRIMARY_COLOR,
-                                      GPU_PRIMARY_COLOR);
-                        C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
-                        C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
-                        C3D_AlphaTest(true, GPU_GREATER, 0);
-                        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE,
-                                       GPU_ZERO);
-                        break;
-                    case DrawState::solid_blend:
-                        C3D_TexEnvSrc(env, C3D_Both, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR,
-                                      GPU_PRIMARY_COLOR);
-                        C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
-                        C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_COLOR);
-                        C3D_AlphaTest(false, GPU_ALWAYS, 0);
-                        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_SRC_ALPHA,
-                                       GPU_ZERO, GPU_ONE);
-                        break;
-                    case DrawState::tex_blend:
-                        C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, GPU_PRIMARY_COLOR,
-                                      GPU_PRIMARY_COLOR);
-                        C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
-                        C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_COLOR);
-                        C3D_AlphaTest(false, GPU_ALWAYS, 0);
-                        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_SRC_ALPHA,
-                                       GPU_ZERO, GPU_ONE);
-                        break;
-                }
-                cur_state = b.state;
-                state_bound = true;
+            const auto& m = impl_->frame_mvps[static_cast<std::size_t>(idx)];
+            for (int r = 0; r < 4; ++r) {
+                C3D_FVUnifSet(GPU_VERTEX_SHADER, impl_->uLoc_mvp + r,
+                              m.rows[r][0], m.rows[r][1], m.rows[r][2], m.rows[r][3]);
             }
+        }
+        cur_mvp = idx;
+    };
+    auto bind_zb = [&](rd::u8 zb) {
+        if (cur_zb == zb) return;
+        // Shader computes r0.z += zBias.x * r0.w; negate so positive bias moves toward near (-w).
+        C3D_FVUnifSet(GPU_VERTEX_SHADER, impl_->uLoc_zBias, -kZbBuckets[zb], 0.0f, 0.0f, 0.0f);
+        cur_zb = zb;
+    };
 
+    auto draw_static_list = [&](const std::vector<StaticDrawCmd>& list, rd::u32 begin, rd::u32 end) {
+        if (begin >= end || !impl_->static_vbo) return;
+        bind_buf(1);
+        for (rd::u32 i = begin; i < end; ++i) {
+            const auto& c = list[i];
+            if (!state_valid || cur_state != c.state) {
+                apply_state(c.state);
+                cur_state = c.state;
+                state_valid = true;
+            }
+            if (c.page_id >= 0 && cur_page != c.page_id) {
+                C3D_TexBind(0, &impl_->pages[static_cast<std::size_t>(c.page_id)].tex);
+                cur_page = c.page_id;
+            }
+            bind_cull(c.mirrored ? GPU_CULL_FRONT_CCW : GPU_CULL_BACK_CCW);
+            bind_zb(c.zb_bucket);
+            bind_mvp(static_cast<rd::i32>(c.mvp_idx));
+            C3D_DrawArrays(GPU_TRIANGLES, static_cast<int>(c.first), static_cast<int>(c.count));
+        }
+    };
+
+    auto draw_dyn_range = [&](rd::u32 begin, rd::u32 end) {
+        if (begin >= end) return;
+        bind_buf(0);
+        bind_cull(GPU_CULL_NONE);
+        bind_zb(0);
+        bind_mvp(-1);
+        for (rd::u32 i = begin; i < end; ++i) {
+            const auto& b = impl_->dyn_batches[i];
+            if (b.count == 0) continue;
+            if (!state_valid || cur_state != b.state) {
+                apply_state(b.state);
+                cur_state = b.state;
+                state_valid = true;
+            }
             if (b.page_id >= 0 && cur_page != b.page_id) {
                 C3D_TexBind(0, &impl_->pages[static_cast<std::size_t>(b.page_id)].tex);
                 cur_page = b.page_id;
             }
-
             C3D_DrawArrays(GPU_TRIANGLES, static_cast<int>(b.first), static_cast<int>(b.count));
+        }
+    };
+
+    // Phase 0: Sky + Static Opaque + Dynamic Opaque.
+    for (const auto& pass : impl_->passes) {
+        C3D_SetViewport(pass.px, pass.py, pass.pw, pass.ph);
+        if (pass.scissor) {
+            C3D_SetScissor(GPU_SCISSOR_NORMAL, pass.px, pass.py, pass.px + pass.pw, pass.py + pass.ph);
+        } else {
+            C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+        }
+        draw_dyn_range(pass.dyn_sky_begin, pass.dyn_sky_end);
+        draw_static_list(impl_->static_draws_opaque, pass.static_opaque_begin, pass.static_opaque_end);
+        draw_dyn_range(pass.dyn_opaque_begin, pass.dyn_opaque_end);
+    }
+
+    // Phase 1: Cutout (alpha test).
+    bool any_cutout = false;
+    for (const auto& pass : impl_->passes) {
+        if (pass.static_cutout_begin < pass.static_cutout_end || pass.dyn_cutout_begin < pass.dyn_cutout_end) {
+            any_cutout = true;
+            break;
+        }
+    }
+    if (any_cutout) {
+        C3D_FrameSplit(0);
+        for (const auto& pass : impl_->passes) {
+            if (pass.static_cutout_begin >= pass.static_cutout_end &&
+                pass.dyn_cutout_begin >= pass.dyn_cutout_end) {
+                continue;
+            }
+            C3D_SetViewport(pass.px, pass.py, pass.pw, pass.ph);
+            if (pass.scissor) {
+                C3D_SetScissor(GPU_SCISSOR_NORMAL, pass.px, pass.py, pass.px + pass.pw, pass.py + pass.ph);
+            } else {
+                C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+            }
+            draw_static_list(impl_->static_draws_cutout, pass.static_cutout_begin, pass.static_cutout_end);
+            draw_dyn_range(pass.dyn_cutout_begin, pass.dyn_cutout_end);
         }
     }
 
-    // Restore full top-screen viewport, disable scissor/alpha-test, and restore
-    // citro2d's expected standard alpha-blending state before C2D_Prepare().
+    // Phase 2: Blended 3D (.SHD / .PAN).
+    bool any_blend = false;
+    for (const auto& pass : impl_->passes) {
+        if (pass.static_blend_begin < pass.static_blend_end ||
+            pass.dyn_blend_begin < pass.dyn_blend_end) {
+            any_blend = true;
+            break;
+        }
+    }
+    if (any_blend) {
+        C3D_FrameSplit(0);
+        for (const auto& pass : impl_->passes) {
+            if (pass.static_blend_begin >= pass.static_blend_end &&
+                pass.dyn_blend_begin >= pass.dyn_blend_end) {
+                continue;
+            }
+            C3D_SetViewport(pass.px, pass.py, pass.pw, pass.ph);
+            if (pass.scissor) {
+                C3D_SetScissor(GPU_SCISSOR_NORMAL, pass.px, pass.py, pass.px + pass.pw, pass.py + pass.ph);
+            } else {
+                C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+            }
+            draw_static_list(impl_->static_draws_blend, pass.static_blend_begin, pass.static_blend_end);
+            draw_dyn_range(pass.dyn_blend_begin, pass.dyn_blend_end);
+        }
+    }
+
+    // Phase 3: Native PICA200 HUD + 60 FPS feathered wipe + rounded screen corners.
+    if (impl_->has_hud_pass && !impl_->hud_batches.empty()) {
+        C3D_FrameSplit(0);
+        C3D_SetViewport(impl_->hud_vp_px, impl_->hud_vp_py, impl_->hud_vp_pw, impl_->hud_vp_ph);
+        C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+        bind_buf(0);
+        bind_cull(GPU_CULL_NONE);
+        bind_zb(0);
+        bind_mvp(-1);
+        C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+        C3D_AlphaTest(false, GPU_ALWAYS, 0);
+        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_SRC_ALPHA, GPU_ZERO, GPU_ONE);
+
+        int cur_tex_mode = -1; // 0 = untextured, 1 = textured
+        C3D_Tex* cur_tex = nullptr;
+        for (const auto& hb : impl_->hud_batches) {
+            if (hb.count == 0) continue;
+            const int want_mode = hb.tex ? 1 : 0;
+            if (cur_tex_mode != want_mode) {
+                C3D_TexEnv* env = C3D_GetTexEnv(0);
+                C3D_TexEnvInit(env);
+                if (want_mode == 1) {
+                    C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+                    C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
+                } else {
+                    C3D_TexEnvSrc(env, C3D_Both, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+                    C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+                }
+                cur_tex_mode = want_mode;
+            }
+            if (hb.tex && cur_tex != hb.tex) {
+                C3D_TexBind(0, hb.tex);
+                cur_tex = hb.tex;
+            }
+            C3D_DrawArrays(GPU_TRIANGLES, static_cast<int>(hb.first), static_cast<int>(hb.count));
+        }
+    }
+
+    // Restore clean state before citro2d or frame end.
+    C3D_TexBind(0, nullptr);
     C3D_SetViewport(0, 0, 240, 400);
     C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+    C3D_CullFace(GPU_CULL_NONE);
+    C3D_DepthTest(true, GPU_ALWAYS, GPU_WRITE_ALL);
     C3D_AlphaTest(false, GPU_ALWAYS, 0);
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA,
                    GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
+    impl_->last_drawn_vbo_idx = impl_->vbo_idx;
+    impl_->last_drawn_batches = impl_->dyn_batches;
     impl_->vbo_idx ^= 1;
 }
 
@@ -1454,10 +3625,33 @@ const PicaRaceStats& CtrRaceRendererPica::last_stats() const noexcept {
     return impl_->stats;
 }
 
-inline void wait_gpu_idle() noexcept {
-    // Wait for any queued PICA200/GX commands to finish before freeing textures or VBOs.
-    if (C3D_FrameBegin(0)) {
-        C3D_FrameEnd(0);
+void CtrRaceRendererPica::log_last_batches() const {
+    if (!impl_) return;
+    const auto& src = impl_->last_drawn_batches;
+    log_printf("GPU_HANG",
+               "Hung frame dyn_batches=%lu static_opaque=%lu static_cutout=%lu hud=%lu pages=%lu(vram=%lu):",
+               static_cast<unsigned long>(src.size()),
+               static_cast<unsigned long>(impl_->static_draws_opaque.size()),
+               static_cast<unsigned long>(impl_->static_draws_cutout.size()),
+               static_cast<unsigned long>(impl_->hud_batches.size()),
+               static_cast<unsigned long>(impl_->pages.size()),
+               static_cast<unsigned long>(impl_->vram_page_count));
+    const PicaVert* vbo = impl_->dyn_vbo[impl_->last_drawn_vbo_idx];
+    const std::size_t limit = std::min<std::size_t>(src.size(), 16u);
+    for (std::size_t i = 0; i < limit; ++i) {
+        const auto& b = src[i];
+        if (!vbo || b.count == 0 ||
+            static_cast<std::size_t>(b.first) + static_cast<std::size_t>(b.count) > kMaxDynVerts) {
+            log_printf("GPU_HANG", "  b[%lu] st=%u pg=%ld first=%lu cnt=%lu",
+                       static_cast<unsigned long>(i), static_cast<unsigned>(b.state),
+                       static_cast<long>(b.page_id), static_cast<unsigned long>(b.first),
+                       static_cast<unsigned long>(b.count));
+            continue;
+        }
+        log_printf("GPU_HANG", "  b[%lu] st=%u pg=%ld first=%lu cnt=%lu",
+                   static_cast<unsigned long>(i), static_cast<unsigned>(b.state),
+                   static_cast<long>(b.page_id), static_cast<unsigned long>(b.first),
+                   static_cast<unsigned long>(b.count));
     }
 }
 

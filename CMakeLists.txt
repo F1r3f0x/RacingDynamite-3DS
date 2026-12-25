@@ -36,6 +36,7 @@ if(NINTENDO_3DS)
         upstream/port/enhanced/src/enhanced_clock.cpp
         upstream/port/enhanced/src/interpolation.cpp
         upstream/port/enhanced/src/lut_blend.cpp
+        upstream/port/enhanced/src/track_seam_stitcher.cpp
     )
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(VORBISIDEC REQUIRED IMPORTED_TARGET vorbisidec)

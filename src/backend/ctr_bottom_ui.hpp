@@ -80,6 +80,8 @@ class CtrBottomUi {
                                  bool in_race);
     void update_telemetry(const BottomUiTelemetry& t, rd::u64 now_ms);
     void mark_dirty() noexcept;
+    bool needs_redraw() const noexcept;
+    void consume_redraw() noexcept;
     void draw() const;
 
   private:

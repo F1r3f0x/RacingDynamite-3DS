@@ -2,15 +2,23 @@
 
 #include "backend/ctr_log.hpp"
 
+#include <rd/enhanced/lut_blend.hpp>
+
 #include <3ds.h>
 #include <citro2d.h>
 #include <citro3d.h>
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <vector>
+
+extern "C" {
+// Offset 0 of citro3d's C3D_Context is gxCmdQueue_s (verified from libcitro3d renderqueue.o).
+extern gxCmdQueue_s __C3D_Context;
+}
 
 namespace rd::ctr {
 namespace {
@@ -27,11 +35,12 @@ inline uint16_t pack_rgb565(rd::hal::RgbColor c) noexcept {
                                  (uint16_t(c.b) >> 3));
 }
 
-inline uint16_t pack_rgba5551(rd::hal::RgbColor c, bool opaque) noexcept {
-    return static_cast<uint16_t>(((uint16_t(c.r) >> 3) << 11) |
-                                 ((uint16_t(c.g) >> 3) << 6) |
-                                 ((uint16_t(c.b) >> 3) << 1) |
-                                 (opaque ? 1u : 0u));
+inline uint32_t pack_rgba8_blend(const rd::enhanced::LutBlendEntry& e) noexcept {
+    const auto to8 = [](float v) -> uint32_t {
+        const int q = static_cast<int>(std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f));
+        return static_cast<uint32_t>(std::clamp(q, 0, 255));
+    };
+    return (to8(e.add_r) << 24) | (to8(e.add_g) << 16) | (to8(e.add_b) << 8) | to8(e.mul);
 }
 
 constexpr std::array<rd::u8, 64> kMortonLut = {
@@ -65,23 +74,27 @@ struct CtrVideoC3d::Impl {
     uint16_t* staging[2] = {nullptr, nullptr};
     int buf_idx = 0;
 
-    // Double-buffered linear RGBA5551 HUD overlay (CPU 8x8 Morton-swizzled, zero GX_DisplayTransfer).
-    C3D_Tex hud_tex[2]{};
+    // Single-buffered linear RGBA8 HUD overlay (updated only after C3D_FrameBegin when
+    // PICA200 is 100% idle; encodes .PAN (add_rgb, mul) for authentic glass highlights & wipe).
+    C3D_Tex hud_tex{};
     bool hud_tex_valid = false;
     Tex3DS_SubTexture hud_subtex{};
-    int hud_buf_idx = 0;
-    int hud_front_idx = 0;
     rd::u32 hud_w = 0;
     rd::u32 hud_h = 0;
     uint16_t hud_tex_w = 0;
     uint16_t hud_tex_h = 0;
     bool hud_has_data = false;
     std::array<rd::hal::RgbColor, 256> hud_last_palette{};
-    std::array<uint16_t, 256> hud_pal5551{};
+    std::array<rd::enhanced::LutBlendEntry, 256> hud_pan_blend{};
+    std::array<uint32_t, 256> hud_pal8888{};
+    const rd::u8* hud_last_lut_ptr = nullptr;
     bool hud_palette_valid = false;
+    std::vector<uint8_t> hud_tile_nonempty;
     double pending_hud_conv_ms = 0.0;
+    ::u64 last_present_end_tick = 0;
 
     bool suppress_present = false;
+    bool gpu_hung = false;
 
     std::array<rd::hal::RgbColor, 256> last_palette{};
     std::array<uint16_t, 256> pal565{};
@@ -100,28 +113,30 @@ struct CtrVideoC3d::Impl {
 
     void release_hud_surface_unlocked() {
         if (hud_tex_valid) {
-            for (int i = 0; i < 2; ++i) {
-                C3D_TexDelete(&hud_tex[i]);
-            }
+            C3D_TexDelete(&hud_tex);
             hud_tex_valid = false;
         }
         hud_palette_valid = false;
+        hud_last_lut_ptr = nullptr;
+        hud_tile_nonempty.clear();
         hud_w = 0;
         hud_h = 0;
         hud_tex_w = 0;
         hud_tex_h = 0;
-        hud_buf_idx = 0;
-        hud_front_idx = 0;
         hud_has_data = false;
     }
 
     void release_hud_surface() {
-        if (hud_tex_valid) wait_gpu_idle();
+        if (hud_tex_valid) {
+            C3D_TexBind(0, nullptr);
+            wait_gpu_idle();
+        }
         release_hud_surface_unlocked();
     }
 
     void release_surface() {
         if (hud_tex_valid || tex_valid || staging[0] || staging[1]) {
+            C3D_TexBind(0, nullptr);
             wait_gpu_idle();
         }
         release_hud_surface_unlocked();
@@ -147,8 +162,7 @@ struct CtrVideoC3d::Impl {
         const GPU_TEXTURE_FILTER_PARAM f = linear_filter ? GPU_LINEAR : GPU_NEAREST;
         if (tex_valid) C3D_TexSetFilter(&tex, f, f);
         if (hud_tex_valid) {
-            C3D_TexSetFilter(&hud_tex[0], f, f);
-            C3D_TexSetFilter(&hud_tex[1], f, f);
+            C3D_TexSetFilter(&hud_tex, f, f);
         }
     }
 
@@ -158,21 +172,19 @@ struct CtrVideoC3d::Impl {
         const uint16_t tw = next_pow2(w);
         const uint16_t th = next_pow2(h);
         const GPU_TEXTURE_FILTER_PARAM f = linear_filter ? GPU_LINEAR : GPU_NEAREST;
-        for (int i = 0; i < 2; ++i) {
-            if (!C3D_TexInit(&hud_tex[i], tw, th, GPU_RGBA5551)) {
-                log_printf("VIDEO", "ERROR: hud_tex[%d] C3D_TexInit(%ux%u) failed (lin_free=%lu KiB)",
-                           i, static_cast<unsigned>(tw), static_cast<unsigned>(th),
-                           static_cast<unsigned long>(linearSpaceFree() / 1024u));
-                if (i == 1) C3D_TexDelete(&hud_tex[0]);
-                return false;
-            }
-            C3D_TexSetWrap(&hud_tex[i], GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
-            C3D_TexSetFilter(&hud_tex[i], f, f);
-            std::memset(hud_tex[i].data, 0, std::size_t(tw) * std::size_t(th) * sizeof(uint16_t));
-            GSPGPU_FlushDataCache(hud_tex[i].data,
-                                  static_cast<::u32>(std::size_t(tw) * std::size_t(th) * sizeof(uint16_t)));
+        if (!C3D_TexInit(&hud_tex, tw, th, GPU_RGBA8)) {
+            log_printf("VIDEO", "ERROR: hud_tex C3D_TexInit(%ux%u RGBA8) failed (lin_free=%lu KiB)",
+                       static_cast<unsigned>(tw), static_cast<unsigned>(th),
+                       static_cast<unsigned long>(linearSpaceFree() / 1024u));
+            return false;
         }
-        log_printf("VIDEO", "hud_surface %lux%lu (tex %ux%u RGBA5551 x2, lin_free=%lu KiB)",
+        C3D_TexSetWrap(&hud_tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+        C3D_TexSetFilter(&hud_tex, f, f);
+        const std::size_t texels = std::size_t(tw) * std::size_t(th);
+        uint32_t* dst32 = static_cast<uint32_t*>(hud_tex.data);
+        std::fill_n(dst32, texels, uint32_t{0x000000FFu}); // Transparent (add=0, mul=1.0)
+        GSPGPU_FlushDataCache(hud_tex.data, static_cast<::u32>(texels * sizeof(uint32_t)));
+        log_printf("VIDEO", "hud_surface %lux%lu (tex %ux%u RGBA8, lin_free=%lu KiB)",
                    static_cast<unsigned long>(w), static_cast<unsigned long>(h),
                    static_cast<unsigned>(tw), static_cast<unsigned>(th),
                    static_cast<unsigned long>(linearSpaceFree() / 1024u));
@@ -181,8 +193,9 @@ struct CtrVideoC3d::Impl {
         hud_h = h;
         hud_tex_w = tw;
         hud_tex_h = th;
-        hud_buf_idx = 0;
-        hud_front_idx = 0;
+        const std::size_t tiles_x_act = (std::size_t(w) + 7u) >> 3;
+        const std::size_t tiles_y_act = (std::size_t(h) + 7u) >> 3;
+        hud_tile_nonempty.assign(tiles_x_act * tiles_y_act, uint8_t{1});
         hud_subtex.width = static_cast<::u16>(w);
         hud_subtex.height = static_cast<::u16>(h);
         hud_subtex.left = 0.0f;
@@ -282,7 +295,8 @@ void CtrVideoC3d::clear_hud_overlay() noexcept {
     impl_->hud_has_data = false;
 }
 
-void CtrVideoC3d::update_hud_overlay(const rd::hal::FrameView& frame) {
+void CtrVideoC3d::update_hud_overlay(const rd::hal::FrameView& frame,
+                                     std::span<const rd::u8> panel_lookup) {
     if (!impl_->initialized || !frame.palette || frame.width == 0 || frame.height == 0) return;
     if (frame.pitch_bytes < frame.width ||
         frame.pixels.size() < std::size_t(frame.pitch_bytes) * frame.height) {
@@ -292,19 +306,34 @@ void CtrVideoC3d::update_hud_overlay(const rd::hal::FrameView& frame) {
 
     const ::u64 t0 = svcGetSystemTick();
 
-    if (!impl_->hud_palette_valid ||
+    const rd::u8* lut_ptr = (panel_lookup.size() >= 65536) ? panel_lookup.data() : nullptr;
+    if (!impl_->hud_palette_valid || impl_->hud_last_lut_ptr != lut_ptr ||
         std::memcmp(impl_->hud_last_palette.data(), frame.palette->data(),
                     sizeof(impl_->hud_last_palette)) != 0) {
         impl_->hud_last_palette = *frame.palette;
-        impl_->hud_pal5551[0] = 0x0000u; // Transparent key (index 0)
-        for (std::size_t i = 1; i < 256; ++i) {
-            impl_->hud_pal5551[i] = pack_rgba5551(impl_->hud_last_palette[i], true);
+        impl_->hud_last_lut_ptr = lut_ptr;
+        if (lut_ptr) {
+            rd::enhanced::fit_lut_blend_table(panel_lookup, impl_->hud_last_palette,
+                                              impl_->hud_pan_blend);
+            impl_->hud_pan_blend[0] = {0.0f, 0.0f, 0.0f, 1.0f};
+            for (std::size_t i = 0; i < 256; ++i) {
+                impl_->hud_pal8888[i] = pack_rgba8_blend(impl_->hud_pan_blend[i]);
+            }
+        } else {
+            impl_->hud_pal8888[0] = 0x000000FFu;
+            for (std::size_t i = 1; i < 256; ++i) {
+                const auto c = impl_->hud_last_palette[i];
+                impl_->hud_pal8888[i] =
+                    (uint32_t(c.r) << 24) | (uint32_t(c.g) << 16) | (uint32_t(c.b) << 8);
+            }
         }
         impl_->hud_palette_valid = true;
+        std::fill(impl_->hud_tile_nonempty.begin(), impl_->hud_tile_nonempty.end(), uint8_t{1});
     }
 
-    const uint16_t* pal = impl_->hud_pal5551.data();
-    uint16_t* dst = static_cast<uint16_t*>(impl_->hud_tex[impl_->hud_buf_idx].data);
+    const uint32_t* pal = impl_->hud_pal8888.data();
+    const uint32_t clear_px = pal[0];
+    uint32_t* dst = static_cast<uint32_t*>(impl_->hud_tex.data);
     const rd::u8* src_base = frame.pixels.data();
     const rd::u32 w = impl_->hud_w;
     const rd::u32 h = impl_->hud_h;
@@ -312,15 +341,37 @@ void CtrVideoC3d::update_hud_overlay(const rd::hal::FrameView& frame) {
     const std::size_t tiles_x_tex = std::size_t(impl_->hud_tex_w) >> 3;
     const std::size_t tiles_x_act = (std::size_t(w) + 7u) >> 3;
     const std::size_t tiles_y_act = (std::size_t(h) + 7u) >> 3;
+    uint8_t* tile_flags = impl_->hud_tile_nonempty.data();
 
-    // Direct CPU 8x8 Morton swizzle into linear RGBA5551 texture (zero GX_DisplayTransfer).
+    std::size_t dirty_ty_min = tiles_y_act;
+    std::size_t dirty_ty_max = 0;
+
+    // Direct CPU 8x8 Morton swizzle into linear RGBA8 texture with fast empty-tile skip.
     if ((w & 7u) == 0 && (h & 7u) == 0) {
         for (std::size_t ty = 0; ty < tiles_y_act; ++ty) {
-            uint16_t* tile_row = dst + ty * tiles_x_tex * 64u;
+            uint32_t* tile_row = dst + ty * tiles_x_tex * 64u;
             const std::size_t sy_base = ty * 8u;
+            uint8_t* flag_row = tile_flags + ty * tiles_x_act;
+            bool row_dirty = false;
             for (std::size_t tx = 0; tx < tiles_x_act; ++tx) {
-                uint16_t* tile = tile_row + tx * 64u;
                 const std::size_t sx_base = tx * 8u;
+                uint32_t any = 0;
+                for (std::size_t ly = 0; ly < 8u; ++ly) {
+                    const rd::u8* srow = src_base + (sy_base + ly) * pitch + sx_base;
+                    uint32_t w0 = 0, w1 = 0;
+                    std::memcpy(&w0, srow, 4);
+                    std::memcpy(&w1, srow + 4, 4);
+                    any |= w0 | w1;
+                }
+                uint32_t* tile = tile_row + tx * 64u;
+                if (any == 0) {
+                    if (flag_row[tx] != 0) {
+                        std::fill_n(tile, 64u, clear_px);
+                        flag_row[tx] = 0;
+                        row_dirty = true;
+                    }
+                    continue;
+                }
                 for (std::size_t ly = 0; ly < 8u; ++ly) {
                     const rd::u8* srow = src_base + (sy_base + ly) * pitch + sx_base;
                     const rd::u8* mrow = kMortonLut.data() + ly * 8u;
@@ -328,14 +379,20 @@ void CtrVideoC3d::update_hud_overlay(const rd::hal::FrameView& frame) {
                         tile[mrow[lx]] = pal[srow[lx]];
                     }
                 }
+                flag_row[tx] = 1;
+                row_dirty = true;
+            }
+            if (row_dirty) {
+                if (ty < dirty_ty_min) dirty_ty_min = ty;
+                dirty_ty_max = ty;
             }
         }
     } else {
         for (std::size_t ty = 0; ty < tiles_y_act; ++ty) {
-            uint16_t* tile_row = dst + ty * tiles_x_tex * 64u;
+            uint32_t* tile_row = dst + ty * tiles_x_tex * 64u;
             const std::size_t sy_base = ty * 8u;
             for (std::size_t tx = 0; tx < tiles_x_act; ++tx) {
-                uint16_t* tile = tile_row + tx * 64u;
+                uint32_t* tile = tile_row + tx * 64u;
                 const std::size_t sx_base = tx * 8u;
                 for (std::size_t ly = 0; ly < 8u; ++ly) {
                     const std::size_t sy = sy_base + ly;
@@ -344,69 +401,133 @@ void CtrVideoC3d::update_hud_overlay(const rd::hal::FrameView& frame) {
                         const std::size_t sx = sx_base + lx;
                         tile[mrow[lx]] = (sy < h && sx < w)
                                              ? pal[src_base[sy * pitch + sx]]
-                                             : uint16_t{0};
+                                             : clear_px;
                     }
                 }
             }
         }
+        dirty_ty_min = 0;
+        dirty_ty_max = tiles_y_act - 1u;
     }
 
-    const std::size_t bytes = tiles_y_act * tiles_x_tex * 64u * sizeof(uint16_t);
-    GSPGPU_FlushDataCache(dst, static_cast<::u32>(bytes));
+    if (dirty_ty_min <= dirty_ty_max) {
+        uint32_t* flush_ptr = dst + dirty_ty_min * tiles_x_tex * 64u;
+        const std::size_t flush_bytes =
+            (dirty_ty_max - dirty_ty_min + 1u) * tiles_x_tex * 64u * sizeof(uint32_t);
+        GSPGPU_FlushDataCache(flush_ptr, static_cast<::u32>(flush_bytes));
+    }
 
     const ::u64 t1 = svcGetSystemTick();
     impl_->pending_hud_conv_ms =
         static_cast<double>(t1 - t0) * 1000.0 / static_cast<double>(SYSCLOCK_ARM11);
-    impl_->hud_front_idx = impl_->hud_buf_idx;
-    impl_->hud_buf_idx ^= 1;
     impl_->hud_has_data = true;
 }
 
 void CtrVideoC3d::present_pica_race(const std::function<void()>& prepare_fn,
-                                    const std::function<void()>& draw_3d_fn, bool draw_hud) {
-    if (!impl_->initialized) return;
+                                    const std::function<void()>& draw_3d_fn, bool draw_hud,
+                                    bool redraw_bottom) {
+    if (!impl_->initialized || impl_->gpu_hung) return;
 
-    // Both CtrRaceRendererPica pages and HUD overlay are CPU 8x8 Morton-swizzled into
-    // linear textures: zero GX_DisplayTransfer calls and zero C3Di_SplitFrame calls.
+    const ::u64 t_wait0 = svcGetSystemTick();
+
+    const ::u64 wait_start = t_wait0;
+    constexpr ::u64 kHangTicks = 3ULL * static_cast<::u64>(SYSCLOCK_ARM11);
+    bool began = false;
+    while (true) {
+        if (C3D_FrameBegin(C3D_FRAME_NONBLOCK)) {
+            began = true;
+            break;
+        }
+        if ((svcGetSystemTick() - wait_start) >= kHangTicks) {
+            impl_->gpu_hung = true;
+            const gxCmdQueue_s& q = __C3D_Context;
+            log_printf("GPU_HANG",
+                       "PICA200 did not finish previous frame within 3000ms (presents=%llu) | "
+                       "gxq num=%u cur=%u last=%u cmdbuf=%.1f%%",
+                       static_cast<unsigned long long>(impl_->present_count),
+                       static_cast<unsigned>(q.numEntries),
+                       static_cast<unsigned>(q.curEntry),
+                       static_cast<unsigned>(q.lastEntry),
+                       static_cast<double>(C3D_GetCmdBufUsage()) * 100.0);
+            if (q.entries) {
+                const unsigned n = std::min<unsigned>(q.numEntries, 32u);
+                for (unsigned i = 0; i < n; ++i) {
+                    const auto& e = q.entries[i];
+                    log_printf("GPU_HANG",
+                               "  gx[%u] type=%u a0=0x%08lx a1=0x%08lx a2=0x%08lx",
+                               i, static_cast<unsigned>(e.type),
+                               static_cast<unsigned long>(e.args[0]),
+                               static_cast<unsigned long>(e.args[1]),
+                               static_cast<unsigned long>(e.args[2]));
+                }
+            }
+            break;
+        }
+        svcSleepThread(500'000LL);
+    }
+    if (!began) return;
+
+    const ::u64 t_wait1 = svcGetSystemTick();
+
+    // PICA200 is now 100% idle (gxCmdQueueWait/Stop/Clear completed in C3D_FrameBegin):
+    // run HUD/VBO/page swizzling and GSPGPU_FlushDataCache without any CPU/GPU overlap.
     if (prepare_fn) prepare_fn();
 
-    const ::u64 t0 = svcGetSystemTick();
-
-    C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+    const ::u64 t_draw0 = svcGetSystemTick();
 
     C2D_TargetClear(impl_->top_target, C2D_Color32(0, 0, 0, 255));
     C3D_FrameDrawOn(impl_->top_target);
 
     if (draw_3d_fn) draw_3d_fn();
 
-    // Switch back to citro2d for transparent HUD overlay and bottom-screen UI.
-    C2D_Prepare();
-    if (draw_hud && impl_->hud_tex_valid && impl_->hud_has_data && impl_->hud_w > 0 &&
-        impl_->hud_h > 0) {
-        C2D_SceneBegin(impl_->top_target);
-        C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
-        const float x = impl_->wide_aspect ? 0.0f : 40.0f;
-        const float dest_w = impl_->wide_aspect ? 400.0f : 320.0f;
-        const float dest_h = 240.0f;
-        const C2D_Image hud_img{&impl_->hud_tex[impl_->hud_front_idx], &impl_->hud_subtex};
-        C2D_DrawImageAt(hud_img, x, 0.0f, 0.5f, nullptr,
-                        dest_w / static_cast<float>(impl_->hud_w),
-                        dest_h / static_cast<float>(impl_->hud_h));
-        C2D_Flush();
-        C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_ALL);
-    }
+    // Switch back to citro2d only when drawing legacy HUD overlay or dirty bottom-screen UI.
+    const bool need_bottom = redraw_bottom && impl_->bottom_target && impl_->bottom_drawer;
+    const bool need_legacy_hud = draw_hud && impl_->hud_tex_valid && impl_->hud_has_data &&
+                                 impl_->hud_w > 0 && impl_->hud_h > 0;
+    if (need_legacy_hud || need_bottom) {
+        // Flush PICA200 FB/early-depth caches and split 3D shader draw into its own
+        // GX_ProcessCommandList before switching to citro2d's shader.
+        C3D_FrameSplit(0);
+        C2D_Prepare();
+        if (need_legacy_hud) {
+            C2D_SceneBegin(impl_->top_target);
+            C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+            C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_SRC_ALPHA, GPU_ZERO, GPU_ONE);
+            const float x = impl_->wide_aspect ? 0.0f : 40.0f;
+            const float dest_w = impl_->wide_aspect ? 400.0f : 320.0f;
+            const float dest_h = 240.0f;
+            const C2D_Image hud_img{&impl_->hud_tex, &impl_->hud_subtex};
+            C2D_DrawImageAt(hud_img, x, 0.0f, 0.5f, nullptr,
+                            dest_w / static_cast<float>(impl_->hud_w),
+                            dest_h / static_cast<float>(impl_->hud_h));
+            C2D_Flush();
+            C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA,
+                           GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
+            C3D_DepthTest(true, GPU_ALWAYS, GPU_WRITE_ALL);
+        }
 
-    if (impl_->bottom_target && impl_->bottom_drawer) {
-        C2D_TargetClear(impl_->bottom_target, C2D_Color32(16, 20, 28, 255));
-        C2D_SceneBegin(impl_->bottom_target);
-        impl_->bottom_drawer();
+        if (need_bottom) {
+            C2D_TargetClear(impl_->bottom_target, C2D_Color32(16, 20, 28, 255));
+            C2D_SceneBegin(impl_->bottom_target);
+            impl_->bottom_drawer();
+        }
     }
 
     C3D_FrameEnd(0);
 
-    const ::u64 t1 = svcGetSystemTick();
+    // Only VSync-throttle when the frame finished well under 1 VBlank (e.g. New 3DS or
+    // fast interpolated frames); never waste an extra 16.7 ms VBlank on Old 3DS ~25-30 ms frames.
+    const ::u64 now_tick = svcGetSystemTick();
+    constexpr ::u64 kFastFrameTicks = 14ULL * static_cast<::u64>(SYSCLOCK_ARM11) / 1000ULL;
+    if (impl_->last_present_end_tick != 0 &&
+        (now_tick - impl_->last_present_end_tick) < kFastFrameTicks) {
+        gspWaitForVBlank();
+    }
+    const ::u64 t_draw1 = svcGetSystemTick();
+    impl_->last_present_end_tick = t_draw1;
+    const ::u64 sync_ticks = (t_wait1 - t_wait0) + (t_draw1 - t_draw0);
     const double sync_ms =
-        static_cast<double>(t1 - t0) * 1000.0 / static_cast<double>(SYSCLOCK_ARM11);
+        static_cast<double>(sync_ticks) * 1000.0 / static_cast<double>(SYSCLOCK_ARM11);
     impl_->last_conv_ms = impl_->pending_hud_conv_ms;
     impl_->pending_hud_conv_ms = 0.0;
     impl_->last_sync_ms = sync_ms;
@@ -590,6 +711,7 @@ void CtrVideoC3d::toggle_filter() noexcept {
 
 bool CtrVideoC3d::is_wide() const noexcept { return impl_->wide_aspect; }
 bool CtrVideoC3d::is_linear() const noexcept { return impl_->linear_filter; }
+bool CtrVideoC3d::gpu_hung() const noexcept { return impl_->gpu_hung; }
 rd::u32 CtrVideoC3d::mode_width() const noexcept { return impl_->width; }
 rd::u32 CtrVideoC3d::mode_height() const noexcept { return impl_->height; }
 rd::u64 CtrVideoC3d::present_count() const noexcept { return impl_->present_count; }
@@ -636,8 +758,9 @@ bool CtrVideoC3d::save_top_framebuffer_ppm(const char* path) const {
     gspWaitForVBlank();
 
     ::u16 fb_w = 0, fb_h = 0;
-    const ::u8* fb = gfxGetFramebuffer(GFX_TOP, GFX_LEFT, &fb_w, &fb_h);
+    ::u8* fb = gfxGetFramebuffer(GFX_TOP, GFX_LEFT, &fb_w, &fb_h);
     if (!fb || fb_w != 240 || fb_h != 400) return false;
+    GSPGPU_InvalidateDataCache(fb, 240u * 400u * 3u);
 
     std::FILE* fp = std::fopen(path, "wb");
     if (!fp) return false;
@@ -662,6 +785,38 @@ bool CtrVideoC3d::save_top_framebuffer_ppm(const char* path) const {
         }
     }
     return std::fclose(fp) == 0;
+}
+
+bool CtrVideoC3d::capture_framebuffers_to_log(const char* tag) const {
+    if (!impl_->initialized || !log_net_connected()) return false;
+    const char* base = (tag && tag[0]) ? tag : "shot";
+
+    gspWaitForVBlank();
+
+    bool top_ok = false;
+    ::u16 tw = 0, th = 0;
+    ::u8* top_fb = gfxGetFramebuffer(GFX_TOP, GFX_LEFT, &tw, &th);
+    if (top_fb && tw == 240 && th == 400) {
+        constexpr ::u32 kTopBytes = 240u * 400u * 3u;
+        GSPGPU_InvalidateDataCache(top_fb, kTopBytes);
+        char top_tag[96];
+        std::snprintf(top_tag, sizeof(top_tag), "%s_top", base);
+        top_ok = log_send_frame(top_tag, tw, th, top_fb, kTopBytes);
+    }
+
+    if (top_ok) {
+        ::u16 bw = 0, bh = 0;
+        ::u8* bot_fb = gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, &bw, &bh);
+        if (bot_fb && bw == 240 && bh == 320) {
+            constexpr ::u32 kBotBytes = 240u * 320u * 3u;
+            GSPGPU_InvalidateDataCache(bot_fb, kBotBytes);
+            char bot_tag[96];
+            std::snprintf(bot_tag, sizeof(bot_tag), "%s_bottom", base);
+            log_send_frame(bot_tag, bw, bh, bot_fb, kBotBytes);
+        }
+    }
+
+    return top_ok;
 }
 
 bool CtrVideoC3d::last_frame_has_content() const noexcept {

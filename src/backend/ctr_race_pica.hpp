@@ -16,6 +16,17 @@ struct PicaRaceStats {
     rd::u32 triangles = 0;
     rd::u32 batches = 0;
     rd::u32 cached_pages = 0;
+    rd::u32 vram_pages = 0;
+    rd::u32 baked_verts = 0;
+    rd::u32 op_mask = 0;
+    rd::u32 state_mask = 0;
+    rd::u32 clipped_tris = 0;
+    rd::u32 nonfinite_verts = 0;
+    float min_w = 0.0f;
+    float max_abs_ndc = 0.0f;
+    float min_z_ndc = 0.0f;
+    float max_z_ndc = 0.0f;
+    float max_abs_uv = 0.0f;
     double cpu_build_ms = 0.0;
 };
 
@@ -31,17 +42,23 @@ class CtrRaceRendererPica {
     void shutdown();
     void release_track_textures();
 
-    // Build vertex batches & upload any newly-referenced 256x256 texture pages.
-    // Must be called OUTSIDE C3D_FrameBegin(...) so C3D_SyncDisplayTransfer runs
-    // synchronously without splitting the GPU command buffer.
-    bool prepare_frame(const rd::EngineContext& ctx, bool wide_aspect, bool linear_filter,
-                       const rd::enhanced::InterpolationState* interp, double alpha);
+    // Bake static track/car VBOs and pre-upload textures (including native HUD textures)
+    // to VRAM with FCRAM fallback. Must be called OUTSIDE C3D_FrameBegin(...).
+    bool ensure_track_ready(const rd::EngineContext& ctx, bool linear_filter);
 
-    // Draw the prepared 3D scene onto the currently bound top_target.
+    // Build dynamic vertex batches and per-object MVP draw list (plus native PICA200 HUD,
+    // circular wipe, and screen corners when draw_hud is true). Must be called after
+    // C3D_FrameBegin(...) when the PICA200 is idle.
+    bool prepare_frame(const rd::EngineContext& ctx, bool wide_aspect, bool linear_filter,
+                       const rd::enhanced::InterpolationState* interp, double alpha,
+                       bool draw_hud = true);
+
+    // Draw the prepared 3D scene (and native HUD pass if prepared) onto the bound top_target.
     // Caller must call C2D_Prepare() afterward before any C2D draws.
     void draw_prepared();
 
     const PicaRaceStats& last_stats() const noexcept;
+    void log_last_batches() const;
 
   private:
     struct Impl;

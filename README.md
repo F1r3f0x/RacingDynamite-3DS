@@ -27,7 +27,8 @@ cd RacingDynamite-3DS
 | `./dev build` | Cross-compile `build/3ds/RacingDynamite.3dsx` (`.elf` + `.smdh` + `.3dsx`) inside Podman |
 | `./dev build-core` | Cross-compile only `rd_core` into `build/3ds/upstream/port/librd_core.a` inside Podman |
 | `./dev emu` | Build `RacingDynamite.3dsx` and launch it in Azahar (`~/Applications/azahar.AppImage`, override via `AZAHAR_BIN`) |
-| `./dev send <3DS_IP> [--log]` | Build `RacingDynamite.3dsx` and send it over Wi-Fi via `3dslink` (`--log` streams live logs to the terminal and `build/3ds-device.log`) |
+| `./dev send <3DS_IP> [--log]` | Build `RacingDynamite.3dsx` and send it over Wi-Fi via `3dslink` (`--log` streams live logs to `build/3ds-device.log` and `SELECT+X` / `'s'+Enter` screenshots to `build/3ds-screenshots/`) |
+| `./dev logs` | Listen on TCP `17491` for live 3DS logs & screenshots without re-uploading (`build/3ds-device.log`, `build/3ds-screenshots/`) |
 | `./dev test-3ds` | Build `RacingDynamite.3dsx` and run the automated Azahar smoke/regression test (saves `build/test-3ds/{report.json,*.png}`) |
 | `./dev test-host` | Build `upstream/port` natively with `-DRD_SOFT_EXT80=ON -DRD_FORCE_PORTABLE_U128=1` and run asset-free CTest suites |
 | `./dev prepare-assets <SRC> [--azahar \| --out DIR]` | Extract and validate retail Ignition `data/` and `music/` from a GOG install, `game.gog`/ISO, or `data/` folder |
