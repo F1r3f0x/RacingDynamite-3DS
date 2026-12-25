@@ -29,12 +29,14 @@ RacingDynamite-3DS/
 └── src/
     ├── md/                         # Module intent per https://srcmd.org/ (entry: src/md/README.md)
     ├── backend/                    # 3DS HAL backend (mirrors upstream/port/backends/sdl3)
-    │   ├── ctr_backend.hpp/.cpp    # IClock, IVideoOutput, IInputSource, IAudioOutput
-    │   ├── ctr_vfs.hpp/.cpp        # IFileSystem (SDMC FAT32, '\' -> '/', save files)
-    │   ├── ctr_cd_audio.hpp/.cpp   # ICdAudio (OGG/WAV streaming via libvorbisidec)
-    │   ├── ctr_video_c3d.hpp/.cpp  # Top-screen citro3d indexed-to-RGBA presenter
-    │   └── ctr_profile.hpp/.cpp    # IGN_WIN.BTZ + GHOSTS/*.GST save/load
+    │   ├── ctr_audio.hpp/.cpp      # IAudioOutput (ndsp 4-buffer linearAlloc ring)
+    │   ├── ctr_backend.hpp/.cpp    # IClock, IInputSource, CtrUiHints
+    │   ├── ctr_cd_audio.hpp/.cpp   # ICdAudio (OGG/WAV streaming via libvorbisidec/Tremor)
+    │   ├── ctr_profile.hpp/.cpp    # IGN_WIN.BTZ + GHOSTS/*.GST atomic save/load
+    │   ├── ctr_vfs.hpp/.cpp        # IFileSystem (SDMC FAT32, '\' -> '/', texture cache)
+    │   └── ctr_video_c3d.hpp/.cpp  # Top-screen citro3d indexed-to-RGB565 presenter
     └── app/                        # 3DS entry point (mirrors upstream/port/apps/racing_dynamite)
+        ├── autotest.hpp/.cpp       # Automated Azahar/3DS smoke & regression harness
         └── main.cpp                # Startup checks, heap EngineContext, main loop, aptMainLoop()
 ```
 
@@ -47,8 +49,8 @@ RacingDynamite-3DS/
 | **`hal::IClock`** | `SDL_GetPerformanceCounter()` + `RdGameClock` | `svcGetSystemTick()` (`SYSCLOCK_ARM11` = 268.11 MHz) wrapped with `RdGameClock`. |
 | **`hal::IVideoOutput`** | `SDL_Renderer` uploading `320×200` / `640×480` indexed + `Palette256` | **`citro3d` (PICA200)** on top screen (`400×240`): convert 8-bit indexed frame + `Palette256` into a double-buffered linear `RGBA5551`/`RGB565` texture (`512×256` / `1024×512`), transfer via `C3D_SyncDisplayTransfer` / `GX_DisplayTransfer`, draw one aspect-preserving quad. |
 | **`hal::IInputSource`** | `SDL_Gamepad` + keyboard + `GamepadUiHints` | `hidScanInput()` + `hidCircleRead()` mirroring `GamepadUiHints` (`confirm_prompt`, `results_advance`, `confirm_yes_scan`). |
-| **`hal::IAudioOutput`** | `SDL_AudioStream` pulled in `fill_audio(engine)` | **`ndsp`** ring of 3–4 `linearAlloc` `ndspWaveBuf` stereo S16 buffers (`DSP_FlushDataCache` before `ndspChnWaveBufAdd`), `22050 Hz` or `44100 Hz` queried via `sample_rate()`. Falls back silently (`audio_device_failed = true`) when `sdmc:/3ds/dspfirm.cdc` is missing. |
-| **`hal::ICdAudio`** | `TocCdAudio` (`libsndfile` + `nlohmann_json`) | **`CtrCdAudio`**: streams `track02..08.ogg` (integer-only `libvorbisidec`/Tremor) or `.wav` from `sdmc:/3ds/RacingDynamite/music/`, synthesizing the CD TOC automatically. |
+| **`hal::IAudioOutput`** | `SDL_AudioStream` pulled in `fill_audio(engine)` | **`ndsp` Channel `0` (SFX)**: `linearAlloc` `ndspWaveBuf` stereo S16 ring (`4 × 2048` @ `44100 Hz` on New 3DS; `6 × 1024` @ `22050 Hz` on Old 3DS), `DSP_FlushDataCache` before `ndspChnWaveBufAdd`. Falls back silently (`audio_device_failed = true`) when `sdmc:/3ds/dspfirm.cdc` is missing. |
+| **`hal::ICdAudio`** | `TocCdAudio` (`libsndfile` + `nlohmann_json`) | **`CtrCdAudio` (`ndsp` Channel `1` + Core 1 thread)**: streams `track02..08.ogg` (integer-only `libvorbisidec`/Tremor) or `.wav` at native `44100 Hz` directly into a `4 × 4096`-frame hardware ring on Core 1 (`APT_SetAppCpuTimeLimit(30)` + `ndspSetCallback`), letting the DSP resample and mix with SFX at zero Core 0 CPU cost. Synthesizes the CD TOC automatically and falls back to software `mix_into()` when `ndsp` is unavailable. |
 | **`hal::IFileSystem`** | `PosixCaseInsensitiveVfs` | **`CtrVfs`**: SDMC FAT32 (case-insensitive), normalizes `\` -> `/`, reads from `sdmc:/3ds/RacingDynamite/data/`, writes user data to `sdmc:/3ds/RacingDynamite/profile/`. Small directory cache reduces repeated SD `stat()` calls. |
 | **`hal::INetworkTransport`** | `TcpTransport` | **`hal::NullNetworkTransport`** initially (already in `rd_core`). Optional `soc:` TCP backend later for Wi-Fi LAN play compatible with Linux. |
 

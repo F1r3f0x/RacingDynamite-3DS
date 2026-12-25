@@ -51,16 +51,16 @@ Target directory layout:
 
 ```text
 sdmc:/3ds/RacingDynamite/
-├── RacingDynamite.3dsx   # Built in Phase 1
+├── RacingDynamite.3dsx   # 3DS homebrew binary
 ├── data/                 # Retail Ignition data files (same as Linux build/port-assets/data/)
 ├── music/                # Optional track02.ogg .. track08.ogg (or .wav)
 └── profile/              # IGN_WIN.BTZ + GHOSTS/*.GST (binary compatible with Linux/Windows)
 ```
 
-- **Audio**: Requires `sdmc:/3ds/dspfirm.cdc` for `ndsp` sound output; the app falls back to silent mode if absent.
+- **Audio**: Requires `sdmc:/3ds/dspfirm.cdc` (dumped from real 3DS hardware via Rosalina/DSP1) for `ndsp` SFX and music playback on both real hardware and Azahar; the app falls back to silent mode automatically if absent.
 - **Testing targets**: Both real 3DS hardware (SD card or Homebrew Launcher network loader via `3dslink`) and Linux emulators (**Azahar** / **Citra**).
 
-## Planned Controls
+## Controls
 
 Default profile uses Ignition's analog **Joystick Mode 1** so menus, triggers, and driving work out of the box:
 

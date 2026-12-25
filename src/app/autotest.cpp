@@ -3,6 +3,7 @@
 #include <3ds.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
@@ -129,10 +130,15 @@ void CtrAutoTest::before_tick(const rd::EngineContext& ctx, CtrInput& input) {
     input.set_scripted_input(true, held, down, 0, 0);
 }
 
-void CtrAutoTest::after_tick(const rd::EngineContext& ctx, const CtrVideoC3d& video,
+void CtrAutoTest::after_tick(rd::Engine& engine, const CtrVideoC3d& video, const CtrAudio& audio,
+                             CtrCdAudio& cd_audio, CtrProfile& profile,
                              double tick_ms, double sim_ms, double rnd_ms, double gpu_ms,
-                             rd::u64 linear_free_kib) {
+                             double aud_ms, rd::u64 linear_free_kib) {
     if (!active_ || finished_) return;
+    const auto& ctx = engine.context();
+
+    const bool presented = (video.present_count() > prev_presents_);
+    prev_presents_ = video.present_count();
 
     ++total_ticks_;
     ++stage_ticks_;
@@ -146,7 +152,7 @@ void CtrAutoTest::after_tick(const rd::EngineContext& ctx, const CtrVideoC3d& vi
 
     if (total_ticks_ >= max_ticks_) {
         error_ = std::string("Autotest timed out in stage ") + stage_name();
-        write_report(ctx, video, false);
+        write_report(ctx, video, audio, cd_audio, profile, false);
         finished_ = true;
         return;
     }
@@ -263,27 +269,33 @@ void CtrAutoTest::after_tick(const rd::EngineContext& ctx, const CtrVideoC3d& vi
         case Stage::race_drive:
             if (ctx.game.in_race != 0) {
                 race_reached_ = true;
-                ++race_ticks_;
-                race_sum_tick_ms_ += tick_ms;
-                race_max_tick_ms_ = std::max(race_max_tick_ms_, tick_ms);
-                race_sum_sim_ms_ += sim_ms;
-                race_sum_rnd_ms_ += rnd_ms;
-                race_sum_gpu_ms_ += gpu_ms;
                 if (!ctx.world.physics.empty()) {
                     const double spd = std::abs(ctx.world.physics[0].speed);
                     peak_speed_ = std::max(peak_speed_, spd);
-                    if (spd > 5.0) ++rolling_ticks_;
                 }
-                const bool ready = (rolling_ticks_ >= 10 && race_ticks_ >= target_race_ticks_) ||
-                                   (race_ticks_ >= std::max(target_race_ticks_ * 2, 400));
-                if (ready) {
-                    if (!race_captured_) {
-                        capture_frame(video, "04_race.ppm");
-                        race_captured_ = true;
+                if (presented) {
+                    ++race_ticks_;
+                    race_sum_tick_ms_ += tick_ms;
+                    race_max_tick_ms_ = std::max(race_max_tick_ms_, tick_ms);
+                    race_sum_sim_ms_ += sim_ms;
+                    race_sum_rnd_ms_ += rnd_ms;
+                    race_sum_gpu_ms_ += gpu_ms;
+                    race_sum_aud_ms_ += aud_ms;
+                    race_max_aud_ms_ = std::max(race_max_aud_ms_, aud_ms);
+                    if (!ctx.world.physics.empty() && std::abs(ctx.world.physics[0].speed) > 5.0) {
+                        ++rolling_ticks_;
                     }
-                    queue_tap(KEY_START);
-                    stage_ = Stage::pause;
-                    stage_ticks_ = 0;
+                    const bool ready = (rolling_ticks_ >= 10 && race_ticks_ >= target_race_ticks_) ||
+                                       (race_ticks_ >= std::max(target_race_ticks_ * 2, 400));
+                    if (ready) {
+                        if (!race_captured_) {
+                            capture_frame(video, "04_race.ppm");
+                            race_captured_ = true;
+                        }
+                        queue_tap(KEY_START);
+                        stage_ = Stage::pause;
+                        stage_ticks_ = 0;
+                    }
                 }
             }
             break;
@@ -293,8 +305,28 @@ void CtrAutoTest::after_tick(const rd::EngineContext& ctx, const CtrVideoC3d& vi
                 pause_reached_ = true;
                 if (stage_ticks_ >= 5) {
                     capture_frame(video, "05_pause.ppm");
+                    if (profile.save_count() == 0) {
+                        profile.store(engine);
+                    }
+                    profile_saved_ = profile.verify_saved_settings();
+                    if (!audio.available() && cd_audio.audio_track_count() > 0 &&
+                        cd_audio.mixed_music_frames() == 0) {
+                        rd::hal::CdTrackInfo info{};
+                        if (cd_audio.query_track(2, info)) {
+                            const rd::i32 last = info.start_frame + info.length_frames - 1;
+                            const rd::i32 start = std::min(info.start_frame + 150, last);
+                            if (cd_audio.play_range(start, last)) {
+                                std::array<rd::i16, 4096> scratch{};
+                                for (int i = 0; i < 4; ++i) {
+                                    scratch.fill(0);
+                                    cd_audio.mix_into(scratch, audio.sample_rate());
+                                }
+                                cd_audio.stop();
+                            }
+                        }
+                    }
                     stage_ = Stage::done;
-                    write_report(ctx, video, true);
+                    write_report(ctx, video, audio, cd_audio, profile, true);
                     finished_ = true;
                 }
             } else if (stage_ticks_ >= 15 && stage_ticks_ % 15 == 0) {
@@ -309,14 +341,17 @@ void CtrAutoTest::after_tick(const rd::EngineContext& ctx, const CtrVideoC3d& vi
 }
 
 void CtrAutoTest::write_failure(const rd::EngineContext& ctx, const CtrVideoC3d& video,
-                                const std::string& reason) {
+                                const CtrAudio& audio, const CtrCdAudio& cd_audio,
+                                const CtrProfile& profile, const std::string& reason) {
     if (!active_ || finished_) return;
     error_ = reason;
-    write_report(ctx, video, false);
+    write_report(ctx, video, audio, cd_audio, profile, false);
     finished_ = true;
 }
 
-void CtrAutoTest::write_report(const rd::EngineContext& ctx, const CtrVideoC3d& video, bool passed) {
+void CtrAutoTest::write_report(const rd::EngineContext& ctx, const CtrVideoC3d& video,
+                               const CtrAudio& audio, const CtrCdAudio& cd_audio,
+                               const CtrProfile& profile, bool passed) {
     ensure_dir(out_dir_);
     const std::string tmp = out_dir_ + "/report.json.tmp";
     const std::string dst = out_dir_ + "/report.json";
@@ -326,6 +361,7 @@ void CtrAutoTest::write_report(const rd::EngineContext& ctx, const CtrVideoC3d& 
     const double race_avg_sim = (race_ticks_ > 0) ? (race_sum_sim_ms_ / race_ticks_) : 0.0;
     const double race_avg_rnd = (race_ticks_ > 0) ? (race_sum_rnd_ms_ / race_ticks_) : 0.0;
     const double race_avg_gpu = (race_ticks_ > 0) ? (race_sum_gpu_ms_ / race_ticks_) : 0.0;
+    const double race_avg_aud = (race_ticks_ > 0) ? (race_sum_aud_ms_ / race_ticks_) : 0.0;
     const rd::u64 min_lin = (min_linear_free_kib_ == ~rd::u64{0}) ? 0 : min_linear_free_kib_;
 
     std::FILE* fp = std::fopen(tmp.c_str(), "wb");
@@ -353,7 +389,17 @@ void CtrAutoTest::write_report(const rd::EngineContext& ctx, const CtrVideoC3d& 
     std::fprintf(fp, "  \"race_avg_sim_ms\": %.3f,\n", race_avg_sim);
     std::fprintf(fp, "  \"race_avg_rnd_ms\": %.3f,\n", race_avg_rnd);
     std::fprintf(fp, "  \"race_avg_gpu_ms\": %.3f,\n", race_avg_gpu);
+    std::fprintf(fp, "  \"race_avg_aud_ms\": %.3f,\n", race_avg_aud);
+    std::fprintf(fp, "  \"race_max_aud_ms\": %.3f,\n", race_max_aud_ms_);
     std::fprintf(fp, "  \"min_linear_free_kib\": %llu,\n", static_cast<unsigned long long>(min_lin));
+    std::fprintf(fp, "  \"audio_available\": %s,\n", audio.available() ? "true" : "false");
+    std::fprintf(fp, "  \"audio_sample_rate\": %lu,\n", static_cast<unsigned long>(audio.sample_rate()));
+    std::fprintf(fp, "  \"audio_mixed_frames\": %llu,\n", static_cast<unsigned long long>(audio.mixed_frames()));
+    std::fprintf(fp, "  \"music_tracks\": %ld,\n", static_cast<long>(cd_audio.audio_track_count()));
+    std::fprintf(fp, "  \"music_mixed_frames\": %llu,\n", static_cast<unsigned long long>(cd_audio.mixed_music_frames()));
+    std::fprintf(fp, "  \"music_nonzero\": %s,\n", cd_audio.has_nonzero_output() ? "true" : "false");
+    std::fprintf(fp, "  \"profile_saved\": %s,\n", profile_saved_ ? "true" : "false");
+    std::fprintf(fp, "  \"profile_save_count\": %lu,\n", static_cast<unsigned long>(profile.save_count()));
     std::fprintf(fp, "  \"load_error\": \"%s\",\n", json_escape(ctx.world.load_error).c_str());
     std::fprintf(fp, "  \"error\": \"%s\"\n", json_escape(error_).c_str());
     std::fprintf(fp, "}\n");

@@ -1,10 +1,14 @@
 #ifndef RD_CTR_AUTOTEST_HPP
 #define RD_CTR_AUTOTEST_HPP
 
+#include "backend/ctr_audio.hpp"
 #include "backend/ctr_backend.hpp"
+#include "backend/ctr_cd_audio.hpp"
+#include "backend/ctr_profile.hpp"
 #include "backend/ctr_video_c3d.hpp"
 
 #include <rd/core/context.hpp>
+#include <rd/core/engine.hpp>
 #include <rd/core/types.hpp>
 
 #include <string>
@@ -18,13 +22,16 @@ class CtrAutoTest {
 
     bool active() const noexcept { return active_; }
     bool finished() const noexcept { return finished_; }
+    std::string profile_dir() const { return out_dir_ + "/profile"; }
 
     void before_tick(const rd::EngineContext& ctx, CtrInput& input);
-    void after_tick(const rd::EngineContext& ctx, const CtrVideoC3d& video,
-                    double tick_ms, double sim_ms, double rnd_ms, double gpu_ms,
+    void after_tick(rd::Engine& engine, const CtrVideoC3d& video, const CtrAudio& audio,
+                    CtrCdAudio& cd_audio, CtrProfile& profile,
+                    double tick_ms, double sim_ms, double rnd_ms, double gpu_ms, double aud_ms,
                     rd::u64 linear_free_kib);
     void write_failure(const rd::EngineContext& ctx, const CtrVideoC3d& video,
-                       const std::string& reason);
+                       const CtrAudio& audio, const CtrCdAudio& cd_audio,
+                       const CtrProfile& profile, const std::string& reason);
 
   private:
     enum class Stage {
@@ -43,14 +50,16 @@ class CtrAutoTest {
     const char* stage_name() const noexcept;
     void queue_tap(rd::u32 button_mask) noexcept;
     void capture_frame(const CtrVideoC3d& video, const char* filename);
-    void write_report(const rd::EngineContext& ctx, const CtrVideoC3d& video, bool passed);
+    void write_report(const rd::EngineContext& ctx, const CtrVideoC3d& video,
+                      const CtrAudio& audio, const CtrCdAudio& cd_audio,
+                      const CtrProfile& profile, bool passed);
 
     bool active_ = false;
     bool finished_ = false;
     bool is_new_3ds_ = false;
     bool capture_enabled_ = true;
     int target_race_ticks_ = 60;
-    int max_ticks_ = 2000;
+    int max_ticks_ = 6000;
     std::string out_dir_ = "sdmc:/3ds/RacingDynamite/autotest";
 
     Stage stage_ = Stage::wait_lang;
@@ -68,6 +77,8 @@ class CtrAutoTest {
     int rolling_ticks_ = 0;
     bool race_captured_ = false;
     bool pause_reached_ = false;
+    bool profile_saved_ = false;
+    rd::u64 prev_presents_ = 0;
     double peak_speed_ = 0.0;
     rd::u64 min_linear_free_kib_ = ~rd::u64{0};
     double sum_tick_ms_ = 0.0;
@@ -77,6 +88,8 @@ class CtrAutoTest {
     double race_sum_sim_ms_ = 0.0;
     double race_sum_rnd_ms_ = 0.0;
     double race_sum_gpu_ms_ = 0.0;
+    double race_sum_aud_ms_ = 0.0;
+    double race_max_aud_ms_ = 0.0;
     std::string error_;
 };
 

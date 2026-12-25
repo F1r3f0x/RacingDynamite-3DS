@@ -20,17 +20,23 @@ if(NINTENDO_3DS)
     add_executable(RacingDynamite
         src/app/autotest.cpp
         src/app/main.cpp
+        src/backend/ctr_audio.cpp
         src/backend/ctr_backend.cpp
+        src/backend/ctr_cd_audio.cpp
+        src/backend/ctr_profile.cpp
         src/backend/ctr_vfs.cpp
         src/backend/ctr_video_c3d.cpp
     )
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(VORBISIDEC REQUIRED IMPORTED_TARGET vorbisidec)
+
     target_include_directories(RacingDynamite PRIVATE src)
     target_compile_options(RacingDynamite PRIVATE -O3 -flto=auto)
     target_link_options(RacingDynamite PRIVATE
         -O3 -flto=auto
         -fsigned-char -fwrapv -ffp-contract=off -fno-fast-math -fno-strict-aliasing
     )
-    target_link_libraries(RacingDynamite PRIVATE rd_core citro2d citro3d ctru m)
+    target_link_libraries(RacingDynamite PRIVATE rd_core citro2d citro3d PkgConfig::VORBISIDEC ctru m)
 
     ctr_generate_smdh(
         OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/RacingDynamite.smdh"

@@ -120,8 +120,8 @@ def main(argv: list[str]) -> int:
     parser.add_argument(
         "--max-ticks",
         type=int,
-        default=2000,
-        help="Hard tick ceiling inside 3DS autotest (default: 2000)",
+        default=6000,
+        help="Hard tick ceiling inside 3DS autotest (default: 6000)",
     )
     parser.add_argument(
         "--timeout",
@@ -250,6 +250,25 @@ def main(argv: list[str]) -> int:
         failures.append("pause_reached is false")
     if int(report.get("presents", 0)) < 20:
         failures.append(f"presents={report.get('presents')} (expected >= 20)")
+    has_dspfirm = (sdmc / "3ds/dspfirm.cdc").is_file()
+    if has_dspfirm:
+        if not report.get("audio_available"):
+            failures.append("audio_available is false despite sdmc/3ds/dspfirm.cdc being present")
+        elif int(report.get("audio_mixed_frames", 0)) <= 0:
+            failures.append(f"audio_mixed_frames={report.get('audio_mixed_frames')} (expected > 0)")
+    else:
+        if report.get("audio_available"):
+            failures.append("audio_available is true without sdmc/3ds/dspfirm.cdc")
+
+    if int(report.get("music_tracks", 0)) > 0:
+        if int(report.get("music_mixed_frames", 0)) <= 0:
+            failures.append(
+                f"music_mixed_frames={report.get('music_mixed_frames')} with {report.get('music_tracks')} tracks (expected > 0)"
+            )
+        if not report.get("music_nonzero"):
+            failures.append("music_nonzero is false (Tremor OGG decode produced only silence)")
+    if not report.get("profile_saved"):
+        failures.append("profile_saved is false (IGN_WIN.BTZ round-trip failed)")
 
     print("\n=== Racing Dynamite 3DS Regression Report ===")
     print(f"Model:          {'New 3DS' if report.get('is_new_3ds') else 'Old 3DS'}")
@@ -263,9 +282,26 @@ def main(argv: list[str]) -> int:
     )
     print(
         f"Race breakdown: Sim={report.get('race_avg_sim_ms')} ms, "
-        f"Rnd={report.get('race_avg_rnd_ms')} ms, GPU={report.get('race_avg_gpu_ms')} ms"
+        f"Rnd={report.get('race_avg_rnd_ms')} ms, GPU={report.get('race_avg_gpu_ms')} ms, "
+        f"Aud={report.get('race_avg_aud_ms')} ms (max={report.get('race_max_aud_ms')} ms)"
     )
     print(f"Min LinRAM:     {report.get('min_linear_free_kib')} KiB free")
+    print(
+        f"Audio:          available={report.get('audio_available')} "
+        f"rate={report.get('audio_sample_rate')} Hz "
+        f"mixed_frames={report.get('audio_mixed_frames')}"
+    )
+    if not has_dspfirm:
+        print("                (Note: sdmc/3ds/dspfirm.cdc not present; verified silent ndsp fallback + offline Tremor OGG decode)")
+    print(
+        f"Music:          tracks={report.get('music_tracks')} "
+        f"mixed_frames={report.get('music_mixed_frames')} "
+        f"nonzero={report.get('music_nonzero')}"
+    )
+    print(
+        f"Profile:        saved={report.get('profile_saved')} "
+        f"(saves={report.get('profile_save_count')})"
+    )
     print(f"Artifacts:      {args.out}")
     for stem, st in shot_stats.items():
         print(

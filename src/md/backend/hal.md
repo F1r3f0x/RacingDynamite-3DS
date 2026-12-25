@@ -18,15 +18,20 @@ Covers the non-video HAL implementations in `src/backend/`.
   - **Menus / Prompts / Results**: emit DirectInput scancodes (`Up=200`, `Down=208`, `Left=203`, `Right=205`, `Enter=28`, `Esc=1`, `N=49`, localized `confirm_yes_scan`) mirroring Linux `GamepadUiHints`, while zeroing analog throttle/brake/buttons.
 - Hotkeys: `SELECT + L` toggles 4:3/Full aspect, `SELECT + R` toggles Linear/Nearest filter, `L + R + START + SELECT` exits cleanly to Homebrew Launcher.
 
-## Audio (`IAudioOutput`)
-- Use `ndsp` with a ring of 3–4 `linearAlloc` stereo S16 `ndspWaveBuf` buffers.
-- Always call `DSP_FlushDataCache` before `ndspChnWaveBufAdd`, or the DSP will read stale audio from RAM.
-- Expose the active sample rate (`22050` Hz on Old 3DS or `44100` Hz if headroom allows) through `sample_rate()`.
-- If `sdmc:/3ds/dspfirm.cdc` is missing or `ndspInit()` fails, set `audio_device_failed = true` and continue silently.
+## Audio (`IAudioOutput` — `src/backend/ctr_audio.*`)
+- Uses `ndsp` Channel `0` (SFX) with a PIMPL wrapper (`<3ds.h>` stays out of `ctr_audio.hpp`) and a `linearAlloc` stereo S16 `ndspWaveBuf` ring:
+  - **New 3DS (`44100 Hz`)**: 4 buffers × `2048` stereo frames (~185.8 ms ring, `32 KiB` LinRAM).
+  - **Old 3DS (`22050 Hz`)**: 6 buffers × `1024` stereo frames (~278.6 ms ring, `24 KiB` LinRAM) to avoid underruns on slower frames.
+- In `libctru`, `ndspWaveBuf::nsamples` for `NDSP_FORMAT_STEREO_PCM16` is the number of **stereo sample frames** (`i16_count / 2`), whereas `DSP_FlushDataCache` takes the **byte size** (`frames * 2 * sizeof(i16)`). Always flush before `ndspChnWaveBufAdd`.
+- `fill_audio(rd::Engine&)` iterates at most `buf_count` buffers per call so it never blocks forever even if the DSP drains instantaneously.
+- If `sdmc:/3ds/dspfirm.cdc` is missing or `ndspInit()` fails, `available()` stays `false`, `main.cpp` sets `audio_device_failed = true` and `audio = nullptr`, and the game continues silently without crashing.
 
-## CD Music (`ICdAudio`)
-- Stream `track02..08.ogg` (using integer-only `libvorbisidec`/Tremor) or `.wav` from `sdmc:/3ds/RacingDynamite/music/`.
-- Synthesize the CD TOC directly from the folder so we avoid linking `libsndfile` or `nlohmann_json`.
+## CD Music (`ICdAudio` — `src/backend/ctr_cd_audio.*`)
+- Streams `track02..08.ogg` (integer-only `libvorbisidec`/Tremor via `PkgConfig::VORBISIDEC`) or 16-bit PCM `.wav` from `sdmc:/3ds/RacingDynamite/music/`, synthesizing the CD TOC directly (Track 1 = virtual data track, Track 2..N = audio tracks) with no `libsndfile` or `nlohmann_json`.
+- **Dual-channel hardware streaming (`attach_ndsp_channel(1)`)**: when `ndsp` is active, music streams on dedicated hardware Channel `1` at its native sample rate (`44100 Hz`) via a background worker thread pinned to **Core 1** (`APT_SetAppCpuTimeLimit(30)`, fallback any core) woken by `ndspSetCallback` -> `LightEvent`. Decodes directly in bulk into a 4 × `4096`-frame `linearAlloc` ring (~371.5 ms cushion, `64 KiB` LinRAM), leaving DSP hardware to resample and mix with Channel `0` SFX at zero Core 0 CPU cost (`mix_into()` returns immediately).
+- Core 0 transport calls (`play_range`, `seek_frame`, `resume`, `stop`, `set_audio_enabled`) only update locked state and signal the worker event so track transitions never stall the main thread on SDMC I/O; `set_audio_enabled` mutes Channel `1` in hardware via `ndspChnSetMix`.
+- `probe_media()` caches its TOC scan after the first call because `Engine::update_menu_music()` polls `probe_media()` while playing and the 3DS SD card cannot be hot-swapped while running.
+- When `ndsp` is unavailable, falls back cleanly to the single-stream software `mix_into()` path (used by offline regression checks).
 
 ## Network (`INetworkTransport`)
 - Start with `hal::NullNetworkTransport` from `rd_core`. A future `soc:` TCP backend can match the Linux wire protocol over Wi-Fi.
