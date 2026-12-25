@@ -10,9 +10,12 @@ Covers `src/app/main.cpp` and `src/backend/ctr_profile.*`.
 
 ## Main Loop
 - Mirror Linux `upstream/port/apps/racing_dynamite/main.cpp`: drive `rd::Engine::tick()` inside `aptMainLoop()`.
+- Open `CtrVideoC3d` + `CtrBottomUi` before `engine.init()` so both screens are driven by `citro2d` in a single `C3D_FrameBegin`/`C3D_FrameEnd` pass (reserving `consoleInit(GFX_BOTTOM, ...)` strictly for fatal startup/missing-data errors).
+- Hook `engine.on_entry` (`Race_RenderViewportFrame`) and `engine.on_viewport` for read-only timing of `Rnd` (`lisa_ms` vs `hud_ms`) and `draw_cmds` alongside `CtrVideoC3d`'s split `last_conv_ms()` / `last_sync_ms()`.
+- Detect rising edges of `ctx->menu.editing_name` (when `!autotest.active()`), pause `CtrClock`, launch native `swkbd` (`show_name_keyboard`), write sanitized text into `ctx->menu.draft_name`, and inject a synthetic `Enter` (`28`) or `Esc` (`1`) tap via `CtrInput::inject_key_tap` so `MenuState` commits and saves `IGN_WIN.BTZ` cleanly with zero `upstream/` changes.
 - Open `CtrAudio` before `engine.init()` so `rd_core`'s mixer configures with the active sample rate (`44100 Hz` New 3DS / `22050 Hz` Old 3DS) and `audio_device_failed` state; attach `CtrCdAudio` to `ndsp` Channel `1` when both audio and music are present; wire `CtrVfs` `texture_cache` on `profile_dir` so track shading tables cache on SDMC.
 - Handle HOME/sleep suspend cleanly without breaking race delta timers (`CtrClock::begin_frame(50)` clamps delta jumps; libctru `ndsp` suspends/resumes via APT).
-- Keep SFX refill (`audio.fill_audio(engine)`) tied to the frame loop after `engine.tick()`, yield 1 ms (`svcSleepThread(1'000'000LL)`) on non-presenting race-timer polls, and call `audio.close()` **after** `engine.shutdown()` (which detaches/joins `CtrCdAudio`'s Core 1 thread before `ndspExit()`).
+- Keep SFX refill (`audio.fill_audio(engine)`) tied to the frame loop after `engine.tick()`, yield 1 ms (`svcSleepThread(1'000'000LL)`) on non-presenting race-timer polls (or call `video.present_ui_only()` when a touch button updated the bottom UI), and call `audio.close()` **after** `engine.shutdown()` (which detaches/joins `CtrCdAudio`'s Core 1 thread before `ndspExit()`), followed by `bottom_ui.shutdown()` before `video.close()`.
 - Default fresh 3DS profiles (when `IGN_WIN.BTZ` is absent) to `resolution_mode = 0` (`320×200`, setting both `ctx->menu.values[10][0] = 0` and `ctx->world.settings.resolution_mode = 0`) and Joystick Mode 1 (`ctx->menu.values[12][2] = 1`).
 
 ## Profile Saves (`CtrProfile`)

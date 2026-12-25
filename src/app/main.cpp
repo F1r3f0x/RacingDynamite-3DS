@@ -1,8 +1,10 @@
 #include "app/autotest.hpp"
 #include "backend/ctr_audio.hpp"
 #include "backend/ctr_backend.hpp"
+#include "backend/ctr_bottom_ui.hpp"
 #include "backend/ctr_cd_audio.hpp"
 #include "backend/ctr_profile.hpp"
+#include "backend/ctr_swkbd.hpp"
 #include "backend/ctr_vfs.hpp"
 #include "backend/ctr_video_c3d.hpp"
 
@@ -13,6 +15,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <string>
 
@@ -24,6 +27,8 @@ extern "C" {
 namespace {
 
 void wait_for_start_exit(const char* title, const char* line1, const char* line2) {
+    PrintConsole bottom_console{};
+    consoleInit(GFX_BOTTOM, &bottom_console);
     std::printf("\x1b[2J\x1b[1;1H");
     std::printf("Racing Dynamite 3DS\n");
     std::printf("===================\n\n");
@@ -41,13 +46,13 @@ void wait_for_start_exit(const char* title, const char* line1, const char* line2
 }
 
 const char* describe_state(const rd::EngineContext& ctx) noexcept {
-    if (ctx.intro.elapsed > 0.0 || ctx.intro.started) return "Intro   ";
+    if (ctx.intro.elapsed > 0.0 || ctx.intro.started) return "Intro";
     if (ctx.game.in_race) {
-        if (ctx.platform.race_paused) return "Paused  ";
-        if (ctx.world.results.page != 0) return "Results ";
-        return "Race    ";
+        if (ctx.platform.race_paused) return "Paused";
+        if (ctx.world.results.page != 0) return "Results";
+        return "Race";
     }
-    return "Menu    ";
+    return "Menu";
 }
 
 } // namespace
@@ -59,15 +64,9 @@ int main(int, char**) {
     APT_SetAppCpuTimeLimit(30);
 
     gfxInitDefault();
-    PrintConsole bottom_console{};
-    consoleInit(GFX_BOTTOM, &bottom_console);
 
     bool is_new_3ds = false;
     APT_CheckNew3DS(&is_new_3ds);
-
-    std::printf("\x1b[1;1HRacing Dynamite 3DS (Phase 2)\n");
-    std::printf("Model: %s\n", is_new_3ds ? "New 3DS (804 MHz)" : "Old 3DS (268 MHz)");
-    std::printf("Checking SD card data...\n");
 
     rd::ctr::CtrAutoTest autotest;
     if (autotest.load_if_present()) {
@@ -95,6 +94,11 @@ int main(int, char**) {
             nullptr);
         gfxExit();
         return 1;
+    }
+
+    rd::ctr::CtrBottomUi bottom_ui;
+    if (bottom_ui.init()) {
+        video.set_bottom_drawer([&] { bottom_ui.draw(); });
     }
 
     rd::ctr::CtrAudio audio;
@@ -133,6 +137,7 @@ int main(int, char**) {
     rd::Engine engine(*ctx);
     if (!engine.init()) {
         audio.close();
+        bottom_ui.shutdown();
         video.close();
         wait_for_start_exit(
             "Engine initialization failed!",
@@ -155,23 +160,31 @@ int main(int, char**) {
 
     ctx->intro.requested = true;
 
-    std::printf("\x1b[2J");
-
     rd::u64 render_start_ns = 0;
+    rd::u64 viewport_done_ns = 0;
     engine.on_entry = [&](std::string_view name, rd::u32) {
         if (name == "Race_RenderViewportFrame") {
             render_start_ns = clock.monotonic_ns();
         }
     };
+    engine.on_viewport = [&](std::size_t) {
+        viewport_done_ns = clock.monotonic_ns();
+    };
 
-    rd::u64 last_status_ms = clock.real_ms();
+    rd::u64 last_fps_ms = clock.real_ms();
     rd::u64 last_presents = 0;
     double fps = 0.0;
     double last_tick_ms = 0.0;
     double last_sim_ms = 0.0;
     double last_rnd_ms = 0.0;
-    double last_gpu_ms = 0.0;
+    double last_lisa_ms = 0.0;
+    double last_hud_ms = 0.0;
+    double last_gpu_conv_ms = 0.0;
+    double last_gpu_sync_ms = 0.0;
     double last_aud_ms = 0.0;
+    rd::u32 last_draw_cmds = 0;
+    bool prev_editing_name = false;
+    bool save_after_name_commit = false;
     bool error_exit = false;
 
     while (aptMainLoop()) {
@@ -196,12 +209,30 @@ int main(int, char**) {
         }
 
         input.poll();
-        if (input.consume_aspect_toggle()) video.toggle_aspect();
-        if (input.consume_filter_toggle()) video.toggle_filter();
+        if (input.consume_aspect_toggle()) {
+            video.toggle_aspect();
+            bottom_ui.mark_dirty();
+        }
+        if (input.consume_filter_toggle()) {
+            video.toggle_filter();
+            bottom_ui.mark_dirty();
+        }
+
+        const rd::u64 touch_now_ms = clock.real_ms();
+        const auto ui_actions = bottom_ui.handle_touch(
+            input.touch_down(), input.touch_held(), input.touch_x(), input.touch_y(),
+            touch_now_ms, in_race);
+        if (ui_actions.toggle_aspect) video.toggle_aspect();
+        if (ui_actions.toggle_filter) video.toggle_filter();
+        if (ui_actions.toggle_music_mute) cd_audio.set_user_muted(!cd_audio.user_muted());
+        if (ui_actions.toggle_pause) input.inject_key_tap(1); // Esc / START
+        if (ui_actions.request_exit) input.request_quit();
+
         if (input.quit_requested()) break;
 
         clock.begin_frame(50);
         render_start_ns = 0;
+        viewport_done_ns = 0;
         const rd::u64 prev_presents = video.present_count();
         const rd::u64 t0 = clock.monotonic_ns();
         const bool ok = engine.tick();
@@ -209,15 +240,29 @@ int main(int, char**) {
         const bool presented = (video.present_count() > prev_presents);
         const double tick_ms = static_cast<double>(t1 - t0) / 1'000'000.0;
         const double gpu_ms = presented ? video.last_present_ms() : 0.0;
+        const double gpu_conv_ms = presented ? video.last_conv_ms() : 0.0;
+        const double gpu_sync_ms = presented ? video.last_sync_ms() : 0.0;
         const double rnd_ms = (render_start_ns > 0)
                                   ? static_cast<double>(t1 - render_start_ns) / 1'000'000.0
                                   : 0.0;
+        const double lisa_ms =
+            (render_start_ns > 0 && viewport_done_ns > render_start_ns)
+                ? static_cast<double>(viewport_done_ns - render_start_ns) / 1'000'000.0
+                : 0.0;
+        const double hud_ms = (viewport_done_ns > 0 && t1 >= viewport_done_ns)
+                                  ? static_cast<double>(t1 - viewport_done_ns) / 1'000'000.0
+                                  : 0.0;
         const double sim_ms = std::max(0.0, tick_ms - rnd_ms - gpu_ms);
+        const rd::u32 draw_cmds = static_cast<rd::u32>(ctx->lisa.draw_commands.size());
         if (presented) {
             last_tick_ms = tick_ms;
-            last_gpu_ms = gpu_ms;
+            last_gpu_conv_ms = gpu_conv_ms;
+            last_gpu_sync_ms = gpu_sync_ms;
             last_rnd_ms = rnd_ms;
+            last_lisa_ms = lisa_ms;
+            last_hud_ms = hud_ms;
             last_sim_ms = sim_ms;
+            last_draw_cmds = draw_cmds;
         }
 
         if (!ok) {
@@ -233,6 +278,27 @@ int main(int, char**) {
             break;
         }
 
+        // Native 3DS software keyboard when the user activates player name editing.
+        if (!autotest.active() && ctx->menu.editing_name && !prev_editing_name) {
+            clock.set_active(false);
+            std::string entered;
+            if (rd::ctr::show_name_keyboard(ctx->menu.draft_name.data(), entered)) {
+                ctx->menu.draft_name.fill('\0');
+                const std::size_t n = std::min<std::size_t>(entered.size(), 14);
+                std::memcpy(ctx->menu.draft_name.data(), entered.data(), n);
+                input.inject_key_tap(28); // Enter commits draft_name into MenuState::settings_
+                save_after_name_commit = true;
+            } else {
+                input.inject_key_tap(1); // Esc cancels name edit cleanly
+            }
+            clock.set_active(true);
+        }
+        if (save_after_name_commit && !ctx->menu.editing_name) {
+            save_after_name_commit = false;
+            profile.store(engine);
+        }
+        prev_editing_name = ctx->menu.editing_name;
+
         if (ctx->menu.callback == 4 || ctx->menu.callback == 5) {
             profile.store(engine, ctx->menu.callback == 5);
         }
@@ -245,78 +311,67 @@ int main(int, char**) {
 
         if (autotest.active()) {
             autotest.after_tick(engine, video, audio, cd_audio, profile,
-                                tick_ms, sim_ms, rnd_ms, gpu_ms, aud_ms,
-                                linearSpaceFree() / 1024);
+                                tick_ms, sim_ms, rnd_ms, lisa_ms, hud_ms,
+                                gpu_ms, gpu_conv_ms, gpu_sync_ms, aud_ms,
+                                draw_cmds, linearSpaceFree() / 1024);
             if (autotest.finished()) break;
         }
 
-        if (!presented && ctx->game.in_race != 0 && ctx->platform.race_paused == 0) {
-            svcSleepThread(1'000'000LL);
-        }
-
         const rd::u64 now_ms = clock.real_ms();
-        if (now_ms - last_status_ms >= 250) {
-            const rd::u64 dt = now_ms - last_status_ms;
+        if (now_ms - last_fps_ms >= 250) {
+            const rd::u64 dt = now_ms - last_fps_ms;
             const rd::u64 presents = video.present_count();
             if (dt > 0) {
                 fps = static_cast<double>(presents - last_presents) * 1000.0 / static_cast<double>(dt);
             }
             last_presents = presents;
-            last_status_ms = now_ms;
+            last_fps_ms = now_ms;
+        }
 
-            char audio_line[32]{};
-            if (audio.available()) {
-                std::snprintf(audio_line, sizeof(audio_line), "ndsp %.1fkHz",
-                              static_cast<double>(audio.sample_rate()) / 1000.0);
-            } else {
-                std::snprintf(audio_line, sizeof(audio_line), "Silent (no dspfirm.cdc)");
-            }
+        rd::ctr::BottomUiTelemetry telem{};
+        telem.is_new_3ds = is_new_3ds;
+        telem.in_race = in_race;
+        telem.paused = paused;
+        telem.state_label = describe_state(*ctx);
+        telem.menu_page = ctx->menu.active_page;
+        telem.fps = fps;
+        telem.tick_ms = last_tick_ms;
+        telem.sim_ms = last_sim_ms;
+        telem.rnd_ms = last_rnd_ms;
+        telem.lisa_ms = last_lisa_ms;
+        telem.hud_ms = last_hud_ms;
+        telem.gpu_conv_ms = last_gpu_conv_ms;
+        telem.gpu_sync_ms = last_gpu_sync_ms;
+        telem.aud_ms = last_aud_ms;
+        telem.draw_cmds = last_draw_cmds;
+        telem.mode_w = video.mode_width();
+        telem.mode_h = video.mode_height();
+        telem.linram_free_kib = linearSpaceFree() / 1024;
+        telem.wide_aspect = video.is_wide();
+        telem.linear_filter = video.is_linear();
+        telem.audio_available = audio.available();
+        telem.audio_rate = audio.sample_rate();
+        telem.music_tracks = cd_audio.audio_track_count();
+        telem.music_track = cd_audio.current_track();
+        telem.music_playing = cd_audio.is_playing();
+        telem.music_hw = cd_audio.hw_streaming();
+        telem.music_core = cd_audio.hw_thread_core();
+        telem.music_muted = cd_audio.user_muted();
+        telem.profile_saves = profile.save_count();
+        if (in_race && !ctx->world.racers.empty()) {
+            const auto& r0 = ctx->world.racers[0];
+            telem.speed_metric = r0.speed_metric;
+            telem.gear = r0.gear;
+            telem.lap = r0.completed_laps;
+            telem.rank = r0.current_standing_rank;
+            telem.turbo_charge = r0.turbo_charge;
+        }
+        bottom_ui.update_telemetry(telem, now_ms);
 
-            char music_line[32]{};
-            if (cd_audio.audio_track_count() <= 0) {
-                std::snprintf(music_line, sizeof(music_line), "None (no music/)");
-            } else if (cd_audio.is_playing()) {
-                const char* mode_tag =
-                    cd_audio.hw_streaming()
-                        ? (cd_audio.hw_thread_core() == 1 ? "C1" : "HW")
-                        : "SW";
-                std::snprintf(music_line, sizeof(music_line), "Trk %02ld/%02ld (%s)",
-                              static_cast<long>(cd_audio.current_track()),
-                              static_cast<long>(cd_audio.track_count()),
-                              mode_tag);
-            } else {
-                std::snprintf(music_line, sizeof(music_line), "%ld tracks (Idle)",
-                              static_cast<long>(cd_audio.audio_track_count()));
-            }
-
-            std::printf("\x1b[1;1H");
-            std::printf("Racing Dynamite 3DS (Phase 2)       \n");
-            std::printf("------------------------------------\n");
-            std::printf("Model:  %-24s\n", is_new_3ds ? "New 3DS (804 MHz)" : "Old 3DS (268 MHz)");
-            std::printf("State:  %s (page %2ld)        \n",
-                        describe_state(*ctx), static_cast<long>(ctx->menu.active_page));
-            std::printf("FPS:    %5.1f   Tick: %6.1f ms     \n", fps, last_tick_ms);
-            std::printf("Break:  S%4.1f R%5.1f G%4.1f A%4.1f ms\n",
-                        last_sim_ms, last_rnd_ms, last_gpu_ms, last_aud_ms);
-            std::printf("Video:  %lux%lu  %s  %-7s    \n",
-                        static_cast<unsigned long>(video.mode_width()),
-                        static_cast<unsigned long>(video.mode_height()),
-                        video.is_wide() ? "Full" : "4:3 ",
-                        video.is_linear() ? "Linear" : "Nearest");
-            std::printf("LinRAM: %5lu KiB free              \n",
-                        static_cast<unsigned long>(linearSpaceFree() / 1024));
-            std::printf("Audio:  %-28s\n", audio_line);
-            std::printf("Music:  %-28s\n", music_line);
-            std::printf("Save:   IGN_WIN.BTZ (saves:%2lu)     \n\n",
-                        static_cast<unsigned long>(profile.save_count()));
-            std::printf("Controls:                           \n");
-            std::printf("  CPad/DPad : Steer / Menu          \n");
-            std::printf("  A / R     : Gas / Confirm         \n");
-            std::printf("  B / L     : Brake / Back          \n");
-            std::printf("  Y / X     : Turbo / Rear View     \n");
-            std::printf("  START     : Pause / Skip / Esc    \n");
-            std::printf("  SEL + L/R : Aspect / Filter       \n");
-            std::printf("  L+R+ST+SL : Exit to Homebrew      \n");
+        if (ui_actions.ui_dirty && !presented) {
+            video.present_ui_only();
+        } else if (!presented && ctx->game.in_race != 0 && ctx->platform.race_paused == 0) {
+            svcSleepThread(1'000'000LL);
         }
     }
 
@@ -326,6 +381,7 @@ int main(int, char**) {
 
     engine.shutdown();
     audio.close();
+    bottom_ui.shutdown();
     video.close();
 
     if (error_exit && !autotest.active()) {

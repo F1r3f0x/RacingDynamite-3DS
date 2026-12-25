@@ -22,8 +22,10 @@ if(NINTENDO_3DS)
         src/app/main.cpp
         src/backend/ctr_audio.cpp
         src/backend/ctr_backend.cpp
+        src/backend/ctr_bottom_ui.cpp
         src/backend/ctr_cd_audio.cpp
         src/backend/ctr_profile.cpp
+        src/backend/ctr_swkbd.cpp
         src/backend/ctr_vfs.cpp
         src/backend/ctr_video_c3d.cpp
     )

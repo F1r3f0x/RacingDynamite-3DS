@@ -394,7 +394,7 @@ bool CtrCdAudio::attach_ndsp_channel(int channel) {
     ndspChnSetInterp(channel, NDSP_INTERP_LINEAR);
     ndspChnSetRate(channel, static_cast<float>(kCdRate));
     ndspChnSetFormat(channel, NDSP_FORMAT_STEREO_PCM16);
-    apply_channel_volume(channel, audio_enabled_);
+    apply_channel_volume(channel, audio_enabled_ && !user_muted_);
 
     hw_ = std::move(hw);
     hw_->active = true;
@@ -474,7 +474,7 @@ void CtrCdAudio::hw_thread_loop() {
             cmd_gen = hw->cmd_generation;
             need_apply = (cmd_gen != hw->applied_generation);
             cmd_playing = playing_;
-            cmd_enabled = audio_enabled_;
+            cmd_enabled = audio_enabled_ && !user_muted_;
             cmd_track = current_track_;
             cmd_sample = sample_;
             cmd_end_sample = end_sample_;
@@ -824,9 +824,22 @@ bool CtrCdAudio::set_audio_enabled(bool enabled) {
     LockGuard guard(hw_ ? &hw_->lock : nullptr);
     audio_enabled_ = enabled;
     if (hw_ && hw_->active) {
-        apply_channel_volume(hw_->channel, enabled);
+        apply_channel_volume(hw_->channel, audio_enabled_ && !user_muted_);
     }
     return true;
+}
+
+void CtrCdAudio::set_user_muted(bool muted) {
+    LockGuard guard(hw_ ? &hw_->lock : nullptr);
+    user_muted_ = muted;
+    if (hw_ && hw_->active) {
+        apply_channel_volume(hw_->channel, audio_enabled_ && !user_muted_);
+    }
+}
+
+bool CtrCdAudio::user_muted() const noexcept {
+    LockGuard guard(hw_ ? &hw_->lock : nullptr);
+    return user_muted_;
 }
 
 bool CtrCdAudio::select_track_unlocked(rd::i32 track, std::unique_ptr<Stream>& slot) const {
@@ -948,7 +961,7 @@ void CtrCdAudio::mix_into(std::span<rd::i16> stereo, rd::u32 rate) {
         const auto& track = tracks_[static_cast<std::size_t>(current_track_ - 1)];
         const rd::i64 offset = sample_ - static_cast<rd::i64>(track.start_frame) * kSector;
 
-        if (stream_ && audio_enabled_) {
+        if (stream_ && audio_enabled_ && !user_muted_) {
             std::array<rd::i16, 2> a{}, b{};
             if (stream_->sample_rate == kCdRate && rate == kCdRate && phase_ == 0) {
                 if (!stream_->read(offset, a)) {

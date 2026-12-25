@@ -282,7 +282,11 @@ def main(argv: list[str]) -> int:
     )
     print(
         f"Race breakdown: Sim={report.get('race_avg_sim_ms')} ms, "
-        f"Rnd={report.get('race_avg_rnd_ms')} ms, GPU={report.get('race_avg_gpu_ms')} ms, "
+        f"Rnd={report.get('race_avg_rnd_ms')} ms "
+        f"(Lisa={report.get('race_avg_lisa_ms')} + HUD={report.get('race_avg_hud_ms')}, "
+        f"cmds={report.get('race_avg_draw_cmds')}), "
+        f"GPU={report.get('race_avg_gpu_ms')} ms "
+        f"(Conv={report.get('race_avg_gpu_conv_ms')} + Sync={report.get('race_avg_gpu_sync_ms')}), "
         f"Aud={report.get('race_avg_aud_ms')} ms (max={report.get('race_max_aud_ms')} ms)"
     )
     print(f"Min LinRAM:     {report.get('min_linear_free_kib')} KiB free")

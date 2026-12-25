@@ -7,7 +7,11 @@ Current status and phased delivery plan for the Nintendo 3DS port. For system de
 - **Upstream submodule (`upstream/`)**: Tracks `https://github.com/F1r3f0x/RacingDynamite.git` (`master` @ `2cd90e7a`). Contains the unmodified Windows C89 oracle (`upstream/decomp/`), OS-free C++20 `rd_core` (with ARM32/newlib portability fixes, portable 64-bit-limb `u128` fallback for `SoftExt80`, and bit-exact ground/wheel/spatial-scan optimizations), and test suite (`upstream/tests/`, `upstream/port/tests/`).
 - **Phase 0**: Complete (`librd_core.a` cross-compiles cleanly for 3DS; `18/18` asset-free host CTest suites pass).
 - **Phase 1**: Verified (`build/3ds/RacingDynamite.3dsx` passes `./dev test-3ds` end-to-end across Language Select, Intro, 3D Menu, Single Race Canada, and Pause; verified on real Old 3DS hardware at 10–20 FPS). With native ARM11 VFPv2 hardware `double` (`-DRD_SOFT_EXT80=OFF`, `RD_USE_SOFT_EXT80=0`), `-O3 -flto=auto`, and upstream bit-exact `Sim` optimizations (`2cd90e7a`), emulated New 3DS race tick time dropped from `684.1 ms` (~1.5 FPS) to **`32.99 ms` (~30.3 FPS, max `35.16 ms`)**: `Sim=2.70 ms`, `Rnd=17.97 ms`, `GPU=12.32 ms`, `29865 KiB` min LinRAM free.
-- **Phase 2**: Verified in Azahar (both New 3DS and Old 3DS modes) with hardware-mixed dual-channel `ndsp` audio (`CtrAudio` Channel `0` SFX + `CtrCdAudio` Channel `1` Core 1 background Tremor/WAV music streamer via `APT_SetAppCpuTimeLimit(30)`), `CtrProfile` (`IGN_WIN.BTZ` + `GHOSTS/*.GST`), and `texture_cache` VFS. On emulated **Old 3DS** (`22050 Hz` SFX + native `44100 Hz` DSP-mixed OGG music), offloading music to Core 1 + Channel `1` cut Core 0 audio time by **10.7×** (`7.66 ms` avg / `19.74 ms` max → **`0.71 ms` avg / `2.03 ms` max**), with `29777 KiB` min LinRAM free. Ready for real 3DS hardware playtesting via `./dev send <3DS_IP>`.
+- **Phase 2**: Complete & pushed (`ea029bf`) — verified in Azahar (New 3DS and Old 3DS) with hardware-mixed dual-channel `ndsp` audio (`CtrAudio` Channel `0` SFX + `CtrCdAudio` Channel `1` Core 1 Tremor/WAV music streamer via `APT_SetAppCpuTimeLimit(30)`), `CtrProfile` (`IGN_WIN.BTZ` + `GHOSTS/*.GST`), and `texture_cache` VFS. Offloading music to Core 1 + Channel `1` cut Old 3DS Core 0 audio time by **10.7×** (`7.66 ms` → **`0.71 ms`**).
+- **Phase 3 (3A + 3B Verified; 3C Next)**:
+  - **3A (GPU Upload Optimization & Split Profiling)**: Optimized `CtrVideoC3d` (palette caching, 32-bit packed 4-pixel RGB565 conversion, active-height `200`-row DMA transfer) and split `GPU` (`Conv=1.47 ms` vs `Sync=11.09 ms` VSync wait) and `Rnd` (`Lisa=16.22 ms` + `HUD=1.84 ms`, `~400.5` draw commands/frame) on emulated Old 3DS (`29777 KiB` min LinRAM free).
+  - **3B (`citro2d` Touch Companion UI & Native `swkbd`)**: Replaced the monochrome bottom console with `CtrBottomUi` (live race dashboard + turbo bar, split telemetry/controls toggle, 6 touch buttons: Aspect, Filter, Music Mute, View, Pause/Back, two-tap Exit) sharing `CtrVideoC3d`'s `C3D_FrameBegin`/`C3D_FrameEnd` pass at zero extra LinRAM cost, plus native `swkbd` applet for driver name entry.
+  - **3C (Next)**: Evaluate PICA200 hardware 3D race rendering via `Engine::on_viewport` (targeting the `16.22 ms` `lisa3d` software raster bottleneck on Old 3DS).
 
 ## Phases
 
@@ -35,7 +39,14 @@ Current status and phased delivery plan for the Nintendo 3DS port. For system de
   - **Old 3DS (Azahar) after dual-channel `ndsp` + Core 1 thread**: **`Aud=0.713 ms`** avg (`max=2.026 ms`, **10.7× faster**), `Audio: available=True` (`22050 Hz`, `342016` frames), `Music: tracks=7` (`638976` native `44100 Hz` frames, `nonzero=True`), `Profile: saved=True`, `Race avg=33.03 ms`, `Min LinRAM=29777 KiB free`.
   - Also verified New 3DS mode (`44100 Hz`) and graceful silent fallback when `sdmc:/3ds/dspfirm.cdc` is absent.
 
-### Phase 3 — Profiling, Touch UI & Optional PICA200 Acceleration
-- Profile and optimize remaining `Rnd` (`lisa3d` software rasterization, `18.0 ms` on emulated New 3DS) and `GPU` upload/VSync (`12.3 ms`) on real Old 3DS and New 3DS hardware.
-- Replace/augment bottom-screen console with a `citro2d` touch panel and native `swkbd` name entry.
-- Evaluate PICA200 hardware 3D race rendering (via `on_viewport`) and/or Core 1 audio offloading if needed for target frame rates.
+### Phase 3 — Profiling, Touch UI & Optional PICA200 Acceleration *(3A & 3B Verified; 3C Pending)*
+- **3A — GPU Upload Optimization & Split Profiling *(Verified)***:
+  - Cached `Palette256` -> `RGB565` lookup table, added 4-pixel 32-bit packed conversion loop, and reduced per-frame cache flush + `C3D_SyncDisplayTransfer` to active aligned height (`200` rows for `320×200`, saving 22% DMA traffic).
+  - Split `GPU` (`Conv` vs `Sync`) and hooked `Engine::on_viewport` to split `Rnd` (`Lisa` vs `HUD`) and count draw commands.
+  - **Azahar Old 3DS breakdown (`320×200`)**: `Sim=3.03 ms`, `Rnd=18.06 ms` (`Lisa=16.22 ms` + `HUD=1.84 ms`, `400.5` cmds), `GPU=12.55 ms` (`Conv=1.47 ms` + `Sync=11.09 ms` VSync wait), `Aud=0.72 ms`, `Min LinRAM=29777 KiB free`. Confirms `lisa3d` software rasterization (`16.22 ms`, ~70% of active CPU work) is the primary remaining bottleneck.
+- **3B — `citro2d` Touch Companion UI & Native `swkbd` *(Verified)***:
+  - Replaced bottom-screen text console with `CtrBottomUi` (`src/backend/ctr_bottom_ui.*`) rendered inside `CtrVideoC3d`'s `C3D_FrameBegin`/`C3D_FrameEnd(0)` bracket: live race dashboard (Position, Lap, Gear, Speed, Turbo bar), Telemetry/Controls view toggle, and 6 touch buttons (Aspect, Filter, Music Mute, View, Pause/Back, two-tap Exit).
+  - Added native 3DS `swkbd` (`src/backend/ctr_swkbd.*`) triggered on player-name editing in Options without modifying `upstream/`.
+  - **Verification**: `./dev build` (zero warnings), `./dev test-3ds` (PASS on Azahar Old 3DS, crisp PNGs, live `ndsp` + Core 1 music + `IGN_WIN.BTZ` round-trip), `./dev test-host` (`18/18` PASS), `upstream/` clean.
+- **3C — Optional PICA200 Hardware 3D Race Rendering *(Pending)***:
+  - Evaluate submitting `lisa3d`'s ~400 draw commands/frame to PICA200 (`citro3d`) via `Engine::on_viewport` (and/or upstreaming bit-exact `lisa3d` rasterizer speedups) to cut `Lisa` (`16.22 ms`) and raise Old 3DS hardware FPS.

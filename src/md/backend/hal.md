@@ -11,8 +11,10 @@ Covers the non-video HAL implementations in `src/backend/`.
 - Keep reads rooted at `sdmc:/3ds/RacingDynamite/data/` and writes rooted at `sdmc:/3ds/RacingDynamite/profile/`.
 - Cache directory listings in memory during loads. Repeated SD card `stat()` calls slow track loading noticeably on real hardware.
 
-## Input (`IInputSource`)
-- Poll via `hidScanInput()` and `hidCircleRead()`. Apply a 15% Circle Pad deadzone (`24 / 156`) to match Linux.
+## Input (`IInputSource`) & Native Keyboard (`src/backend/ctr_swkbd.*`)
+- Poll via `hidScanInput()`, `hidCircleRead()`, and `hidTouchRead()`. Apply a 15% Circle Pad deadzone (`24 / 156`) to match Linux.
+- Expose touch state (`touch_down`, `touch_held`, `touch_x`, `touch_y`, suppressed during scripted autotest), `inject_key_tap(pc_scancode)` (used by the bottom-screen Pause button and `swkbd` commit/cancel), and `request_quit()`.
+- `show_name_keyboard()` (`src/backend/ctr_swkbd.*`) invokes libctru's native `SWKBD_TYPE_WESTERN` applet (max 14 chars, `SWKBD_NOTEMPTY_NOTBLANK`), sanitizes input to Ignition's uppercase ASCII charset, and lets `main.cpp` commit into `MenuState` via `draft_name` + synthetic `Enter` (`28`) without touching `upstream/`.
 - Separate active driving (`in_race && !paused && results_page == 0`) from menus/prompts so `A`/`B` and `D-Pad` do not double-trigger:
   - **Driving**: `A`/`R`/`ZR` = gas, `B`/`L`/`ZL` = brake/reverse, `Y` = turbo/horn (button bit 0), `X` = rear view (button bit 1), `START` = Esc (`1`), `SELECT` = Tab (`15`).
   - **Menus / Prompts / Results**: emit DirectInput scancodes (`Up=200`, `Down=208`, `Left=203`, `Right=205`, `Enter=28`, `Esc=1`, `N=49`, localized `confirm_yes_scan`) mirroring Linux `GamepadUiHints`, while zeroing analog throttle/brake/buttons.
@@ -29,7 +31,7 @@ Covers the non-video HAL implementations in `src/backend/`.
 ## CD Music (`ICdAudio` — `src/backend/ctr_cd_audio.*`)
 - Streams `track02..08.ogg` (integer-only `libvorbisidec`/Tremor via `PkgConfig::VORBISIDEC`) or 16-bit PCM `.wav` from `sdmc:/3ds/RacingDynamite/music/`, synthesizing the CD TOC directly (Track 1 = virtual data track, Track 2..N = audio tracks) with no `libsndfile` or `nlohmann_json`.
 - **Dual-channel hardware streaming (`attach_ndsp_channel(1)`)**: when `ndsp` is active, music streams on dedicated hardware Channel `1` at its native sample rate (`44100 Hz`) via a background worker thread pinned to **Core 1** (`APT_SetAppCpuTimeLimit(30)`, fallback any core) woken by `ndspSetCallback` -> `LightEvent`. Decodes directly in bulk into a 4 × `4096`-frame `linearAlloc` ring (~371.5 ms cushion, `64 KiB` LinRAM), leaving DSP hardware to resample and mix with Channel `0` SFX at zero Core 0 CPU cost (`mix_into()` returns immediately).
-- Core 0 transport calls (`play_range`, `seek_frame`, `resume`, `stop`, `set_audio_enabled`) only update locked state and signal the worker event so track transitions never stall the main thread on SDMC I/O; `set_audio_enabled` mutes Channel `1` in hardware via `ndspChnSetMix`.
+- Core 0 transport calls (`play_range`, `seek_frame`, `resume`, `stop`, `set_audio_enabled`) only update locked state and signal the worker event so track transitions never stall the main thread on SDMC I/O; `set_audio_enabled` and `set_user_muted` combine (`audio_enabled_ && !user_muted_`) to mute Channel `1` in hardware via `ndspChnSetMix` so the bottom-screen touch mute button persists across engine track switches.
 - `probe_media()` caches its TOC scan after the first call because `Engine::update_menu_music()` polls `probe_media()` while playing and the 3DS SD card cannot be hot-swapped while running.
 - When `ndsp` is unavailable, falls back cleanly to the single-stream software `mix_into()` path (used by offline regression checks).
 

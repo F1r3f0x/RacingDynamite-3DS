@@ -4,12 +4,15 @@
 #include <rd/core/hal/video.hpp>
 #include <rd/core/types.hpp>
 
+#include <functional>
 #include <memory>
 
 namespace rd::ctr {
 
 class CtrVideoC3d final : public rd::hal::IVideoOutput {
   public:
+    using BottomDrawFn = std::function<void()>;
+
     CtrVideoC3d();
     ~CtrVideoC3d() override;
 
@@ -21,6 +24,8 @@ class CtrVideoC3d final : public rd::hal::IVideoOutput {
 
     bool set_mode(rd::u32 width, rd::u32 height) override;
     void present(const rd::hal::FrameView& frame) override;
+    void set_bottom_drawer(BottomDrawFn fn);
+    void present_ui_only();
 
     void toggle_aspect() noexcept;
     void toggle_filter() noexcept;
@@ -33,6 +38,8 @@ class CtrVideoC3d final : public rd::hal::IVideoOutput {
     rd::u32 mode_height() const noexcept;
     rd::u64 present_count() const noexcept;
     double last_present_ms() const noexcept;
+    double last_conv_ms() const noexcept;
+    double last_sync_ms() const noexcept;
 
   private:
     struct Impl;

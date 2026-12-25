@@ -27,8 +27,9 @@ class CtrAutoTest {
     void before_tick(const rd::EngineContext& ctx, CtrInput& input);
     void after_tick(rd::Engine& engine, const CtrVideoC3d& video, const CtrAudio& audio,
                     CtrCdAudio& cd_audio, CtrProfile& profile,
-                    double tick_ms, double sim_ms, double rnd_ms, double gpu_ms, double aud_ms,
-                    rd::u64 linear_free_kib);
+                    double tick_ms, double sim_ms, double rnd_ms, double lisa_ms, double hud_ms,
+                    double gpu_ms, double gpu_conv_ms, double gpu_sync_ms, double aud_ms,
+                    rd::u32 draw_cmds, rd::u64 linear_free_kib);
     void write_failure(const rd::EngineContext& ctx, const CtrVideoC3d& video,
                        const CtrAudio& audio, const CtrCdAudio& cd_audio,
                        const CtrProfile& profile, const std::string& reason);
@@ -87,9 +88,14 @@ class CtrAutoTest {
     double race_max_tick_ms_ = 0.0;
     double race_sum_sim_ms_ = 0.0;
     double race_sum_rnd_ms_ = 0.0;
+    double race_sum_lisa_ms_ = 0.0;
+    double race_sum_hud_ms_ = 0.0;
     double race_sum_gpu_ms_ = 0.0;
+    double race_sum_gpu_conv_ms_ = 0.0;
+    double race_sum_gpu_sync_ms_ = 0.0;
     double race_sum_aud_ms_ = 0.0;
     double race_max_aud_ms_ = 0.0;
+    rd::u64 race_sum_draw_cmds_ = 0;
     std::string error_;
 };
 

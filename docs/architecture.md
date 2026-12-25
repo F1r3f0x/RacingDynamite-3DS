@@ -29,12 +29,14 @@ RacingDynamite-3DS/
 └── src/
     ├── md/                         # Module intent per https://srcmd.org/ (entry: src/md/README.md)
     ├── backend/                    # 3DS HAL backend (mirrors upstream/port/backends/sdl3)
-    │   ├── ctr_audio.hpp/.cpp      # IAudioOutput (ndsp 4-buffer linearAlloc ring)
-    │   ├── ctr_backend.hpp/.cpp    # IClock, IInputSource, CtrUiHints
-    │   ├── ctr_cd_audio.hpp/.cpp   # ICdAudio (OGG/WAV streaming via libvorbisidec/Tremor)
+    │   ├── ctr_audio.hpp/.cpp      # IAudioOutput (ndsp Channel 0 SFX ring)
+    │   ├── ctr_backend.hpp/.cpp    # IClock, IInputSource (buttons + touch + key-tap), CtrUiHints
+    │   ├── ctr_bottom_ui.hpp/.cpp  # citro2d bottom-screen touch companion & live race/telemetry UI
+    │   ├── ctr_cd_audio.hpp/.cpp   # ICdAudio (ndsp Channel 1 + Core 1 Tremor OGG/WAV streamer)
     │   ├── ctr_profile.hpp/.cpp    # IGN_WIN.BTZ + GHOSTS/*.GST atomic save/load
+    │   ├── ctr_swkbd.hpp/.cpp      # Native 3DS swkbd applet for player-name entry
     │   ├── ctr_vfs.hpp/.cpp        # IFileSystem (SDMC FAT32, '\' -> '/', texture cache)
-    │   └── ctr_video_c3d.hpp/.cpp  # Top-screen citro3d indexed-to-RGB565 presenter
+    │   └── ctr_video_c3d.hpp/.cpp  # Dual-screen citro3d/citro2d presenter (RGB565 + bottom UI)
     └── app/                        # 3DS entry point (mirrors upstream/port/apps/racing_dynamite)
         ├── autotest.hpp/.cpp       # Automated Azahar/3DS smoke & regression harness
         └── main.cpp                # Startup checks, heap EngineContext, main loop, aptMainLoop()
@@ -60,8 +62,7 @@ RacingDynamite-3DS/
 
 - **Top Screen (`400×240`)**: Game output from `rd::Engine`. Default fresh 3DS profiles to `resolution_mode = 0` (`320×200`) to match the screen and keep software rasterization fast (`640×480` remains supported via `citro3d` downscaling).
 - **Bottom Screen (`320×240`)**:
-  - **Phase 1–2**: `consoleInit(GFX_BOTTOM, ...)` live diagnostics — FPS, tick/render ms, free heap & linear RAM, current game state/track, and clear setup messages if `data/` or `dspfirm.cdc` is missing.
-  - **Phase 3**: `citro2d` touch companion panel (aspect/filter toggles, audio/music controls, telemetry/HUD info) plus native `swkbd` applet for player-name entry.
+  - **Phase 3 (Active)**: GPU-rendered `citro2d` touch companion panel (`CtrBottomUi`) sharing the same `C3D_FrameBegin`/`C3D_FrameEnd(0)` pass as the top screen — live race dashboard (Position, Lap, Gear, Speed, Turbo bar), split `Sim / Rnd(Lisa) / GPU(Conv+Sync) / Aud` telemetry, Controls view toggle, 6 touch buttons (Aspect, Filter, Music Mute, View, Pause/Back, two-tap Exit), plus native `swkbd` applet for driver name entry. `consoleInit(GFX_BOTTOM, ...)` is used only for fatal startup/missing-data errors.
 - **Optional PICA200 3D path (Phase 3)**: If software rasterization (`lisa3d`) misses frame-rate targets on Old 3DS or New 3DS, intercept completed race scenes via `Engine::on_viewport` and submit geometry to `citro3d` without modifying `rd_core`.
 
 ---

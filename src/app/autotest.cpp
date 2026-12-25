@@ -132,8 +132,9 @@ void CtrAutoTest::before_tick(const rd::EngineContext& ctx, CtrInput& input) {
 
 void CtrAutoTest::after_tick(rd::Engine& engine, const CtrVideoC3d& video, const CtrAudio& audio,
                              CtrCdAudio& cd_audio, CtrProfile& profile,
-                             double tick_ms, double sim_ms, double rnd_ms, double gpu_ms,
-                             double aud_ms, rd::u64 linear_free_kib) {
+                             double tick_ms, double sim_ms, double rnd_ms, double lisa_ms,
+                             double hud_ms, double gpu_ms, double gpu_conv_ms, double gpu_sync_ms,
+                             double aud_ms, rd::u32 draw_cmds, rd::u64 linear_free_kib) {
     if (!active_ || finished_) return;
     const auto& ctx = engine.context();
 
@@ -279,9 +280,14 @@ void CtrAutoTest::after_tick(rd::Engine& engine, const CtrVideoC3d& video, const
                     race_max_tick_ms_ = std::max(race_max_tick_ms_, tick_ms);
                     race_sum_sim_ms_ += sim_ms;
                     race_sum_rnd_ms_ += rnd_ms;
+                    race_sum_lisa_ms_ += lisa_ms;
+                    race_sum_hud_ms_ += hud_ms;
                     race_sum_gpu_ms_ += gpu_ms;
+                    race_sum_gpu_conv_ms_ += gpu_conv_ms;
+                    race_sum_gpu_sync_ms_ += gpu_sync_ms;
                     race_sum_aud_ms_ += aud_ms;
                     race_max_aud_ms_ = std::max(race_max_aud_ms_, aud_ms);
+                    race_sum_draw_cmds_ += draw_cmds;
                     if (!ctx.world.physics.empty() && std::abs(ctx.world.physics[0].speed) > 5.0) {
                         ++rolling_ticks_;
                     }
@@ -360,8 +366,14 @@ void CtrAutoTest::write_report(const rd::EngineContext& ctx, const CtrVideoC3d& 
     const double race_avg_tick = (race_ticks_ > 0) ? (race_sum_tick_ms_ / race_ticks_) : 0.0;
     const double race_avg_sim = (race_ticks_ > 0) ? (race_sum_sim_ms_ / race_ticks_) : 0.0;
     const double race_avg_rnd = (race_ticks_ > 0) ? (race_sum_rnd_ms_ / race_ticks_) : 0.0;
+    const double race_avg_lisa = (race_ticks_ > 0) ? (race_sum_lisa_ms_ / race_ticks_) : 0.0;
+    const double race_avg_hud = (race_ticks_ > 0) ? (race_sum_hud_ms_ / race_ticks_) : 0.0;
     const double race_avg_gpu = (race_ticks_ > 0) ? (race_sum_gpu_ms_ / race_ticks_) : 0.0;
+    const double race_avg_gpu_conv = (race_ticks_ > 0) ? (race_sum_gpu_conv_ms_ / race_ticks_) : 0.0;
+    const double race_avg_gpu_sync = (race_ticks_ > 0) ? (race_sum_gpu_sync_ms_ / race_ticks_) : 0.0;
     const double race_avg_aud = (race_ticks_ > 0) ? (race_sum_aud_ms_ / race_ticks_) : 0.0;
+    const double race_avg_cmds =
+        (race_ticks_ > 0) ? (static_cast<double>(race_sum_draw_cmds_) / race_ticks_) : 0.0;
     const rd::u64 min_lin = (min_linear_free_kib_ == ~rd::u64{0}) ? 0 : min_linear_free_kib_;
 
     std::FILE* fp = std::fopen(tmp.c_str(), "wb");
@@ -388,9 +400,14 @@ void CtrAutoTest::write_report(const rd::EngineContext& ctx, const CtrVideoC3d& 
     std::fprintf(fp, "  \"race_max_tick_ms\": %.3f,\n", race_max_tick_ms_);
     std::fprintf(fp, "  \"race_avg_sim_ms\": %.3f,\n", race_avg_sim);
     std::fprintf(fp, "  \"race_avg_rnd_ms\": %.3f,\n", race_avg_rnd);
+    std::fprintf(fp, "  \"race_avg_lisa_ms\": %.3f,\n", race_avg_lisa);
+    std::fprintf(fp, "  \"race_avg_hud_ms\": %.3f,\n", race_avg_hud);
     std::fprintf(fp, "  \"race_avg_gpu_ms\": %.3f,\n", race_avg_gpu);
+    std::fprintf(fp, "  \"race_avg_gpu_conv_ms\": %.3f,\n", race_avg_gpu_conv);
+    std::fprintf(fp, "  \"race_avg_gpu_sync_ms\": %.3f,\n", race_avg_gpu_sync);
     std::fprintf(fp, "  \"race_avg_aud_ms\": %.3f,\n", race_avg_aud);
     std::fprintf(fp, "  \"race_max_aud_ms\": %.3f,\n", race_max_aud_ms_);
+    std::fprintf(fp, "  \"race_avg_draw_cmds\": %.1f,\n", race_avg_cmds);
     std::fprintf(fp, "  \"min_linear_free_kib\": %llu,\n", static_cast<unsigned long long>(min_lin));
     std::fprintf(fp, "  \"audio_available\": %s,\n", audio.available() ? "true" : "false");
     std::fprintf(fp, "  \"audio_sample_rate\": %lu,\n", static_cast<unsigned long>(audio.sample_rate()));

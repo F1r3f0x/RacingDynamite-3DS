@@ -55,6 +55,13 @@ class CtrInput final : public rd::hal::IInputSource {
     bool is_key_held(rd::u8 pc_scancode) const noexcept override { return held_keys_[pc_scancode]; }
     rd::hal::AnalogAxes axes(rd::u32 device_index) const noexcept override;
     bool quit_requested() const noexcept override { return quit_; }
+    void request_quit() noexcept { quit_ = true; }
+    void inject_key_tap(rd::u8 pc_scancode);
+
+    bool touch_down() const noexcept { return touch_down_; }
+    bool touch_held() const noexcept { return touch_held_; }
+    rd::u16 touch_x() const noexcept { return touch_x_; }
+    rd::u16 touch_y() const noexcept { return touch_y_; }
 
     bool consume_aspect_toggle() noexcept {
         const bool v = aspect_toggle_;
@@ -79,6 +86,10 @@ class CtrInput final : public rd::hal::IInputSource {
     rd::u32 held_buttons_ = 0;
     rd::i16 cpad_x_ = 0;
     rd::i16 cpad_y_ = 0;
+    bool touch_down_ = false;
+    bool touch_held_ = false;
+    rd::u16 touch_x_ = 0;
+    rd::u16 touch_y_ = 0;
     bool quit_ = false;
     bool aspect_toggle_ = false;
     bool filter_toggle_ = false;

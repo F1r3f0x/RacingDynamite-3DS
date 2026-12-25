@@ -30,20 +30,29 @@ inline uint16_t pack_rgb565(rd::hal::RgbColor c) noexcept {
 struct CtrVideoC3d::Impl {
     bool initialized = false;
     C3D_RenderTarget* top_target = nullptr;
+    C3D_RenderTarget* bottom_target = nullptr;
+    BottomDrawFn bottom_drawer;
     C3D_Tex tex{};
     bool tex_valid = false;
     Tex3DS_SubTexture subtex{};
     uint16_t* staging[2] = {nullptr, nullptr};
     int buf_idx = 0;
 
+    std::array<rd::hal::RgbColor, 256> last_palette{};
+    std::array<uint16_t, 256> pal565{};
+    bool palette_valid = false;
+
     rd::u32 width = 0;
     rd::u32 height = 0;
     uint16_t tex_w = 0;
     uint16_t tex_h = 0;
+    uint16_t transfer_h = 0;
     bool wide_aspect = false;
     bool linear_filter = true;
     rd::u64 present_count = 0;
     double last_present_ms = 0.0;
+    double last_conv_ms = 0.0;
+    double last_sync_ms = 0.0;
 
     void release_surface() {
         for (int i = 0; i < 2; ++i) {
@@ -56,10 +65,12 @@ struct CtrVideoC3d::Impl {
             C3D_TexDelete(&tex);
             tex_valid = false;
         }
+        palette_valid = false;
         width = 0;
         height = 0;
         tex_w = 0;
         tex_h = 0;
+        transfer_h = 0;
         buf_idx = 0;
     }
 
@@ -67,6 +78,27 @@ struct CtrVideoC3d::Impl {
         if (!tex_valid) return;
         const GPU_TEXTURE_FILTER_PARAM f = linear_filter ? GPU_LINEAR : GPU_NEAREST;
         C3D_TexSetFilter(&tex, f, f);
+    }
+
+    void draw_top_and_bottom() {
+        C2D_TargetClear(top_target, C2D_Color32(0, 0, 0, 255));
+        C2D_SceneBegin(top_target);
+        if (tex_valid && width > 0 && height > 0) {
+            const float x = wide_aspect ? 0.0f : 40.0f;
+            const float y = 0.0f;
+            const float dest_w = wide_aspect ? 400.0f : 320.0f;
+            const float dest_h = 240.0f;
+            const C2D_Image img{&tex, &subtex};
+            C2D_DrawImageAt(img, x, y, 0.5f, nullptr,
+                            dest_w / static_cast<float>(width),
+                            dest_h / static_cast<float>(height));
+        }
+
+        if (bottom_target && bottom_drawer) {
+            C2D_TargetClear(bottom_target, C2D_Color32(16, 20, 28, 255));
+            C2D_SceneBegin(bottom_target);
+            bottom_drawer();
+        }
     }
 };
 
@@ -85,9 +117,12 @@ bool CtrVideoC3d::open() {
     }
     C2D_Prepare();
     impl_->top_target = C2D_CreateScreenTarget(GFX_TOP, GFX_LEFT);
-    if (!impl_->top_target) {
+    impl_->bottom_target = C2D_CreateScreenTarget(GFX_BOTTOM, GFX_LEFT);
+    if (!impl_->top_target || !impl_->bottom_target) {
         C2D_Fini();
         C3D_Fini();
+        impl_->top_target = nullptr;
+        impl_->bottom_target = nullptr;
         return false;
     }
     impl_->initialized = true;
@@ -96,11 +131,17 @@ bool CtrVideoC3d::open() {
 
 void CtrVideoC3d::close() {
     if (!impl_ || !impl_->initialized) return;
+    impl_->bottom_drawer = nullptr;
     impl_->release_surface();
     C2D_Fini();
     C3D_Fini();
     impl_->top_target = nullptr;
+    impl_->bottom_target = nullptr;
     impl_->initialized = false;
+}
+
+void CtrVideoC3d::set_bottom_drawer(BottomDrawFn fn) {
+    impl_->bottom_drawer = std::move(fn);
 }
 
 bool CtrVideoC3d::set_mode(rd::u32 width, rd::u32 height) {
@@ -140,7 +181,25 @@ bool CtrVideoC3d::set_mode(rd::u32 width, rd::u32 height) {
     impl_->height = height;
     impl_->tex_w = tw;
     impl_->tex_h = th;
+    impl_->transfer_h = std::min<uint16_t>(th, static_cast<uint16_t>((height + 7u) & ~7u));
     impl_->buf_idx = 0;
+
+    // Clear the full VRAM texture once so unused bottom rows are black
+    // (prevents GPU_LINEAR bleeding when subsequent frames transfer transfer_h rows).
+    GSPGPU_FlushDataCache(impl_->staging[0], static_cast<::u32>(bytes));
+    C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+    constexpr ::u32 kInitTransferFlags =
+        GX_TRANSFER_FLIP_VERT(0) |
+        GX_TRANSFER_OUT_TILED(1) |
+        GX_TRANSFER_RAW_COPY(0) |
+        GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGB565) |
+        GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB565) |
+        GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO);
+    C3D_SyncDisplayTransfer(
+        reinterpret_cast<::u32*>(impl_->staging[0]), GX_BUFFER_DIM(tw, th),
+        reinterpret_cast<::u32*>(impl_->tex.data), GX_BUFFER_DIM(tw, th),
+        kInitTransferFlags);
+    C3D_FrameEnd(0);
 
     // top > bottom keeps Tex3DS_SubTextureRotated() false; combined with
     // GX_TRANSFER_FLIP_VERT(0), Ignition row 0 lands at the top of the screen.
@@ -165,11 +224,17 @@ void CtrVideoC3d::present(const rd::hal::FrameView& frame) {
 
     const ::u64 t0 = svcGetSystemTick();
 
-    std::array<uint16_t, 256> pal565{};
-    for (std::size_t i = 0; i < 256; ++i) {
-        pal565[i] = pack_rgb565((*frame.palette)[i]);
+    if (!impl_->palette_valid ||
+        std::memcmp(impl_->last_palette.data(), frame.palette->data(),
+                    sizeof(impl_->last_palette)) != 0) {
+        impl_->last_palette = *frame.palette;
+        for (std::size_t i = 0; i < 256; ++i) {
+            impl_->pal565[i] = pack_rgb565(impl_->last_palette[i]);
+        }
+        impl_->palette_valid = true;
     }
 
+    const uint16_t* pal565 = impl_->pal565.data();
     uint16_t* dst_buf = impl_->staging[impl_->buf_idx];
     const rd::u8* src_base = frame.pixels.data();
     const rd::u32 w = impl_->width;
@@ -177,16 +242,34 @@ void CtrVideoC3d::present(const rd::hal::FrameView& frame) {
     const rd::u32 pitch = frame.pitch_bytes;
     const uint16_t tw = impl_->tex_w;
 
-    for (rd::u32 y = 0; y < h; ++y) {
-        const rd::u8* src_row = src_base + std::size_t(y) * pitch;
-        uint16_t* dst_row = dst_buf + std::size_t(y) * tw;
-        for (rd::u32 x = 0; x < w; ++x) {
-            dst_row[x] = pal565[src_row[x]];
+    if ((w & 3u) == 0 && (tw & 1u) == 0) {
+        for (rd::u32 y = 0; y < h; ++y) {
+            const rd::u8* src_row = src_base + std::size_t(y) * pitch;
+            uint32_t* dst32 = reinterpret_cast<uint32_t*>(dst_buf + std::size_t(y) * tw);
+            for (rd::u32 x = 0; x < w; x += 4) {
+                const uint32_t p0 = pal565[src_row[x]];
+                const uint32_t p1 = pal565[src_row[x + 1]];
+                const uint32_t p2 = pal565[src_row[x + 2]];
+                const uint32_t p3 = pal565[src_row[x + 3]];
+                dst32[x >> 1] = p0 | (p1 << 16);
+                dst32[(x >> 1) + 1] = p2 | (p3 << 16);
+            }
+        }
+    } else {
+        for (rd::u32 y = 0; y < h; ++y) {
+            const rd::u8* src_row = src_base + std::size_t(y) * pitch;
+            uint16_t* dst_row = dst_buf + std::size_t(y) * tw;
+            for (rd::u32 x = 0; x < w; ++x) {
+                dst_row[x] = pal565[src_row[x]];
+            }
         }
     }
 
-    const std::size_t bytes = std::size_t(tw) * std::size_t(impl_->tex_h) * sizeof(uint16_t);
+    const uint16_t xfer_h = impl_->transfer_h;
+    const std::size_t bytes = std::size_t(tw) * std::size_t(xfer_h) * sizeof(uint16_t);
     GSPGPU_FlushDataCache(dst_buf, static_cast<::u32>(bytes));
+
+    const ::u64 t_conv = svcGetSystemTick();
 
     // Synchronize with previous GPU frame before overwriting VRAM texture.
     C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
@@ -200,30 +283,29 @@ void CtrVideoC3d::present(const rd::hal::FrameView& frame) {
         GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO);
 
     C3D_SyncDisplayTransfer(
-        reinterpret_cast<::u32*>(dst_buf), GX_BUFFER_DIM(tw, impl_->tex_h),
-        reinterpret_cast<::u32*>(impl_->tex.data), GX_BUFFER_DIM(tw, impl_->tex_h),
+        reinterpret_cast<::u32*>(dst_buf), GX_BUFFER_DIM(tw, xfer_h),
+        reinterpret_cast<::u32*>(impl_->tex.data), GX_BUFFER_DIM(tw, xfer_h),
         kTransferFlags);
 
-    C2D_TargetClear(impl_->top_target, C2D_Color32(0, 0, 0, 255));
-    C2D_SceneBegin(impl_->top_target);
-
-    const float x = impl_->wide_aspect ? 0.0f : 40.0f;
-    const float y = 0.0f;
-    const float dest_w = impl_->wide_aspect ? 400.0f : 320.0f;
-    const float dest_h = 240.0f;
-
-    const C2D_Image img{&impl_->tex, &impl_->subtex};
-    C2D_DrawImageAt(img, x, y, 0.5f, nullptr,
-                    dest_w / static_cast<float>(w),
-                    dest_h / static_cast<float>(h));
+    impl_->draw_top_and_bottom();
 
     C3D_FrameEnd(0);
 
     const ::u64 t1 = svcGetSystemTick();
-    impl_->last_present_ms = static_cast<double>(t1 - t0) * 1000.0 / static_cast<double>(SYSCLOCK_ARM11);
+    constexpr double kMsPerTick = 1000.0 / static_cast<double>(SYSCLOCK_ARM11);
+    impl_->last_conv_ms = static_cast<double>(t_conv - t0) * kMsPerTick;
+    impl_->last_sync_ms = static_cast<double>(t1 - t_conv) * kMsPerTick;
+    impl_->last_present_ms = static_cast<double>(t1 - t0) * kMsPerTick;
 
     impl_->buf_idx ^= 1;
     ++impl_->present_count;
+}
+
+void CtrVideoC3d::present_ui_only() {
+    if (!impl_->initialized) return;
+    C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+    impl_->draw_top_and_bottom();
+    C3D_FrameEnd(0);
 }
 
 void CtrVideoC3d::toggle_aspect() noexcept {
@@ -241,6 +323,8 @@ rd::u32 CtrVideoC3d::mode_width() const noexcept { return impl_->width; }
 rd::u32 CtrVideoC3d::mode_height() const noexcept { return impl_->height; }
 rd::u64 CtrVideoC3d::present_count() const noexcept { return impl_->present_count; }
 double CtrVideoC3d::last_present_ms() const noexcept { return impl_->last_present_ms; }
+double CtrVideoC3d::last_conv_ms() const noexcept { return impl_->last_conv_ms; }
+double CtrVideoC3d::last_sync_ms() const noexcept { return impl_->last_sync_ms; }
 
 bool CtrVideoC3d::save_last_frame_ppm(const char* path) const {
     if (!path || !impl_->tex_valid || impl_->present_count == 0) return false;

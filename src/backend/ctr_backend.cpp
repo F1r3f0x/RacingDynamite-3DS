@@ -62,18 +62,37 @@ void CtrInput::sync_key(rd::u8 code, bool down) {
     events_.push_back(rd::hal::KeyEvent{code, down});
 }
 
+void CtrInput::inject_key_tap(rd::u8 pc_scancode) {
+    if (!pc_scancode) return;
+    events_.push_back(rd::hal::KeyEvent{pc_scancode, true});
+    events_.push_back(rd::hal::KeyEvent{pc_scancode, false});
+}
+
 void CtrInput::poll() {
     hidScanInput();
     ::u32 held = hidKeysHeld();
     ::u32 down = hidKeysDown();
     circlePosition cpad{};
     hidCircleRead(&cpad);
+    touchPosition touch{};
+    hidTouchRead(&touch);
 
     if (scripted_enabled_) {
         held = scripted_held_;
         down = scripted_down_;
         cpad.dx = scripted_cpad_x_;
         cpad.dy = scripted_cpad_y_;
+        touch_down_ = false;
+        touch_held_ = false;
+        touch_x_ = 0;
+        touch_y_ = 0;
+    } else {
+        touch_down_ = (down & KEY_TOUCH) != 0;
+        touch_held_ = (held & KEY_TOUCH) != 0;
+        if (touch_held_ || touch_down_) {
+            touch_x_ = touch.px;
+            touch_y_ = touch.py;
+        }
     }
 
     held_buttons_ = held;

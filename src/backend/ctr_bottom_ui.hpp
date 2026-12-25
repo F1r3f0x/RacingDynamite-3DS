@@ -1,0 +1,87 @@
+#ifndef RD_CTR_BOTTOM_UI_HPP
+#define RD_CTR_BOTTOM_UI_HPP
+
+#include <rd/core/types.hpp>
+
+#include <memory>
+
+namespace rd::ctr {
+
+struct BottomUiTelemetry {
+    bool is_new_3ds = false;
+    bool in_race = false;
+    bool paused = false;
+    const char* state_label = "Menu";
+    rd::i32 menu_page = 0;
+
+    double fps = 0.0;
+    double tick_ms = 0.0;
+    double sim_ms = 0.0;
+    double rnd_ms = 0.0;
+    double lisa_ms = 0.0;
+    double hud_ms = 0.0;
+    double gpu_conv_ms = 0.0;
+    double gpu_sync_ms = 0.0;
+    double aud_ms = 0.0;
+
+    rd::u32 draw_cmds = 0;
+    rd::u32 mode_w = 320;
+    rd::u32 mode_h = 200;
+    rd::u64 linram_free_kib = 0;
+
+    bool wide_aspect = false;
+    bool linear_filter = true;
+
+    bool audio_available = false;
+    rd::u32 audio_rate = 0;
+    rd::i32 music_tracks = 0;
+    rd::i32 music_track = 0;
+    bool music_playing = false;
+    bool music_hw = false;
+    int music_core = -1;
+    bool music_muted = false;
+
+    rd::u32 profile_saves = 0;
+
+    // Live race telemetry (valid when in_race == true).
+    double speed_metric = 0.0;
+    rd::i32 gear = 0;
+    rd::i32 lap = 0;
+    rd::i32 rank = 0;
+    double turbo_charge = 0.0;
+};
+
+struct BottomUiActions {
+    bool toggle_aspect = false;
+    bool toggle_filter = false;
+    bool toggle_music_mute = false;
+    bool toggle_pause = false;
+    bool request_exit = false;
+    bool ui_dirty = false;
+};
+
+class CtrBottomUi {
+  public:
+    CtrBottomUi();
+    ~CtrBottomUi();
+
+    CtrBottomUi(const CtrBottomUi&) = delete;
+    CtrBottomUi& operator=(const CtrBottomUi&) = delete;
+
+    bool init();
+    void shutdown();
+
+    BottomUiActions handle_touch(bool down, bool held, rd::u16 x, rd::u16 y, rd::u64 now_ms,
+                                 bool in_race);
+    void update_telemetry(const BottomUiTelemetry& t, rd::u64 now_ms);
+    void mark_dirty() noexcept;
+    void draw() const;
+
+  private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace rd::ctr
+
+#endif // RD_CTR_BOTTOM_UI_HPP

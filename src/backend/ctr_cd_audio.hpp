@@ -35,6 +35,8 @@ class CtrCdAudio final : public rd::hal::ICdAudio {
     rd::i32 current_track() const noexcept override;
     bool is_playing() const noexcept override;
     bool set_audio_enabled(bool enabled) override;
+    void set_user_muted(bool muted);
+    bool user_muted() const noexcept;
     bool seek_frame(rd::i32 frame) override;
     bool play_range(rd::i32 first, rd::i32 last_inclusive) override;
     bool resume() override;
@@ -68,6 +70,7 @@ class CtrCdAudio final : public rd::hal::ICdAudio {
     bool media_present_ = false;
     bool playing_ = false;
     bool audio_enabled_ = true;
+    bool user_muted_ = false;
     rd::i32 leadout_frame_ = 0;
     rd::i32 current_frame_ = 0;
     rd::i32 current_track_ = 0;
