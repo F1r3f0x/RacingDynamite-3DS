@@ -5,8 +5,8 @@
 .fvec mvp[4]
 .fvec zBias
 
-; Constants (0, 1, 0, 0)
-.constf myconst(0.0, 1.0, 0.0, 0.0)
+; Constants (0, 1, 1/1024, 0)
+.constf myconst(0.0, 1.0, 0.0009765625, 0.0)
 
 ; Outputs
 .out outpos position
@@ -26,7 +26,7 @@
 	mul r1.x, zBias.x, r0.w
 	add r0.z, r0.z, r1.x
 	mov outpos, r0
-	mov outtc0.xy, intex
+	mul outtc0.xy, myconst.zz, intex
 	mov outtc0.zw, myconst.xy
 	mul outclr, tintClr, inclr
 	end
