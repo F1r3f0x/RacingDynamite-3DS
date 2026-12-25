@@ -90,7 +90,7 @@ Mirror the `GamepadUiHints` state machine from `upstream/port/backends/sdl3/sdl_
 | **No `unsigned __int128` / slow software x87 on ARM32** | 3DS builds default to native ARM11 VFPv2 hardware `double` (`-DRD_SOFT_EXT80=OFF` + `RD_USE_SOFT_EXT80=0`) for playable performance on Old 3DS and New 3DS. `-DRD_SOFT_EXT80=ON` remains supported (via the upstream 64-bit-limb `u128` fallback in `ext80.cpp`, verified via `rd_ext80_tests` with `-DRD_FORCE_PORTABLE_U128=1`) if x87-exact determinism is desired. |
 | **No Linux `O_PATH` / `unlinkat` / `mkstemp` on newlib** | `CtrProfile` uses standard `std::fopen`, temp file write, `std::rename`, and `std::remove`. |
 | **Missing `dspfirm.cdc` or `data/`** | Print clear diagnostics on the bottom console and exit cleanly (for missing `data/`) or continue silently (for missing `dspfirm.cdc`). |
-| **Compiler flags** | Keep `rd_core`'s semantic flags (`-fsigned-char -fwrapv -ffp-contract=off -fno-fast-math -fno-strict-aliasing`) intact across the 3DS build. |
+| **Compiler flags** | Keep `rd_core`'s semantic flags (`-fsigned-char -fwrapv -ffp-contract=off -fno-fast-math -fno-strict-aliasing`) intact across the 3DS build, layered with `-O3 -flto=auto` (at both compile and link time) so GCC can inline across `rd_core`'s ~140 translation units. |
 
 ---
 

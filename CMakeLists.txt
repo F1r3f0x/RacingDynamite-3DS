@@ -15,6 +15,7 @@ if(NINTENDO_3DS)
     if(NOT RD_SOFT_EXT80)
         target_compile_definitions(rd_core PUBLIC RD_USE_SOFT_EXT80=0)
     endif()
+    target_compile_options(rd_core PRIVATE -O3 -flto=auto)
 
     add_executable(RacingDynamite
         src/app/autotest.cpp
@@ -24,6 +25,11 @@ if(NINTENDO_3DS)
         src/backend/ctr_video_c3d.cpp
     )
     target_include_directories(RacingDynamite PRIVATE src)
+    target_compile_options(RacingDynamite PRIVATE -O3 -flto=auto)
+    target_link_options(RacingDynamite PRIVATE
+        -O3 -flto=auto
+        -fsigned-char -fwrapv -ffp-contract=off -fno-fast-math -fno-strict-aliasing
+    )
     target_link_libraries(RacingDynamite PRIVATE rd_core citro2d citro3d ctru m)
 
     ctr_generate_smdh(

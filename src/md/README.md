@@ -6,7 +6,7 @@ Key subtleties across this module:
 - Keep `upstream/` immutable. Put all 3DS logic in `src/`.
 - Support both Old 3DS (268 MHz ARM11, ~64 MB app RAM) and New 3DS (804 MHz + L2 cache, ~124 MB app RAM).
 - Always allocate `rd::EngineContext` on the heap (`std::make_unique`) and set `__stacksize__` >= `512 * 1024`. The default 3DS stack (~32 KB) will overflow immediately.
-- Preserve `rd_core` math and aliasing flags (`-fsigned-char -fwrapv -ffp-contract=off -fno-fast-math -fno-strict-aliasing`). 3DS builds default to `-DRD_SOFT_EXT80=OFF` (`RD_USE_SOFT_EXT80=0`) so ARM11 VFPv2 hardware `double` is used instead of software 80-bit emulation.
+- Preserve `rd_core` math and aliasing flags (`-fsigned-char -fwrapv -ffp-contract=off -fno-fast-math -fno-strict-aliasing`). 3DS builds default to `-DRD_SOFT_EXT80=OFF` (`RD_USE_SOFT_EXT80=0`) for ARM11 VFPv2 hardware `double` and enable `-O3 -flto=auto` (passing the semantic flags at link time too) for cross-TU inlining.
 
 Formal design and status live in [docs/architecture.md](../../docs/architecture.md) and [docs/roadmap.md](../../docs/roadmap.md).
 
