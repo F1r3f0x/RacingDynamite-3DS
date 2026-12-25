@@ -1,0 +1,25 @@
+; PICA200 clip-space 3D vertex shader for Racing Dynamite 3DS
+
+; Uniforms
+.fvec tintClr
+
+; Constants (1/255, 0, 1, 0)
+.constf myconst(0.00392156862745, 0.0, 1.0, 0.0)
+
+; Outputs
+.out outpos position
+.out outtc0 texcoord0
+.out outclr color
+
+; Inputs
+.alias inpos v0
+.alias intex v1
+.alias inclr v2
+
+.proc main
+	mov outpos, inpos
+	mov outtc0, intex
+	mul r0, myconst.xxxx, inclr
+	mul outclr, tintClr, r0
+	end
+.end

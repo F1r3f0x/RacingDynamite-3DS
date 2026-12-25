@@ -25,11 +25,17 @@ class CtrVideoC3d final : public rd::hal::IVideoOutput {
     bool set_mode(rd::u32 width, rd::u32 height) override;
     void present(const rd::hal::FrameView& frame) override;
     void set_bottom_drawer(BottomDrawFn fn);
+    void set_suppress_present(bool suppress) noexcept;
+    void clear_hud_overlay() noexcept;
+    void update_hud_overlay(const rd::hal::FrameView& frame);
+    void present_pica_race(const std::function<void()>& prepare_fn,
+                           const std::function<void()>& draw_3d_fn, bool draw_hud);
     void present_ui_only();
 
     void toggle_aspect() noexcept;
     void toggle_filter() noexcept;
     bool save_last_frame_ppm(const char* path) const;
+    bool save_top_framebuffer_ppm(const char* path) const;
     bool last_frame_has_content() const noexcept;
 
     bool is_wide() const noexcept;

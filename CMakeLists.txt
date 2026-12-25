@@ -17,6 +17,9 @@ if(NINTENDO_3DS)
     endif()
     target_compile_options(rd_core PRIVATE -O3 -flto=auto)
 
+    ctr_add_shader_library(rd_pica_race3d_vsh src/shaders/race3d.v.pica)
+    dkp_add_embedded_binary_library(rd_pica_shaders rd_pica_race3d_vsh)
+
     add_executable(RacingDynamite
         src/app/autotest.cpp
         src/app/main.cpp
@@ -24,21 +27,26 @@ if(NINTENDO_3DS)
         src/backend/ctr_backend.cpp
         src/backend/ctr_bottom_ui.cpp
         src/backend/ctr_cd_audio.cpp
+        src/backend/ctr_log.cpp
         src/backend/ctr_profile.cpp
+        src/backend/ctr_race_pica.cpp
         src/backend/ctr_swkbd.cpp
         src/backend/ctr_vfs.cpp
         src/backend/ctr_video_c3d.cpp
+        upstream/port/enhanced/src/enhanced_clock.cpp
+        upstream/port/enhanced/src/interpolation.cpp
+        upstream/port/enhanced/src/lut_blend.cpp
     )
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(VORBISIDEC REQUIRED IMPORTED_TARGET vorbisidec)
 
-    target_include_directories(RacingDynamite PRIVATE src)
+    target_include_directories(RacingDynamite PRIVATE src upstream/port/enhanced/include)
     target_compile_options(RacingDynamite PRIVATE -O3 -flto=auto)
     target_link_options(RacingDynamite PRIVATE
         -O3 -flto=auto
         -fsigned-char -fwrapv -ffp-contract=off -fno-fast-math -fno-strict-aliasing
     )
-    target_link_libraries(RacingDynamite PRIVATE rd_core citro2d citro3d PkgConfig::VORBISIDEC ctru m)
+    target_link_libraries(RacingDynamite PRIVATE rd_core rd_pica_shaders citro2d citro3d PkgConfig::VORBISIDEC ctru m)
 
     ctr_generate_smdh(
         OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/RacingDynamite.smdh"

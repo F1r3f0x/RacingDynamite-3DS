@@ -209,6 +209,9 @@ def main(argv: list[str]) -> int:
 
     args.out.mkdir(parents=True, exist_ok=True)
     shutil.copy2(report_sd, args.out / "report.json")
+    debug_log_sd = sd_out / "debug.log"
+    if debug_log_sd.is_file():
+        shutil.copy2(debug_log_sd, args.out / "debug.log")
 
     expected_shots = ["01_lang", "02_intro", "03_menu", "04_race", "05_pause"]
     shot_stats: dict[str, dict[str, float | int]] = {}
@@ -289,6 +292,11 @@ def main(argv: list[str]) -> int:
         f"(Conv={report.get('race_avg_gpu_conv_ms')} + Sync={report.get('race_avg_gpu_sync_ms')}), "
         f"Aud={report.get('race_avg_aud_ms')} ms (max={report.get('race_max_aud_ms')} ms)"
     )
+    if report.get("pica_enabled"):
+        print(
+            f"PICA200 3D:     enabled=True build={report.get('race_avg_pica_ms')} ms, "
+            f"tris={report.get('race_avg_pica_tris')}, batches={report.get('race_avg_pica_batches')}"
+        )
     print(f"Min LinRAM:     {report.get('min_linear_free_kib')} KiB free")
     print(
         f"Audio:          available={report.get('audio_available')} "

@@ -94,10 +94,16 @@ void CtrAutoTest::queue_tap(rd::u32 button_mask) noexcept {
     tap_phase_ = 1;
 }
 
-void CtrAutoTest::capture_frame(const CtrVideoC3d& video, const char* filename) {
+void CtrAutoTest::capture_frame(const CtrVideoC3d& video, const char* filename, bool from_top_fb) {
     if (!capture_enabled_ || !filename) return;
     const std::string path = out_dir_ + "/" + filename;
-    video.save_last_frame_ppm(path.c_str());
+    if (from_top_fb) {
+        if (!video.save_top_framebuffer_ppm(path.c_str())) {
+            video.save_last_frame_ppm(path.c_str());
+        }
+    } else {
+        video.save_last_frame_ppm(path.c_str());
+    }
 }
 
 void CtrAutoTest::before_tick(const rd::EngineContext& ctx, CtrInput& input) {
@@ -134,7 +140,9 @@ void CtrAutoTest::after_tick(rd::Engine& engine, const CtrVideoC3d& video, const
                              CtrCdAudio& cd_audio, CtrProfile& profile,
                              double tick_ms, double sim_ms, double rnd_ms, double lisa_ms,
                              double hud_ms, double gpu_ms, double gpu_conv_ms, double gpu_sync_ms,
-                             double aud_ms, rd::u32 draw_cmds, rd::u64 linear_free_kib) {
+                             double aud_ms, rd::u32 draw_cmds, bool pica_enabled,
+                             double pica_build_ms, rd::u32 pica_tris, rd::u32 pica_batches,
+                             rd::u64 linear_free_kib) {
     if (!active_ || finished_) return;
     const auto& ctx = engine.context();
 
@@ -288,6 +296,10 @@ void CtrAutoTest::after_tick(rd::Engine& engine, const CtrVideoC3d& video, const
                     race_sum_aud_ms_ += aud_ms;
                     race_max_aud_ms_ = std::max(race_max_aud_ms_, aud_ms);
                     race_sum_draw_cmds_ += draw_cmds;
+                    pica_enabled_ = pica_enabled;
+                    race_sum_pica_ms_ += pica_build_ms;
+                    race_sum_pica_tris_ += pica_tris;
+                    race_sum_pica_batches_ += pica_batches;
                     if (!ctx.world.physics.empty() && std::abs(ctx.world.physics[0].speed) > 5.0) {
                         ++rolling_ticks_;
                     }
@@ -295,7 +307,7 @@ void CtrAutoTest::after_tick(rd::Engine& engine, const CtrVideoC3d& video, const
                                        (race_ticks_ >= std::max(target_race_ticks_ * 2, 400));
                     if (ready) {
                         if (!race_captured_) {
-                            capture_frame(video, "04_race.ppm");
+                            capture_frame(video, "04_race.ppm", pica_enabled);
                             race_captured_ = true;
                         }
                         queue_tap(KEY_START);
@@ -374,6 +386,11 @@ void CtrAutoTest::write_report(const rd::EngineContext& ctx, const CtrVideoC3d& 
     const double race_avg_aud = (race_ticks_ > 0) ? (race_sum_aud_ms_ / race_ticks_) : 0.0;
     const double race_avg_cmds =
         (race_ticks_ > 0) ? (static_cast<double>(race_sum_draw_cmds_) / race_ticks_) : 0.0;
+    const double race_avg_pica_ms = (race_ticks_ > 0) ? (race_sum_pica_ms_ / race_ticks_) : 0.0;
+    const double race_avg_pica_tris =
+        (race_ticks_ > 0) ? (static_cast<double>(race_sum_pica_tris_) / race_ticks_) : 0.0;
+    const double race_avg_pica_batches =
+        (race_ticks_ > 0) ? (static_cast<double>(race_sum_pica_batches_) / race_ticks_) : 0.0;
     const rd::u64 min_lin = (min_linear_free_kib_ == ~rd::u64{0}) ? 0 : min_linear_free_kib_;
 
     std::FILE* fp = std::fopen(tmp.c_str(), "wb");
@@ -408,6 +425,10 @@ void CtrAutoTest::write_report(const rd::EngineContext& ctx, const CtrVideoC3d& 
     std::fprintf(fp, "  \"race_avg_aud_ms\": %.3f,\n", race_avg_aud);
     std::fprintf(fp, "  \"race_max_aud_ms\": %.3f,\n", race_max_aud_ms_);
     std::fprintf(fp, "  \"race_avg_draw_cmds\": %.1f,\n", race_avg_cmds);
+    std::fprintf(fp, "  \"pica_enabled\": %s,\n", pica_enabled_ ? "true" : "false");
+    std::fprintf(fp, "  \"race_avg_pica_ms\": %.3f,\n", race_avg_pica_ms);
+    std::fprintf(fp, "  \"race_avg_pica_tris\": %.1f,\n", race_avg_pica_tris);
+    std::fprintf(fp, "  \"race_avg_pica_batches\": %.1f,\n", race_avg_pica_batches);
     std::fprintf(fp, "  \"min_linear_free_kib\": %llu,\n", static_cast<unsigned long long>(min_lin));
     std::fprintf(fp, "  \"audio_available\": %s,\n", audio.available() ? "true" : "false");
     std::fprintf(fp, "  \"audio_sample_rate\": %lu,\n", static_cast<unsigned long>(audio.sample_rate()));

@@ -3,13 +3,17 @@
 #include "backend/ctr_backend.hpp"
 #include "backend/ctr_bottom_ui.hpp"
 #include "backend/ctr_cd_audio.hpp"
+#include "backend/ctr_log.hpp"
 #include "backend/ctr_profile.hpp"
+#include "backend/ctr_race_pica.hpp"
 #include "backend/ctr_swkbd.hpp"
 #include "backend/ctr_vfs.hpp"
 #include "backend/ctr_video_c3d.hpp"
 
 #include <rd/core/engine.hpp>
 #include <rd/core/hal/network.hpp>
+#include <rd/enhanced/enhanced_clock.hpp>
+#include <rd/enhanced/interpolation.hpp>
 
 #include <3ds.h>
 
@@ -19,9 +23,12 @@
 #include <memory>
 #include <string>
 
-// Reserve 512 KiB main thread stack (default 3DS stack is ~32 KiB).
+// Reserve 512 KiB main thread stack (default 3DS stack is ~32 KiB) and 16 MiB linear FCRAM
+// (~2x peak GPU/audio usage) so Old 3DS gets ~44 MiB application heap instead of libctru's
+// default 24 MiB cap.
 extern "C" {
 ::u32 __stacksize__ = 512 * 1024;
+::u32 __ctru_linear_heap_size = 16 * 1024 * 1024;
 }
 
 namespace {
@@ -55,6 +62,18 @@ const char* describe_state(const rd::EngineContext& ctx) noexcept {
     return "Menu";
 }
 
+void set_lisa_software_passes(rd::EngineContext& ctx, bool enabled) noexcept {
+    const rd::i32 v = enabled ? 1 : 0;
+    ctx.lisa.camera.render_pass_options[1] = v;
+    ctx.lisa.camera.render_pass_options[2] = v;
+    ctx.lisa.camera.render_pass_options[6] = v;
+    ctx.lisa.camera.render_pass_options[7] = v;
+    if (!enabled) {
+        ctx.lisa.draw_commands.clear();
+        ctx.lisa.raster_packet_storage.clear();
+    }
+}
+
 } // namespace
 
 int main(int, char**) {
@@ -73,11 +92,34 @@ int main(int, char**) {
         autotest.set_hardware_info(is_new_3ds);
     }
 
+    if (autotest.active()) {
+        const std::string log_path = autotest.out_dir() + "/debug.log";
+        rd::ctr::log_open(log_path.c_str(), false);
+    } else {
+        rd::ctr::log_open("sdmc:/3ds/RacingDynamite/debug.log", true);
+    }
+    {
+        const auto m = rd::ctr::query_mem_stats();
+        rd::ctr::log_printf("BOOT",
+                            "Racing Dynamite 3DS | model=%s autotest=%d net_log=%d stack=%lu KiB "
+                            "heap=%lu/%lu KiB lin_free=%lu/%lu KiB vram_free=%lu KiB",
+                            is_new_3ds ? "New3DS" : "Old3DS", autotest.active() ? 1 : 0,
+                            rd::ctr::log_net_connected() ? 1 : 0,
+                            static_cast<unsigned long>(__stacksize__ / 1024u),
+                            static_cast<unsigned long>(m.heap_used_kib),
+                            static_cast<unsigned long>(m.heap_total_kib),
+                            static_cast<unsigned long>(m.linear_free_kib),
+                            static_cast<unsigned long>(m.linear_total_kib),
+                            static_cast<unsigned long>(m.vram_free_kib));
+    }
+
     const std::string profile_dir =
         autotest.active() ? autotest.profile_dir() : "sdmc:/3ds/RacingDynamite/profile";
 
     rd::ctr::CtrVfs vfs("sdmc:/3ds/RacingDynamite/data", profile_dir);
     if (!vfs.has_required_data()) {
+        rd::ctr::log_printf("BOOT", "ERROR: missing required Ignition data in sdmc:/3ds/RacingDynamite/data");
+        rd::ctr::log_close();
         wait_for_start_exit(
             "Missing Ignition game data!",
             "Expected: sdmc:/3ds/RacingDynamite/data/",
@@ -88,6 +130,8 @@ int main(int, char**) {
 
     rd::ctr::CtrVideoC3d video;
     if (!video.open()) {
+        rd::ctr::log_printf("BOOT", "ERROR: CtrVideoC3d::open() failed");
+        rd::ctr::log_close();
         wait_for_start_exit(
             "Failed to initialize citro3d/citro2d!",
             "Check GPU/VRAM availability.",
@@ -97,28 +141,43 @@ int main(int, char**) {
     }
 
     rd::ctr::CtrBottomUi bottom_ui;
-    if (bottom_ui.init()) {
+    const bool bottom_ok = bottom_ui.init();
+    if (bottom_ok) {
         video.set_bottom_drawer([&] { bottom_ui.draw(); });
     }
+    rd::ctr::log_printf("INIT", "bottom_ui=%d", bottom_ok ? 1 : 0);
+
+    rd::ctr::CtrRaceRendererPica pica_race;
+    const bool pica_ready = pica_race.init();
+    bool pica_enabled = pica_ready;
+    rd::ctr::log_printf("INIT", "pica_race=%d", pica_ready ? 1 : 0);
 
     rd::ctr::CtrAudio audio;
     const rd::u32 desired_rate = is_new_3ds ? 44100u : 22050u;
     audio.open(desired_rate);
+    rd::ctr::log_printf("INIT", "audio=%d rate=%lu Hz", audio.available() ? 1 : 0,
+                        static_cast<unsigned long>(audio.sample_rate()));
 
     rd::ctr::CtrCdAudio cd_audio("sdmc:/3ds/RacingDynamite/music");
     cd_audio.probe_media();
     if (audio.available() && cd_audio.media_present()) {
         cd_audio.attach_ndsp_channel(1);
     }
+    rd::ctr::log_printf("INIT", "music media=%d tracks=%ld hw=%d core=%d",
+                        cd_audio.media_present() ? 1 : 0,
+                        static_cast<long>(cd_audio.audio_track_count()),
+                        cd_audio.hw_streaming() ? 1 : 0, cd_audio.hw_thread_core());
 
     rd::ctr::CtrVfs texture_cache(profile_dir, profile_dir);
-    rd::ctr::CtrClock clock;
+    rd::ctr::CtrClock real_clock;
+    rd::enhanced::EnhancedClock enh_clock;
+    rd::enhanced::InterpolationState interp;
     rd::ctr::CtrInput input;
     rd::hal::NullNetworkTransport null_net;
 
     // EngineContext is large; always allocate on the heap on 3DS.
     auto ctx = std::make_unique<rd::EngineContext>();
-    ctx->services.clock = &clock;
+    ctx->services.clock = &enh_clock;
     ctx->services.video = &video;
     ctx->services.input = &input;
     ctx->services.vfs = &vfs;
@@ -136,7 +195,11 @@ int main(int, char**) {
 
     rd::Engine engine(*ctx);
     if (!engine.init()) {
+        rd::ctr::log_printf("INIT", "ERROR: engine.init() failed: %s",
+                            ctx->world.load_error.empty() ? "(none)" : ctx->world.load_error.c_str());
+        rd::ctr::log_close();
         audio.close();
+        pica_race.shutdown();
         bottom_ui.shutdown();
         video.close();
         wait_for_start_exit(
@@ -155,6 +218,17 @@ int main(int, char**) {
         ctx->menu.values[10][0] = 0;
         ctx->world.settings.resolution_mode = 0;
     }
+    {
+        const auto m = rd::ctr::query_mem_stats();
+        rd::ctr::log_printf("INIT",
+                            "engine=ok profile=%d res_mode=%ld | heap=%lu/%lu KiB lin_free=%lu KiB vram_free=%lu KiB",
+                            loaded_profile ? 1 : 0,
+                            static_cast<long>(ctx->world.settings.resolution_mode),
+                            static_cast<unsigned long>(m.heap_used_kib),
+                            static_cast<unsigned long>(m.heap_total_kib),
+                            static_cast<unsigned long>(m.linear_free_kib),
+                            static_cast<unsigned long>(m.vram_free_kib));
+    }
     engine.on_menu_settings_applied = [&] { profile.store(engine); };
     engine.on_best_trial = [&](const rd::formats::GstGhost& best) { profile.save_trial(best); };
 
@@ -162,16 +236,25 @@ int main(int, char**) {
 
     rd::u64 render_start_ns = 0;
     rd::u64 viewport_done_ns = 0;
+    bool pica_viewport_clear = false;
     engine.on_entry = [&](std::string_view name, rd::u32) {
         if (name == "Race_RenderViewportFrame") {
-            render_start_ns = clock.monotonic_ns();
+            render_start_ns = real_clock.monotonic_ns();
         }
     };
     engine.on_viewport = [&](std::size_t) {
-        viewport_done_ns = clock.monotonic_ns();
+        viewport_done_ns = real_clock.monotonic_ns();
+        if (pica_viewport_clear && !ctx->primary_surface.pixels.empty()) {
+            // Clear to palette index 0 (transparent key) right before rd_core::draw_hud()
+            // so the authentic 2D Ignition HUD composites cleanly over PICA200 3D.
+            std::memset(ctx->primary_surface.pixels.data(), 0,
+                        ctx->primary_surface.pixels.size());
+        }
     };
 
-    rd::u64 last_fps_ms = clock.real_ms();
+    rd::u64 prev_loop_ns = real_clock.monotonic_ns();
+    rd::u64 last_fps_ms = real_clock.real_ms();
+    rd::u64 last_log_ms = last_fps_ms;
     rd::u64 last_presents = 0;
     double fps = 0.0;
     double last_tick_ms = 0.0;
@@ -183,11 +266,23 @@ int main(int, char**) {
     double last_gpu_sync_ms = 0.0;
     double last_aud_ms = 0.0;
     rd::u32 last_draw_cmds = 0;
+    bool was_pica_race = false;
     bool prev_editing_name = false;
     bool save_after_name_commit = false;
     bool error_exit = false;
+    const char* prev_state_label = nullptr;
+    rd::i32 prev_menu_page = -1;
+    rd::i32 prev_track_idx = -1;
+    rd::i32 prev_results_page = -1;
+    bool prev_in_race = false;
+    bool prev_paused = false;
+    bool prev_pica_active = false;
 
     while (aptMainLoop()) {
+        const rd::u64 loop_now_ns = real_clock.monotonic_ns();
+        const rd::u64 dt_ns = (loop_now_ns >= prev_loop_ns) ? (loop_now_ns - prev_loop_ns) : 0ull;
+        prev_loop_ns = loop_now_ns;
+
         const auto& w = ctx->world;
         const bool in_race = ctx->game.in_race != 0;
         const bool paused = ctx->platform.race_paused != 0;
@@ -218,42 +313,198 @@ int main(int, char**) {
             bottom_ui.mark_dirty();
         }
 
-        const rd::u64 touch_now_ms = clock.real_ms();
+        const rd::u64 touch_now_ms = real_clock.real_ms();
         const auto ui_actions = bottom_ui.handle_touch(
             input.touch_down(), input.touch_held(), input.touch_x(), input.touch_y(),
             touch_now_ms, in_race);
-        if (ui_actions.toggle_aspect) video.toggle_aspect();
-        if (ui_actions.toggle_filter) video.toggle_filter();
-        if (ui_actions.toggle_music_mute) cd_audio.set_user_muted(!cd_audio.user_muted());
+        if (ui_actions.toggle_renderer && pica_ready) {
+            pica_enabled = !pica_enabled;
+            interp.reset();
+            if (!pica_enabled) {
+                set_lisa_software_passes(*ctx, true);
+                video.set_suppress_present(false);
+            }
+            rd::ctr::log_printf("UI", "toggle_renderer -> %s", pica_enabled ? "PICA3D" : "Software");
+            bottom_ui.mark_dirty();
+        }
+        if (ui_actions.toggle_aspect) {
+            video.toggle_aspect();
+            rd::ctr::log_printf("UI", "toggle_aspect -> %s", video.is_wide() ? "16:9" : "4:3");
+        }
+        if (ui_actions.toggle_filter) {
+            video.toggle_filter();
+            rd::ctr::log_printf("UI", "toggle_filter -> %s", video.is_linear() ? "Linear" : "Nearest");
+        }
+        if (ui_actions.toggle_music_mute) {
+            cd_audio.set_user_muted(!cd_audio.user_muted());
+            rd::ctr::log_printf("UI", "toggle_music_mute -> %d", cd_audio.user_muted() ? 1 : 0);
+        }
         if (ui_actions.toggle_pause) input.inject_key_tap(1); // Esc / START
-        if (ui_actions.request_exit) input.request_quit();
+        if (ui_actions.request_exit) {
+            rd::ctr::log_printf("UI", "exit requested via bottom button");
+            input.request_quit();
+        }
 
         if (input.quit_requested()) break;
 
-        clock.begin_frame(50);
-        render_start_ns = 0;
-        viewport_done_ns = 0;
-        const rd::u64 prev_presents = video.present_count();
-        const rd::u64 t0 = clock.monotonic_ns();
-        const bool ok = engine.tick();
-        const rd::u64 t1 = clock.monotonic_ns();
-        const bool presented = (video.present_count() > prev_presents);
-        const double tick_ms = static_cast<double>(t1 - t0) / 1'000'000.0;
-        const double gpu_ms = presented ? video.last_present_ms() : 0.0;
-        const double gpu_conv_ms = presented ? video.last_conv_ms() : 0.0;
-        const double gpu_sync_ms = presented ? video.last_sync_ms() : 0.0;
-        const double rnd_ms = (render_start_ns > 0)
-                                  ? static_cast<double>(t1 - render_start_ns) / 1'000'000.0
-                                  : 0.0;
-        const double lisa_ms =
-            (render_start_ns > 0 && viewport_done_ns > render_start_ns)
-                ? static_cast<double>(viewport_done_ns - render_start_ns) / 1'000'000.0
-                : 0.0;
-        const double hud_ms = (viewport_done_ns > 0 && t1 >= viewport_done_ns)
-                                  ? static_cast<double>(t1 - viewport_done_ns) / 1'000'000.0
-                                  : 0.0;
-        const double sim_ms = std::max(0.0, tick_ms - rnd_ms - gpu_ms);
-        const rd::u32 draw_cmds = static_cast<rd::u32>(ctx->lisa.draw_commands.size());
+        const bool pica_race_active = pica_enabled && pica_ready && in_race &&
+                                      ctx->world.timing.active && !paused && page == 0 &&
+                                      !ctx->world.racers.empty() && !ctx->world.cameras.empty();
+
+        bool ok = true;
+        bool presented = false;
+        double tick_ms = 0.0;
+        double sim_ms = 0.0;
+        double rnd_ms = 0.0;
+        double lisa_ms = 0.0;
+        double hud_ms = 0.0;
+        double gpu_ms = 0.0;
+        double gpu_conv_ms = 0.0;
+        double gpu_sync_ms = 0.0;
+        rd::u32 draw_cmds = 0;
+
+        if (pica_race_active) {
+            if (!was_pica_race) {
+                enh_clock.enter_race_mode();
+                interp.reset();
+            }
+            was_pica_race = true;
+
+            int steps = autotest.active() ? 1 : enh_clock.accumulate_race_ns(dt_ns);
+            const int max_steps = is_new_3ds ? 2 : 1;
+            if (!autotest.active() && steps > max_steps) {
+                steps = max_steps;
+                enh_clock.reset_accumulator();
+            }
+            const rd::u64 frame_t0 = real_clock.monotonic_ns();
+            double sum_sim_step = 0.0;
+            double sum_rnd_step = 0.0;
+            double sum_lisa_step = 0.0;
+            double sum_hud_step = 0.0;
+            int ran_steps = 0;
+
+            pica_viewport_clear = true;
+            video.set_suppress_present(true);
+
+            for (int s = 0; s < steps; ++s) {
+                set_lisa_software_passes(*ctx, false);
+                interp.capture_before_tick(*ctx);
+                enh_clock.advance_one_race_step();
+
+                render_start_ns = 0;
+                viewport_done_ns = 0;
+                const rd::u64 st0 = real_clock.monotonic_ns();
+                ok = engine.tick();
+                const rd::u64 st1 = real_clock.monotonic_ns();
+                if (!ok) break;
+                ++ran_steps;
+
+                if (ctx->game.in_race != 0 && ctx->world.timing.active) {
+                    interp.capture_after_tick(*ctx);
+                }
+
+                const double st_ms = static_cast<double>(st1 - st0) / 1'000'000.0;
+                const double r_ms = (render_start_ns > 0)
+                                        ? static_cast<double>(st1 - render_start_ns) / 1'000'000.0
+                                        : 0.0;
+                const double l_ms =
+                    (render_start_ns > 0 && viewport_done_ns > render_start_ns)
+                        ? static_cast<double>(viewport_done_ns - render_start_ns) / 1'000'000.0
+                        : 0.0;
+                const double h_ms = (viewport_done_ns > 0 && st1 >= viewport_done_ns)
+                                        ? static_cast<double>(st1 - viewport_done_ns) / 1'000'000.0
+                                        : 0.0;
+                sum_rnd_step += r_ms;
+                sum_lisa_step += l_ms;
+                sum_hud_step += h_ms;
+                sum_sim_step += std::max(0.0, st_ms - r_ms);
+
+                if (ctx->platform.race_paused != 0 || ctx->world.results.page != 0 ||
+                    ctx->game.in_race == 0) {
+                    break;
+                }
+            }
+
+            // Refresh transparent HUD overlay ONCE per frame after sim steps finish.
+            if (ok && ran_steps > 0 && ctx->game.in_race != 0 && ctx->platform.race_paused == 0 &&
+                ctx->world.results.page == 0 && ctx->primary_surface.width > 0 &&
+                ctx->primary_surface.height > 0) {
+                video.update_hud_overlay({
+                    static_cast<rd::u32>(ctx->primary_surface.width),
+                    static_cast<rd::u32>(ctx->primary_surface.height),
+                    static_cast<rd::u32>(ctx->primary_surface.width),
+                    ctx->primary_surface.pixels,
+                    &ctx->primary_surface.palette,
+                });
+            }
+
+            pica_viewport_clear = false;
+            video.set_suppress_present(false);
+
+            if (ok && ctx->game.in_race != 0 && ctx->platform.race_paused != 0) {
+                // Pause triggered during this tick: flag display_dirty so the next
+                // paused tick renders a clean software backdrop + pause overlay.
+                set_lisa_software_passes(*ctx, true);
+                ctx->world.raster.display_dirty = true;
+            } else if (ok && ctx->game.in_race != 0 && ctx->world.results.page == 0) {
+                const double alpha =
+                    autotest.active() ? 1.0 : enh_clock.interpolation_alpha(true);
+                video.present_pica_race(
+                    [&] {
+                        pica_race.prepare_frame(*ctx, video.is_wide(), video.is_linear(), &interp,
+                                                alpha);
+                    },
+                    [&] { pica_race.draw_prepared(); },
+                    true);
+                presented = true;
+            }
+
+            const rd::u64 frame_t1 = real_clock.monotonic_ns();
+            tick_ms = static_cast<double>(frame_t1 - frame_t0) / 1'000'000.0;
+            sim_ms = sum_sim_step;
+            rnd_ms = sum_rnd_step;
+            lisa_ms = sum_lisa_step;
+            hud_ms = sum_hud_step;
+            gpu_ms = presented ? video.last_present_ms() : 0.0;
+            gpu_conv_ms = presented ? video.last_conv_ms() : 0.0;
+            gpu_sync_ms = presented ? video.last_sync_ms() : 0.0;
+            draw_cmds = pica_race.last_stats().triangles;
+        } else {
+            was_pica_race = false;
+            pica_viewport_clear = false;
+            set_lisa_software_passes(*ctx, true);
+            video.set_suppress_present(false);
+            if (!in_race) {
+                interp.reset();
+                pica_race.release_track_textures();
+                video.clear_hud_overlay();
+            }
+
+            enh_clock.advance_realtime_ns(std::min<rd::u64>(dt_ns, 50'000'000ull));
+            render_start_ns = 0;
+            viewport_done_ns = 0;
+            const rd::u64 prev_presents = video.present_count();
+            const rd::u64 t0 = real_clock.monotonic_ns();
+            ok = engine.tick();
+            const rd::u64 t1 = real_clock.monotonic_ns();
+            presented = (video.present_count() > prev_presents);
+            tick_ms = static_cast<double>(t1 - t0) / 1'000'000.0;
+            gpu_ms = presented ? video.last_present_ms() : 0.0;
+            gpu_conv_ms = presented ? video.last_conv_ms() : 0.0;
+            gpu_sync_ms = presented ? video.last_sync_ms() : 0.0;
+            rnd_ms = (render_start_ns > 0)
+                         ? static_cast<double>(t1 - render_start_ns) / 1'000'000.0
+                         : 0.0;
+            lisa_ms = (render_start_ns > 0 && viewport_done_ns > render_start_ns)
+                          ? static_cast<double>(viewport_done_ns - render_start_ns) / 1'000'000.0
+                          : 0.0;
+            hud_ms = (viewport_done_ns > 0 && t1 >= viewport_done_ns)
+                         ? static_cast<double>(t1 - viewport_done_ns) / 1'000'000.0
+                         : 0.0;
+            sim_ms = std::max(0.0, tick_ms - rnd_ms - gpu_ms);
+            draw_cmds = static_cast<rd::u32>(ctx->lisa.draw_commands.size());
+        }
+
         if (presented) {
             last_tick_ms = tick_ms;
             last_gpu_conv_ms = gpu_conv_ms;
@@ -268,6 +519,9 @@ int main(int, char**) {
         if (!ok) {
             if (!input.quit_requested() && !ctx->menu.exit_requested) {
                 error_exit = true;
+                rd::ctr::log_printf("ERR", "engine.tick() returned false | load_error=%s",
+                                    ctx->world.load_error.empty() ? "(none)"
+                                                                  : ctx->world.load_error.c_str());
                 if (autotest.active()) {
                     autotest.write_failure(
                         *ctx, video, audio, cd_audio, profile,
@@ -280,7 +534,8 @@ int main(int, char**) {
 
         // Native 3DS software keyboard when the user activates player name editing.
         if (!autotest.active() && ctx->menu.editing_name && !prev_editing_name) {
-            clock.set_active(false);
+            rd::ctr::log_printf("UI", "opening swkbd for name edit");
+            enh_clock.set_frozen(true);
             std::string entered;
             if (rd::ctr::show_name_keyboard(ctx->menu.draft_name.data(), entered)) {
                 ctx->menu.draft_name.fill('\0');
@@ -288,10 +543,14 @@ int main(int, char**) {
                 std::memcpy(ctx->menu.draft_name.data(), entered.data(), n);
                 input.inject_key_tap(28); // Enter commits draft_name into MenuState::settings_
                 save_after_name_commit = true;
+                rd::ctr::log_printf("UI", "swkbd committed len=%lu",
+                                    static_cast<unsigned long>(n));
             } else {
                 input.inject_key_tap(1); // Esc cancels name edit cleanly
+                rd::ctr::log_printf("UI", "swkbd cancelled");
             }
-            clock.set_active(true);
+            enh_clock.set_frozen(false);
+            prev_loop_ns = real_clock.monotonic_ns();
         }
         if (save_after_name_commit && !ctx->menu.editing_name) {
             save_after_name_commit = false;
@@ -302,22 +561,25 @@ int main(int, char**) {
         if (ctx->menu.callback == 4 || ctx->menu.callback == 5) {
             profile.store(engine, ctx->menu.callback == 5);
         }
-        const rd::u64 aud_t0 = clock.monotonic_ns();
+        const rd::u64 aud_t0 = real_clock.monotonic_ns();
         audio.fill_audio(engine);
-        const double aud_ms = static_cast<double>(clock.monotonic_ns() - aud_t0) / 1'000'000.0;
+        const double aud_ms = static_cast<double>(real_clock.monotonic_ns() - aud_t0) / 1'000'000.0;
         if (presented) {
             last_aud_ms = aud_ms;
         }
 
+        const auto pstats = pica_race.last_stats();
         if (autotest.active()) {
             autotest.after_tick(engine, video, audio, cd_audio, profile,
                                 tick_ms, sim_ms, rnd_ms, lisa_ms, hud_ms,
                                 gpu_ms, gpu_conv_ms, gpu_sync_ms, aud_ms,
-                                draw_cmds, linearSpaceFree() / 1024);
+                                draw_cmds, pica_enabled && pica_ready,
+                                pstats.cpu_build_ms, pstats.triangles, pstats.batches,
+                                linearSpaceFree() / 1024);
             if (autotest.finished()) break;
         }
 
-        const rd::u64 now_ms = clock.real_ms();
+        const rd::u64 now_ms = real_clock.real_ms();
         if (now_ms - last_fps_ms >= 250) {
             const rd::u64 dt = now_ms - last_fps_ms;
             const rd::u64 presents = video.present_count();
@@ -326,6 +588,61 @@ int main(int, char**) {
             }
             last_presents = presents;
             last_fps_ms = now_ms;
+        }
+
+        const char* cur_state_label = describe_state(*ctx);
+        const rd::i32 cur_menu_page = ctx->menu.active_page;
+        const rd::i32 cur_track_idx = ctx->world.track.index;
+        const rd::i32 cur_results_page = ctx->world.results.page;
+        const bool cur_in_race = ctx->game.in_race != 0;
+        const bool cur_paused = ctx->platform.race_paused != 0;
+        if (cur_state_label != prev_state_label || cur_menu_page != prev_menu_page ||
+            cur_in_race != prev_in_race || cur_paused != prev_paused ||
+            cur_results_page != prev_results_page || cur_track_idx != prev_track_idx ||
+            pica_race_active != prev_pica_active) {
+            const auto m = rd::ctr::query_mem_stats();
+            rd::ctr::log_printf(
+                "STATE",
+                "%s page=%ld race=%d paused=%d res_page=%ld trk=%ld pica=%d mode=%lux%lu | "
+                "heap=%lu/%lu KiB lin_free=%lu KiB vram_free=%lu KiB",
+                cur_state_label, static_cast<long>(cur_menu_page), cur_in_race ? 1 : 0,
+                cur_paused ? 1 : 0, static_cast<long>(cur_results_page),
+                static_cast<long>(cur_track_idx), pica_race_active ? 1 : 0,
+                static_cast<unsigned long>(video.mode_width()),
+                static_cast<unsigned long>(video.mode_height()),
+                static_cast<unsigned long>(m.heap_used_kib),
+                static_cast<unsigned long>(m.heap_total_kib),
+                static_cast<unsigned long>(m.linear_free_kib),
+                static_cast<unsigned long>(m.vram_free_kib));
+            prev_state_label = cur_state_label;
+            prev_menu_page = cur_menu_page;
+            prev_in_race = cur_in_race;
+            prev_paused = cur_paused;
+            prev_results_page = cur_results_page;
+            prev_track_idx = cur_track_idx;
+            prev_pica_active = pica_race_active;
+        }
+
+        if (now_ms - last_log_ms >= 2000) {
+            last_log_ms = now_ms;
+            const auto m = rd::ctr::query_mem_stats();
+            rd::ctr::log_printf(
+                "STAT",
+                "%s(p%ld) fps=%.1f tick=%.1fms S=%.1f R=%.1f(L=%.1f H=%.1f) G=%.1f(C=%.1f S=%.1f) "
+                "A=%.1f | pica=%.1fms/%lut/%lub/%lup | mus=t%ld/%d | "
+                "heap=%lu/%lu lin=%lu/%lu vram=%lu KiB",
+                cur_state_label, static_cast<long>(cur_menu_page), fps, last_tick_ms, last_sim_ms,
+                last_rnd_ms, last_lisa_ms, last_hud_ms, last_gpu_conv_ms + last_gpu_sync_ms,
+                last_gpu_conv_ms, last_gpu_sync_ms, last_aud_ms, pstats.cpu_build_ms,
+                static_cast<unsigned long>(pstats.triangles),
+                static_cast<unsigned long>(pstats.batches),
+                static_cast<unsigned long>(pstats.cached_pages),
+                static_cast<long>(cd_audio.current_track()), cd_audio.is_playing() ? 1 : 0,
+                static_cast<unsigned long>(m.heap_used_kib),
+                static_cast<unsigned long>(m.heap_total_kib),
+                static_cast<unsigned long>(m.linear_free_kib),
+                static_cast<unsigned long>(m.linear_total_kib),
+                static_cast<unsigned long>(m.vram_free_kib));
         }
 
         rd::ctr::BottomUiTelemetry telem{};
@@ -349,6 +666,10 @@ int main(int, char**) {
         telem.linram_free_kib = linearSpaceFree() / 1024;
         telem.wide_aspect = video.is_wide();
         telem.linear_filter = video.is_linear();
+        telem.pica_enabled = pica_enabled && pica_ready;
+        telem.pica_build_ms = pstats.cpu_build_ms;
+        telem.pica_tris = pstats.triangles;
+        telem.pica_batches = pstats.batches;
         telem.audio_available = audio.available();
         telem.audio_rate = audio.sample_rate();
         telem.music_tracks = cd_audio.audio_track_count();
@@ -375,14 +696,30 @@ int main(int, char**) {
         }
     }
 
+    {
+        const auto m = rd::ctr::query_mem_stats();
+        rd::ctr::log_printf("EXIT",
+                            "shutting down | error=%d quit=%d menu_exit=%d presents=%llu | "
+                            "heap=%lu/%lu KiB lin_free=%lu KiB vram_free=%lu KiB",
+                            error_exit ? 1 : 0, input.quit_requested() ? 1 : 0,
+                            ctx->menu.exit_requested ? 1 : 0,
+                            static_cast<unsigned long long>(video.present_count()),
+                            static_cast<unsigned long>(m.heap_used_kib),
+                            static_cast<unsigned long>(m.heap_total_kib),
+                            static_cast<unsigned long>(m.linear_free_kib),
+                            static_cast<unsigned long>(m.vram_free_kib));
+    }
+
     if (!ctx->menu.exit_requested && !autotest.active()) {
         profile.store(engine);
     }
 
     engine.shutdown();
     audio.close();
+    pica_race.shutdown();
     bottom_ui.shutdown();
     video.close();
+    rd::ctr::log_close();
 
     if (error_exit && !autotest.active()) {
         wait_for_start_exit(

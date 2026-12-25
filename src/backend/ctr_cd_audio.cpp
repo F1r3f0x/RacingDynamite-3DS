@@ -1,5 +1,7 @@
 #include "backend/ctr_cd_audio.hpp"
 
+#include "backend/ctr_log.hpp"
+
 #include <3ds.h>
 #include <tremor/ivorbisfile.h>
 
@@ -406,15 +408,17 @@ bool CtrCdAudio::attach_ndsp_channel(int channel) {
     prio = std::clamp<::s32>(prio - 1, 0x18, 0x3F);
 
     // Prefer Core 1 (system core, unlocked via APT_SetAppCpuTimeLimit(30)).
-    hw_->thread = threadCreate(HwStream::thread_entry, this, 32 * 1024, prio, 1, false);
+    // Use 128 KiB stack so Tremor ov_open()/ov_read() + newlib stdio never overflow on real hardware.
+    hw_->thread = threadCreate(HwStream::thread_entry, this, 128 * 1024, prio, 1, false);
     if (hw_->thread) {
         hw_->thread_core = 1;
     } else {
-        hw_->thread = threadCreate(HwStream::thread_entry, this, 32 * 1024, prio, -1, false);
+        hw_->thread = threadCreate(HwStream::thread_entry, this, 128 * 1024, prio, -1, false);
         hw_->thread_core = hw_->thread ? 0 : -1;
     }
 
     if (!hw_->thread) {
+        log_printf("MUSIC", "ERROR: threadCreate failed for ndsp ch=%d", channel);
         ndspSetCallback(nullptr, nullptr);
         ndspChnReset(channel);
         linearFree(hw_->pcm_slab);
@@ -422,6 +426,7 @@ bool CtrCdAudio::attach_ndsp_channel(int channel) {
         return false;
     }
 
+    log_printf("MUSIC", "attached ndsp ch=%d core=%d stack=128KiB", channel, hw_->thread_core);
     return true;
 }
 
@@ -851,7 +856,14 @@ bool CtrCdAudio::select_track_unlocked(rd::i32 track, std::unique_ptr<Stream>& s
     if (idx >= entries_.size() || entries_[idx].path.empty()) return false;
 
     auto next = std::make_unique<Stream>();
-    if (!next->open(track, entries_[idx])) return false;
+    if (!next->open(track, entries_[idx])) {
+        log_printf("MUSIC", "ERROR: failed to open track %ld (%s)",
+                   static_cast<long>(track), entries_[idx].path.c_str());
+        return false;
+    }
+    log_printf("MUSIC", "opened track %ld (%s, %ldHz %ldch)",
+               static_cast<long>(track), entries_[idx].is_ogg ? "OGG" : "WAV",
+               static_cast<long>(next->sample_rate), static_cast<long>(next->channels));
     slot = std::move(next);
     return true;
 }
@@ -894,6 +906,8 @@ bool CtrCdAudio::play_range(rd::i32 first, rd::i32 last) {
             ++hw_->cmd_generation;
         }
         LightEvent_Signal(&hw_->wake_event);
+        log_printf("MUSIC", "play_range trk=%ld (%ld..%ld)",
+                   static_cast<long>(it->track), static_cast<long>(first), static_cast<long>(last));
         return true;
     }
 

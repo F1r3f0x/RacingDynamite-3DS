@@ -22,6 +22,7 @@ class CtrAutoTest {
 
     bool active() const noexcept { return active_; }
     bool finished() const noexcept { return finished_; }
+    const std::string& out_dir() const noexcept { return out_dir_; }
     std::string profile_dir() const { return out_dir_ + "/profile"; }
 
     void before_tick(const rd::EngineContext& ctx, CtrInput& input);
@@ -29,7 +30,8 @@ class CtrAutoTest {
                     CtrCdAudio& cd_audio, CtrProfile& profile,
                     double tick_ms, double sim_ms, double rnd_ms, double lisa_ms, double hud_ms,
                     double gpu_ms, double gpu_conv_ms, double gpu_sync_ms, double aud_ms,
-                    rd::u32 draw_cmds, rd::u64 linear_free_kib);
+                    rd::u32 draw_cmds, bool pica_enabled, double pica_build_ms,
+                    rd::u32 pica_tris, rd::u32 pica_batches, rd::u64 linear_free_kib);
     void write_failure(const rd::EngineContext& ctx, const CtrVideoC3d& video,
                        const CtrAudio& audio, const CtrCdAudio& cd_audio,
                        const CtrProfile& profile, const std::string& reason);
@@ -50,7 +52,7 @@ class CtrAutoTest {
 
     const char* stage_name() const noexcept;
     void queue_tap(rd::u32 button_mask) noexcept;
-    void capture_frame(const CtrVideoC3d& video, const char* filename);
+    void capture_frame(const CtrVideoC3d& video, const char* filename, bool from_top_fb = false);
     void write_report(const rd::EngineContext& ctx, const CtrVideoC3d& video,
                       const CtrAudio& audio, const CtrCdAudio& cd_audio,
                       const CtrProfile& profile, bool passed);
@@ -96,6 +98,10 @@ class CtrAutoTest {
     double race_sum_aud_ms_ = 0.0;
     double race_max_aud_ms_ = 0.0;
     rd::u64 race_sum_draw_cmds_ = 0;
+    bool pica_enabled_ = false;
+    double race_sum_pica_ms_ = 0.0;
+    rd::u64 race_sum_pica_tris_ = 0;
+    rd::u64 race_sum_pica_batches_ = 0;
     std::string error_;
 };
 

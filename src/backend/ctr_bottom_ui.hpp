@@ -31,6 +31,10 @@ struct BottomUiTelemetry {
 
     bool wide_aspect = false;
     bool linear_filter = true;
+    bool pica_enabled = true;
+    double pica_build_ms = 0.0;
+    rd::u32 pica_tris = 0;
+    rd::u32 pica_batches = 0;
 
     bool audio_available = false;
     rd::u32 audio_rate = 0;
@@ -52,6 +56,7 @@ struct BottomUiTelemetry {
 };
 
 struct BottomUiActions {
+    bool toggle_renderer = false;
     bool toggle_aspect = false;
     bool toggle_filter = false;
     bool toggle_music_mute = false;

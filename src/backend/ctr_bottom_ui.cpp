@@ -115,9 +115,16 @@ struct CtrBottomUi::Impl {
                           telemetry.lisa_ms, telemetry.aud_ms);
             push_line(buf, col_white);
 
-            std::snprintf(buf, sizeof(buf), "GPU Conv %3.1f + Sync %4.1fms | Cmds %lu",
-                          telemetry.gpu_conv_ms, telemetry.gpu_sync_ms,
-                          static_cast<unsigned long>(telemetry.draw_cmds));
+            if (telemetry.pica_enabled) {
+                std::snprintf(buf, sizeof(buf), "PICA 3D: %3.1fms | %lu tris (%lu batches)",
+                              telemetry.pica_build_ms,
+                              static_cast<unsigned long>(telemetry.pica_tris),
+                              static_cast<unsigned long>(telemetry.pica_batches));
+            } else {
+                std::snprintf(buf, sizeof(buf), "GPU Conv %3.1f + Sync %4.1fms | Cmds %lu",
+                              telemetry.gpu_conv_ms, telemetry.gpu_sync_ms,
+                              static_cast<unsigned long>(telemetry.draw_cmds));
+            }
             push_line(buf, col_cyan);
 
             char aud_part[32]{};
@@ -199,11 +206,11 @@ struct CtrBottomUi::Impl {
         }
 
         // Button labels.
-        parse_text(btn_title[0], "ASPECT");
-        parse_text(btn_sub[0], telemetry.wide_aspect ? "Full 16:9" : "4:3");
+        parse_text(btn_title[0], "RENDER");
+        parse_text(btn_sub[0], telemetry.pica_enabled ? "PICA 3D" : "Software");
 
-        parse_text(btn_title[1], "FILTER");
-        parse_text(btn_sub[1], telemetry.linear_filter ? "Linear" : "Nearest");
+        parse_text(btn_title[1], "ASPECT");
+        parse_text(btn_sub[1], telemetry.wide_aspect ? "Full 16:9" : "4:3");
 
         parse_text(btn_title[2], "MUSIC");
         parse_text(btn_sub[2],
@@ -286,10 +293,10 @@ BottomUiActions CtrBottomUi::handle_touch(bool down, bool held, rd::u16 x, rd::u
         }
         switch (hit) {
             case 0:
-                actions.toggle_aspect = true;
+                actions.toggle_renderer = true;
                 break;
             case 1:
-                actions.toggle_filter = true;
+                actions.toggle_aspect = true;
                 break;
             case 2:
                 if (impl_->telemetry.music_tracks > 0) {
@@ -327,6 +334,7 @@ void CtrBottomUi::update_telemetry(const BottomUiTelemetry& t, rd::u64 now_ms) {
     const bool state_changed =
         impl_->telemetry.in_race != t.in_race ||
         impl_->telemetry.paused != t.paused ||
+        impl_->telemetry.pica_enabled != t.pica_enabled ||
         impl_->telemetry.wide_aspect != t.wide_aspect ||
         impl_->telemetry.linear_filter != t.linear_filter ||
         impl_->telemetry.music_muted != t.music_muted ||
@@ -399,7 +407,11 @@ void CtrBottomUi::draw() const {
         ::u32 title_col = C2D_Color32(236, 242, 252, 255);
         ::u32 sub_col = C2D_Color32(148, 174, 206, 255);
 
-        if (i == 0 && impl_->telemetry.wide_aspect) {
+        if (i == 0 && impl_->telemetry.pica_enabled) {
+            bg = C2D_Color32(30, 88, 66, 255);
+            border = C2D_Color32(82, 206, 146, 255);
+            sub_col = C2D_Color32(180, 248, 210, 255);
+        } else if (i == 1 && impl_->telemetry.wide_aspect) {
             bg = C2D_Color32(34, 68, 98, 255);
             border = C2D_Color32(84, 168, 232, 255);
         } else if (i == 2) {

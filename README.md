@@ -27,7 +27,7 @@ cd RacingDynamite-3DS
 | `./dev build` | Cross-compile `build/3ds/RacingDynamite.3dsx` (`.elf` + `.smdh` + `.3dsx`) inside Podman |
 | `./dev build-core` | Cross-compile only `rd_core` into `build/3ds/upstream/port/librd_core.a` inside Podman |
 | `./dev emu` | Build `RacingDynamite.3dsx` and launch it in Azahar (`~/Applications/azahar.AppImage`, override via `AZAHAR_BIN`) |
-| `./dev send <3DS_IP>` | Build `RacingDynamite.3dsx` and send it over Wi-Fi via `3dslink` |
+| `./dev send <3DS_IP> [--log]` | Build `RacingDynamite.3dsx` and send it over Wi-Fi via `3dslink` (`--log` streams live logs to the terminal and `build/3ds-device.log`) |
 | `./dev test-3ds` | Build `RacingDynamite.3dsx` and run the automated Azahar smoke/regression test (saves `build/test-3ds/{report.json,*.png}`) |
 | `./dev test-host` | Build `upstream/port` natively with `-DRD_SOFT_EXT80=ON -DRD_FORCE_PORTABLE_U128=1` and run asset-free CTest suites |
 | `./dev prepare-assets <SRC> [--azahar \| --out DIR]` | Extract and validate retail Ignition `data/` and `music/` from a GOG install, `game.gog`/ISO, or `data/` folder |
@@ -54,7 +54,8 @@ sdmc:/3ds/RacingDynamite/
 ├── RacingDynamite.3dsx   # 3DS homebrew binary
 ├── data/                 # Retail Ignition data files (same as Linux build/port-assets/data/)
 ├── music/                # Optional track02.ogg .. track08.ogg (or .wav)
-└── profile/              # IGN_WIN.BTZ + GHOSTS/*.GST (binary compatible with Linux/Windows)
+├── profile/              # IGN_WIN.BTZ + GHOSTS/*.GST (binary compatible with Linux/Windows)
+└── debug.log             # Runtime diagnostics & memory log (previous run saved as debug.log.prev)
 ```
 
 - **Audio**: Requires `sdmc:/3ds/dspfirm.cdc` (dumped from real 3DS hardware via Rosalina/DSP1) for `ndsp` SFX and music playback on both real hardware and Azahar; the app falls back to silent mode automatically if absent.
@@ -75,7 +76,7 @@ Default profile uses Ignition's analog **Joystick Mode 1** so menus, triggers, a
 | **`START`** | Pause / Resume | Skip intro / Cancel / Back (`Esc`) |
 | **`SELECT`** | Cycle camera / toggle debug overlay | Cycle results camera (`Tab`) / debug overlay |
 | **`SELECT + L / R`** | Toggle 4:3 / Full aspect and Linear / Nearest filter | Same |
-| **Touch Screen** | Companion dashboard (Race HUD / Telemetry / Controls) + Aspect, Filter, Music Mute, Pause, two-tap Exit | Same + native 3DS keyboard (`swkbd`) when editing driver names |
+| **Touch Screen** | Companion dashboard (Race HUD / Telemetry / Controls) + Render (`PICA 3D`/`Software`), Aspect (`Full`/`4:3`), Music Mute, Pause, two-tap Exit | Same + native 3DS keyboard (`swkbd`) when editing driver names |
 | **`L + R + START + SELECT`** | Exit to Homebrew Launcher | Exit to Homebrew Launcher |
 
 ## Documentation

@@ -28,15 +28,19 @@ RacingDynamite-3DS/
 │   └── test_3ds.py                 # Automated Azahar end-to-end smoke/regression test runner
 └── src/
     ├── md/                         # Module intent per https://srcmd.org/ (entry: src/md/README.md)
+    ├── shaders/
+    │   └── race3d.v.pica           # PICA200 clip-space 3D vertex shader (picasso -> .shbin)
     ├── backend/                    # 3DS HAL backend (mirrors upstream/port/backends/sdl3)
     │   ├── ctr_audio.hpp/.cpp      # IAudioOutput (ndsp Channel 0 SFX ring)
     │   ├── ctr_backend.hpp/.cpp    # IClock, IInputSource (buttons + touch + key-tap), CtrUiHints
     │   ├── ctr_bottom_ui.hpp/.cpp  # citro2d bottom-screen touch companion & live race/telemetry UI
     │   ├── ctr_cd_audio.hpp/.cpp   # ICdAudio (ndsp Channel 1 + Core 1 Tremor OGG/WAV streamer)
+    │   ├── ctr_log.hpp/.cpp        # Thread-safe, crash-safe SDMC logger + memory stats + terminate hook
     │   ├── ctr_profile.hpp/.cpp    # IGN_WIN.BTZ + GHOSTS/*.GST atomic save/load
+    │   ├── ctr_race_pica.hpp/.cpp  # PICA200 hardware 3D race renderer (Z-buffer + LUT blend)
     │   ├── ctr_swkbd.hpp/.cpp      # Native 3DS swkbd applet for player-name entry
     │   ├── ctr_vfs.hpp/.cpp        # IFileSystem (SDMC FAT32, '\' -> '/', texture cache)
-    │   └── ctr_video_c3d.hpp/.cpp  # Dual-screen citro3d/citro2d presenter (RGB565 + bottom UI)
+    │   └── ctr_video_c3d.hpp/.cpp  # Dual-screen citro3d/citro2d presenter (RGB565, HUD overlay, bottom UI)
     └── app/                        # 3DS entry point (mirrors upstream/port/apps/racing_dynamite)
         ├── autotest.hpp/.cpp       # Automated Azahar/3DS smoke & regression harness
         └── main.cpp                # Startup checks, heap EngineContext, main loop, aptMainLoop()
@@ -63,7 +67,7 @@ RacingDynamite-3DS/
 - **Top Screen (`400×240`)**: Game output from `rd::Engine`. Default fresh 3DS profiles to `resolution_mode = 0` (`320×200`) to match the screen and keep software rasterization fast (`640×480` remains supported via `citro3d` downscaling).
 - **Bottom Screen (`320×240`)**:
   - **Phase 3 (Active)**: GPU-rendered `citro2d` touch companion panel (`CtrBottomUi`) sharing the same `C3D_FrameBegin`/`C3D_FrameEnd(0)` pass as the top screen — live race dashboard (Position, Lap, Gear, Speed, Turbo bar), split `Sim / Rnd(Lisa) / GPU(Conv+Sync) / Aud` telemetry, Controls view toggle, 6 touch buttons (Aspect, Filter, Music Mute, View, Pause/Back, two-tap Exit), plus native `swkbd` applet for driver name entry. `consoleInit(GFX_BOTTOM, ...)` is used only for fatal startup/missing-data errors.
-- **Optional PICA200 3D path (Phase 3)**: If software rasterization (`lisa3d`) misses frame-rate targets on Old 3DS or New 3DS, intercept completed race scenes via `Engine::on_viewport` and submit geometry to `citro3d` without modifying `rd_core`.
+- **PICA200 Hardware 3D Race Renderer + 60 FPS Interpolation (Phase 3C — Active)**: Reuses unmodified `rd::enhanced::{EnhancedClock, InterpolationState, fit_lut_blend_table}` from `upstream/port/enhanced/src/` alongside `CtrRaceRendererPica` (`src/backend/ctr_race_pica.*` + `src/shaders/race3d.v.pica`). Skips `rd_core`'s software `lisa3d` passes during races (`render_pass_options[1,2,6,7] = 0`), renders tracks/cars/scenery/shadows/billboards on PICA200 with hardware Z-buffer + per-page batching + true Hor+ widescreen (`400×240`) or 4:3 (`320×240`), and composites `rd_core`'s authentic 2D HUD via a transparent-keyed `GPU_RGBA5551` overlay. Live-toggleable back to Original Software (`lisa3d`) from the bottom touch screen.
 
 ---
 
@@ -88,7 +92,7 @@ Mirror the `GamepadUiHints` state machine from `upstream/port/backends/sdl3/sdl_
 
 | Constraint | Mitigation |
 | :--- | :--- |
-| **Small default main stack (~32 KB)** | Export `u32 __stacksize__ = 512 * 1024;` and heap-allocate `std::make_unique<rd::EngineContext>()`. |
+| **Small default main stack (~32 KB)** | Export `u32 __stacksize__ = 512 * 1024;` and `u32 __ctru_linear_heap_size = 16 * 1024 * 1024;` (giving Old 3DS ~44 MiB application heap instead of the 24 MiB default) and heap-allocate `std::make_unique<rd::EngineContext>()`. |
 | **Old 3DS (268 MHz / 64 MB) vs New 3DS (804 MHz / 124 MB)** | Call `osSetSpeedupEnable(true)` at startup (no-op on Old 3DS). Default to `320×200` and profile memory usage against the Old 3DS budget. |
 | **No `unsigned __int128` / slow software x87 on ARM32** | 3DS builds default to native ARM11 VFPv2 hardware `double` (`-DRD_SOFT_EXT80=OFF` + `RD_USE_SOFT_EXT80=0`) for playable performance on Old 3DS and New 3DS. `-DRD_SOFT_EXT80=ON` remains supported (via the upstream 64-bit-limb `u128` fallback in `ext80.cpp`, verified via `rd_ext80_tests` with `-DRD_FORCE_PORTABLE_U128=1`) if x87-exact determinism is desired. |
 | **No Linux `O_PATH` / `unlinkat` / `mkstemp` on newlib** | `CtrProfile` uses standard `std::fopen`, temp file write, `std::rename`, and `std::remove`. |

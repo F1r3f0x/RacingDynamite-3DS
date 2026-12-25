@@ -13,5 +13,5 @@ Formal design and status live in [docs/architecture.md](../../docs/architecture.
 ## File Index
 - [app/autotest.md](app/autotest.md): automated Azahar/3DS smoke & regression harness (`autotest.cfg`)
 - [app/runtime.md](app/runtime.md): entry point, memory/stack rules, main loop, and profile saves
-- [backend/hal.md](backend/hal.md): libctru HAL implementations (clock, VFS, input, ndsp audio, music)
+- [backend/hal.md](backend/hal.md): libctru HAL implementations (clock, VFS, input, ndsp audio, music, debug logging)
 - [backend/video.md](backend/video.md): dual-screen citro3d presentation and future PICA200 3D hook

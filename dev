@@ -3,7 +3,7 @@ set -euo pipefail
 
 project_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 image=docker.io/devkitpro/devkitarm:20260610
-usage="Usage: $0 [build|build-core|emu|send 3DS_IP|test-3ds|test-host|prepare-assets ...|update-upstream|clean|editor]"
+usage="Usage: $0 [build|build-core|emu|send 3DS_IP [--log]|test-3ds|test-host|prepare-assets ...|update-upstream|clean|editor]"
 
 container() {
     podman run --rm --volume "$project_dir:/workspace" --workdir /workspace "$@"
@@ -59,12 +59,29 @@ case "${1:-build}" in
         exec "$azahar" "$project_dir/build/3ds/RacingDynamite.3dsx"
         ;;
     send)
-        if (( $# != 2 )) || [[ -z "$2" ]]; then
-            echo "Usage: $0 send 3DS_IP" >&2
+        if (( $# < 2 || $# > 3 )) || [[ -z "$2" ]]; then
+            echo "Usage: $0 send 3DS_IP [--log]" >&2
             exit 2
         fi
+        stream_log=0
+        if (( $# == 3 )); then
+            if [[ "$3" == "--log" ]]; then
+                stream_log=1
+            else
+                echo "Usage: $0 send 3DS_IP [--log]" >&2
+                exit 2
+            fi
+        fi
         "$project_dir/dev" build
-        container --network host "$image" /opt/devkitpro/tools/bin/3dslink -a "$2" build/3ds/RacingDynamite.3dsx
+        if (( stream_log )); then
+            mkdir -p "$project_dir/build"
+            echo "Streaming 3DS logs live (also saving to build/3ds-device.log; Ctrl+C to stop)..."
+            container --network host "$image" \
+                stdbuf -oL /opt/devkitpro/tools/bin/3dslink -s -a "$2" build/3ds/RacingDynamite.3dsx \
+                | tee "$project_dir/build/3ds-device.log"
+        else
+            container --network host "$image" /opt/devkitpro/tools/bin/3dslink -a "$2" build/3ds/RacingDynamite.3dsx
+        fi
         ;;
     test-3ds)
         shift
