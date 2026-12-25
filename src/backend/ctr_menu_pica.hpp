@@ -36,8 +36,13 @@ class CtrMenuRendererPica {
     bool ensure_ready(const rd::EngineContext& ctx, bool linear_filter);
 
     // Build the 5-pass menu draw list (backdrop, panel_layer, 2D overlay, 3D cars, wipe).
-    // Must be called after C3D_FrameBegin(...) when the PICA200 is idle.
+    // Writes only to the idle double-buffered dyn_vbo[vbo_idx] and flags dirty texture uploads,
+    // so it may overlap PICA200 rasterization of the previous frame.
     bool prepare_frame(const rd::EngineContext& ctx, bool wide_aspect, bool linear_filter);
+
+    // Apply texture filter changes and Morton-swizzle dirty panel_tex / overlay_tex.
+    // Must run after C3D_FrameBegin(...) when the PICA200 is idle.
+    void commit_gpu_uploads(const rd::EngineContext& ctx, bool linear_filter);
 
     // Draw the prepared menu passes onto the bound top_target.
     // Caller must call C2D_Prepare() afterward before any C2D draws.

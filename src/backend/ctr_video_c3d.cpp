@@ -91,7 +91,6 @@ struct CtrVideoC3d::Impl {
     bool hud_palette_valid = false;
     std::vector<uint8_t> hud_tile_nonempty;
     double pending_hud_conv_ms = 0.0;
-    ::u64 last_present_end_tick = 0;
 
     bool suppress_present = false;
     bool gpu_hung = false;
@@ -423,22 +422,25 @@ void CtrVideoC3d::update_hud_overlay(const rd::hal::FrameView& frame,
     impl_->hud_has_data = true;
 }
 
-void CtrVideoC3d::present_pica_race(const std::function<void()>& prepare_fn,
+void CtrVideoC3d::present_pica_race(const std::function<void()>& prepare_async_fn,
+                                    const std::function<void()>& commit_sync_fn,
                                     const std::function<void()>& draw_3d_fn, bool draw_hud,
                                     bool redraw_bottom) {
     if (!impl_->initialized || impl_->gpu_hung) return;
 
+    // Overlap CPU preparation of frame N (into the idle double-buffered dyn_vbo) with
+    // PICA200 rasterization of frame N-1 before waiting for the GPU queue to go idle.
+    if (prepare_async_fn) prepare_async_fn();
+
     const ::u64 t_wait0 = svcGetSystemTick();
 
-    const ::u64 wait_start = t_wait0;
-    constexpr ::u64 kHangTicks = 3ULL * static_cast<::u64>(SYSCLOCK_ARM11);
-    bool began = false;
-    while (true) {
-        if (C3D_FrameBegin(C3D_FRAME_NONBLOCK)) {
-            began = true;
-            break;
+    // Event-driven wait with 3 s watchdog (replaces 500 us sleep-polling loop).
+    bool began = C3D_FrameBegin(C3D_FRAME_NONBLOCK);
+    if (!began) {
+        if (gxCmdQueueWait(&__C3D_Context, 3'000'000'000LL)) {
+            began = C3D_FrameBegin(C3D_FRAME_NONBLOCK);
         }
-        if ((svcGetSystemTick() - wait_start) >= kHangTicks) {
+        if (!began) {
             impl_->gpu_hung = true;
             const gxCmdQueue_s& q = __C3D_Context;
             log_printf("GPU_HANG",
@@ -461,17 +463,14 @@ void CtrVideoC3d::present_pica_race(const std::function<void()>& prepare_fn,
                                static_cast<unsigned long>(e.args[2]));
                 }
             }
-            break;
+            return;
         }
-        svcSleepThread(500'000LL);
     }
-    if (!began) return;
 
     const ::u64 t_wait1 = svcGetSystemTick();
 
-    // PICA200 is now 100% idle (gxCmdQueueWait/Stop/Clear completed in C3D_FrameBegin):
-    // run HUD/VBO/page swizzling and GSPGPU_FlushDataCache without any CPU/GPU overlap.
-    if (prepare_fn) prepare_fn();
+    // PICA200 is now 100% idle: commit staged skid patches, filter changes, and dirty menu uploads.
+    if (commit_sync_fn) commit_sync_fn();
 
     const ::u64 t_draw0 = svcGetSystemTick();
 
@@ -515,16 +514,11 @@ void CtrVideoC3d::present_pica_race(const std::function<void()>& prepare_fn,
 
     C3D_FrameEnd(0);
 
-    // Only VSync-throttle when the frame finished well under 1 VBlank (e.g. New 3DS or
-    // fast interpolated frames); never waste an extra 16.7 ms VBlank on Old 3DS ~25-30 ms frames.
-    const ::u64 now_tick = svcGetSystemTick();
-    constexpr ::u64 kFastFrameTicks = 14ULL * static_cast<::u64>(SYSCLOCK_ARM11) / 1000ULL;
-    if (impl_->last_present_end_tick != 0 &&
-        (now_tick - impl_->last_present_end_tick) < kFastFrameTicks) {
-        gspWaitForVBlank();
-    }
+    // Adaptive VSync: returns immediately if a VBlank already elapsed while CPU/GPU worked,
+    // otherwise sleeps cleanly until the end of the current VBlank while PICA200 finishes frame N.
+    gspWaitForEvent(GSPGPU_EVENT_VBlank0, false);
+
     const ::u64 t_draw1 = svcGetSystemTick();
-    impl_->last_present_end_tick = t_draw1;
     const ::u64 sync_ticks = (t_wait1 - t_wait0) + (t_draw1 - t_draw0);
     const double sync_ms =
         static_cast<double>(sync_ticks) * 1000.0 / static_cast<double>(SYSCLOCK_ARM11);

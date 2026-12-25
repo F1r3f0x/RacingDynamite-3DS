@@ -463,6 +463,7 @@ int main(int, char**) {
                         pica_race.prepare_frame(*ctx, video.is_wide(), video.is_linear(),
                                                 interp_active ? &interp : nullptr, alpha, true);
                     },
+                    [&] { pica_race.commit_gpu_uploads(video.is_linear()); },
                     [&] { pica_race.draw_prepared(); },
                     false, redraw_bottom);
                 if (redraw_bottom) bottom_ui.consume_redraw();
@@ -531,6 +532,7 @@ int main(int, char**) {
                 const bool redraw_bottom = bottom_ui.needs_redraw();
                 video.present_pica_race(
                     [&] { pica_menu.prepare_frame(*ctx, video.is_wide(), video.is_linear()); },
+                    [&] { pica_menu.commit_gpu_uploads(*ctx, video.is_linear()); },
                     [&] { pica_menu.draw_prepared(); },
                     false, redraw_bottom);
                 if (redraw_bottom) bottom_ui.consume_redraw();

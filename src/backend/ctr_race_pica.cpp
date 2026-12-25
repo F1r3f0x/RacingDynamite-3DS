@@ -985,6 +985,11 @@ struct CtrRaceRendererPica::Impl {
     std::vector<uint8_t> obj_mutable_mesh;
     std::vector<uint8_t> obj_in_skid_ring;
     std::vector<uint8_t> obj_is_weather;
+    struct PendingSkidPatch {
+        std::size_t slot = 0;
+        std::array<PicaStaticVert, 12> verts{};
+    };
+    std::vector<PendingSkidPatch> pending_skids;
     rd::u32 skid_vbo_base = 0;
     rd::u32 skid_ibo_base = 0;
     rd::u32 skid_ring_cap = 0;
@@ -1081,6 +1086,7 @@ struct CtrRaceRendererPica::Impl {
         obj_mutable_mesh.clear();
         obj_in_skid_ring.clear();
         obj_is_weather.clear();
+        pending_skids.clear();
         skid_vbo_base = 0;
         skid_ibo_base = 0;
         skid_ring_cap = 0;
@@ -1463,9 +1469,7 @@ struct CtrRaceRendererPica::Impl {
         }
     }
 
-    void bake_skid_slot(std::size_t slot, const rd::gfx::LisaSpatialObject& obj) noexcept {
-        if (!static_vbo || slot >= skid_ring_cap) return;
-        PicaStaticVert* dst = static_vbo + skid_vbo_base + slot * 12u;
+    void bake_skid_verts(const rd::gfx::LisaSpatialObject& obj, PicaStaticVert* dst) noexcept {
         if (!obj.linked || obj.released || obj.binding.mesh.empty()) {
             std::memset(dst, 0, 12u * sizeof(PicaStaticVert));
             return;
@@ -1514,6 +1518,11 @@ struct CtrRaceRendererPica::Impl {
         if (out_v < 12u) {
             std::memset(dst + out_v, 0, (12u - out_v) * sizeof(PicaStaticVert));
         }
+    }
+
+    void bake_skid_slot(std::size_t slot, const rd::gfx::LisaSpatialObject& obj) noexcept {
+        if (!static_vbo || slot >= skid_ring_cap) return;
+        bake_skid_verts(obj, static_vbo + skid_vbo_base + slot * 12u);
     }
 
     rd::i32 bake_mesh(const rd::gfx::LisaTextures& textures,
@@ -2552,6 +2561,7 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
     impl_->static_draws_blend.clear();
     impl_->frame_mvps.clear();
     impl_->passes.clear();
+    impl_->pending_skids.clear();
     impl_->has_hud_pass = false;
 
     const auto& w = ctx.world;
@@ -2564,7 +2574,7 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
     const ::u64 t0 = svcGetSystemTick();
 
     const rd::i32 track_idx = std::clamp<rd::i32>(w.track.index, 0, 6);
-    impl_->update_filter_all(linear_filter);
+    (void)linear_filter; // Applied in commit_gpu_uploads() once PICA200 is idle.
     impl_->update_fade(ctx.primary_surface.palette);
 
     const bool split = w.settings.game_splitscreen && !w.timing.merged_view && w.cameras.size() >= 2;
@@ -2616,46 +2626,23 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
     const auto& objs = lisa.spatial_objects;
     const auto& pal = impl_->base_palette;
 
-    // Incrementally bake newly emitted skid marks into the persistent GPU ring.
+    // Stage newly emitted skid marks for GPU-idle commit in commit_gpu_uploads()
+    // so prepare_frame() never mutates static_vbo while PICA200 reads it.
     if (impl_->skid_ring_cap > 0 && !w.scene.skids.empty() && impl_->static_vbo) {
         const std::size_t cap = impl_->skid_ring_cap;
         const std::size_t cur = w.scene.skid_cursor % cap;
-        std::size_t flush_a_start = cap, flush_a_end = 0;
-        std::size_t flush_b_start = cap, flush_b_end = 0;
         while (impl_->last_skid_cursor != cur) {
             const std::size_t slot = impl_->last_skid_cursor;
             const rd::u32 oi = w.scene.skids[slot].object.value;
             if (oi < objs.size()) {
-                impl_->bake_skid_slot(slot, objs[oi]);
-            }
-            if (flush_a_start == cap) {
-                flush_a_start = slot;
-                flush_a_end = slot + 1;
-            } else if (slot == flush_a_end) {
-                flush_a_end = slot + 1;
-            } else if (flush_b_start == cap) {
-                flush_b_start = slot;
-                flush_b_end = slot + 1;
-            } else {
-                flush_b_end = slot + 1;
+                Impl::PendingSkidPatch patch{};
+                patch.slot = slot;
+                impl_->bake_skid_verts(objs[oi], patch.verts.data());
+                impl_->pending_skids.push_back(patch);
             }
             impl_->last_skid_cursor = (slot + 1) % cap;
             impl_->skid_active_count = std::min<rd::u32>(impl_->skid_active_count + 1u, impl_->skid_ring_cap);
         }
-        auto flush_slots = [&](std::size_t s0, std::size_t s1) {
-            if (s0 >= s1) return;
-            const std::size_t byte_off = (static_cast<std::size_t>(impl_->skid_vbo_base) + s0 * 12u) * sizeof(PicaStaticVert);
-            const std::size_t byte_end = (static_cast<std::size_t>(impl_->skid_vbo_base) + s1 * 12u) * sizeof(PicaStaticVert);
-            const std::size_t aligned_off = byte_off & ~std::size_t{31u};
-            const std::size_t max_bytes = kMaxStaticVerts * sizeof(PicaStaticVert);
-            const std::size_t aligned_end = std::min<std::size_t>((byte_end + 31u) & ~std::size_t{31u}, max_bytes);
-            if (aligned_end > aligned_off) {
-                GSPGPU_FlushDataCache(reinterpret_cast<rd::u8*>(impl_->static_vbo) + aligned_off,
-                                      static_cast<::u32>(aligned_end - aligned_off));
-            }
-        };
-        flush_slots(flush_a_start, flush_a_end);
-        flush_slots(flush_b_start, flush_b_end);
     }
 
     for (int vi_idx = 0; vi_idx < view_count; ++vi_idx) {
@@ -3848,6 +3835,49 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
     impl_->stats.cpu_build_ms =
         static_cast<double>(t1 - t0) * 1000.0 / static_cast<double>(SYSCLOCK_ARM11);
     return true;
+}
+
+void CtrRaceRendererPica::commit_gpu_uploads(bool linear_filter) {
+    if (!impl_ || !impl_->initialized) return;
+    impl_->update_filter_all(linear_filter);
+    if (impl_->pending_skids.empty() || !impl_->static_vbo) {
+        impl_->pending_skids.clear();
+        return;
+    }
+    const std::size_t cap = impl_->skid_ring_cap;
+    std::size_t flush_a_start = cap, flush_a_end = 0;
+    std::size_t flush_b_start = cap, flush_b_end = 0;
+    for (const auto& patch : impl_->pending_skids) {
+        if (patch.slot >= cap) continue;
+        std::memcpy(impl_->static_vbo + impl_->skid_vbo_base + patch.slot * 12u,
+                    patch.verts.data(), sizeof(patch.verts));
+        if (flush_a_start == cap) {
+            flush_a_start = patch.slot;
+            flush_a_end = patch.slot + 1;
+        } else if (patch.slot == flush_a_end) {
+            flush_a_end = patch.slot + 1;
+        } else if (flush_b_start == cap) {
+            flush_b_start = patch.slot;
+            flush_b_end = patch.slot + 1;
+        } else {
+            flush_b_end = patch.slot + 1;
+        }
+    }
+    auto flush_slots = [&](std::size_t s0, std::size_t s1) {
+        if (s0 >= s1) return;
+        const std::size_t byte_off = (static_cast<std::size_t>(impl_->skid_vbo_base) + s0 * 12u) * sizeof(PicaStaticVert);
+        const std::size_t byte_end = (static_cast<std::size_t>(impl_->skid_vbo_base) + s1 * 12u) * sizeof(PicaStaticVert);
+        const std::size_t aligned_off = byte_off & ~std::size_t{31u};
+        const std::size_t max_bytes = kMaxStaticVerts * sizeof(PicaStaticVert);
+        const std::size_t aligned_end = std::min<std::size_t>((byte_end + 31u) & ~std::size_t{31u}, max_bytes);
+        if (aligned_end > aligned_off) {
+            GSPGPU_FlushDataCache(reinterpret_cast<rd::u8*>(impl_->static_vbo) + aligned_off,
+                                  static_cast<::u32>(aligned_end - aligned_off));
+        }
+    };
+    flush_slots(flush_a_start, flush_a_end);
+    flush_slots(flush_b_start, flush_b_end);
+    impl_->pending_skids.clear();
 }
 
 void CtrRaceRendererPica::draw_prepared() {

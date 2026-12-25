@@ -50,11 +50,16 @@ class CtrRaceRendererPica {
     bool ensure_track_ready(const rd::EngineContext& ctx, bool linear_filter);
 
     // Build dynamic vertex batches and per-object MVP draw list (plus native PICA200 HUD,
-    // circular wipe, and screen corners when draw_hud is true). Must be called after
-    // C3D_FrameBegin(...) when the PICA200 is idle.
+    // circular wipe, and screen corners when draw_hud is true). Writes only to the idle
+    // double-buffered dyn_vbo[vbo_idx] and stages skid patches, so it may overlap PICA200
+    // rasterization of the previous frame.
     bool prepare_frame(const rd::EngineContext& ctx, bool wide_aspect, bool linear_filter,
                        const rd::enhanced::InterpolationState* interp, double alpha,
                        bool draw_hud = true);
+
+    // Apply staged skid-ring writes and texture filter updates. Must run after C3D_FrameBegin(...)
+    // when the PICA200 is idle.
+    void commit_gpu_uploads(bool linear_filter);
 
     // Draw the prepared 3D scene (and native HUD pass if prepared) onto the bound top_target.
     // Caller must call C2D_Prepare() afterward before any C2D draws.

@@ -415,6 +415,8 @@ struct CtrMenuRendererPica::Impl {
     int last_panel_page = -2;
     uint32_t last_overlay_hash = 0;
     bool overlay_hash_valid = false;
+    bool panel_upload_pending = false;
+    bool overlay_upload_pending = false;
 
     std::deque<CachedPage> pages;
     C3D_Tex* bd_page_lut[64][3]{};
@@ -491,6 +493,8 @@ struct CtrMenuRendererPica::Impl {
         last_panel_page = -2;
         last_overlay_hash = 0;
         overlay_hash_valid = false;
+        panel_upload_pending = false;
+        overlay_upload_pending = false;
         tables_valid = false;
         car_trans_valid = false;
         resources_ready = false;
@@ -829,7 +833,7 @@ bool CtrMenuRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
     if (!g.backdrop) return false;
 
     const ::u64 t0 = svcGetSystemTick();
-    impl_->update_filter_all(linear_filter);
+    (void)linear_filter; // Applied in commit_gpu_uploads() once PICA200 is idle.
     impl_->ensure_tables(ctx);
     impl_->batches.clear();
     impl_->car_mvps.clear();
@@ -922,10 +926,7 @@ bool CtrMenuRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
             impl_->panel_hash_valid = true;
             impl_->last_panel_hash = ph;
             impl_->last_panel_page = g.panel_page;
-            morton_swizzle_rect(g.panel_layer.data(), 320u, 200u, 320u,
-                                impl_->panel_lut_rgba4.data(),
-                                static_cast<uint16_t*>(impl_->panel_tex.data), 512u, 256u);
-            GSPGPU_FlushDataCache(impl_->panel_tex.data, 512u * 256u * sizeof(uint16_t));
+            impl_->panel_upload_pending = true;
         }
         const float x0 = static_cast<float>(pr[0]);
         const float y0 = static_cast<float>(pr[1]);
@@ -943,10 +944,7 @@ bool CtrMenuRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
         if (!impl_->overlay_hash_valid || oh != impl_->last_overlay_hash) {
             impl_->overlay_hash_valid = true;
             impl_->last_overlay_hash = oh;
-            morton_swizzle_rect(ctx.primary_surface.pixels.data(), 320u, 200u, 320u,
-                                impl_->overlay_lut_rgba5551.data(),
-                                static_cast<uint16_t*>(impl_->overlay_tex.data), 512u, 256u);
-            GSPGPU_FlushDataCache(impl_->overlay_tex.data, 512u * 256u * sizeof(uint16_t));
+            impl_->overlay_upload_pending = true;
         }
         impl_->emit_quad(vbo_dst, vert_count, 2, MenuDrawState::tex_cutout_2d, &impl_->overlay_tex,
                          0.0f, 0.0f, kMenuLogicalW, kMenuLogicalH,
@@ -1100,6 +1098,34 @@ bool CtrMenuRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
     impl_->stats.cpu_build_ms =
         static_cast<double>(t1 - t0) * 1000.0 / static_cast<double>(SYSCLOCK_ARM11);
     return true;
+}
+
+void CtrMenuRendererPica::commit_gpu_uploads(const rd::EngineContext& ctx, bool linear_filter) {
+    if (!impl_ || !impl_->initialized || !impl_->resources_ready) return;
+    impl_->update_filter_all(linear_filter);
+    const bool need_panel = impl_->panel_upload_pending && impl_->panel_tex.data &&
+                            ctx.menu_graphics.panel_layer.size() >= 320u * 200u;
+    const bool need_overlay = impl_->overlay_upload_pending && impl_->overlay_tex.data &&
+                              ctx.primary_surface.pixels.size() >= 320u * 200u;
+    if (!need_panel && !need_overlay) return;
+
+    const ::u64 t0 = svcGetSystemTick();
+    if (need_panel) {
+        morton_swizzle_rect(ctx.menu_graphics.panel_layer.data(), 320u, 200u, 320u,
+                            impl_->panel_lut_rgba4.data(),
+                            static_cast<uint16_t*>(impl_->panel_tex.data), 512u, 256u);
+        GSPGPU_FlushDataCache(impl_->panel_tex.data, 512u * 256u * sizeof(uint16_t));
+        impl_->panel_upload_pending = false;
+    }
+    if (need_overlay) {
+        morton_swizzle_rect(ctx.primary_surface.pixels.data(), 320u, 200u, 320u,
+                            impl_->overlay_lut_rgba5551.data(),
+                            static_cast<uint16_t*>(impl_->overlay_tex.data), 512u, 256u);
+        GSPGPU_FlushDataCache(impl_->overlay_tex.data, 512u * 256u * sizeof(uint16_t));
+        impl_->overlay_upload_pending = false;
+    }
+    impl_->stats.cpu_build_ms +=
+        static_cast<double>(svcGetSystemTick() - t0) * 1000.0 / static_cast<double>(SYSCLOCK_ARM11);
 }
 
 void CtrMenuRendererPica::draw_prepared() {

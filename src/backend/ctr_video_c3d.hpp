@@ -29,7 +29,8 @@ class CtrVideoC3d final : public rd::hal::IVideoOutput {
     void set_suppress_present(bool suppress) noexcept;
     void clear_hud_overlay() noexcept;
     void update_hud_overlay(const rd::hal::FrameView& frame, std::span<const rd::u8> panel_lookup);
-    void present_pica_race(const std::function<void()>& prepare_fn,
+    void present_pica_race(const std::function<void()>& prepare_async_fn,
+                           const std::function<void()>& commit_sync_fn,
                            const std::function<void()>& draw_3d_fn, bool draw_hud,
                            bool redraw_bottom = true);
     void present_ui_only();
