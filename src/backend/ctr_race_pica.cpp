@@ -202,7 +202,9 @@ struct WorldCell {
     float center_x = 0.0f;
     float center_y = 0.0f;
     float center_z = 0.0f;
-    float radius = 0.0f;
+    float half_x = 0.0f;
+    float half_y = 0.0f;
+    float half_z = 0.0f;
     std::vector<BakedSlice> opaque_slices;
     std::vector<BakedSlice> cutout_slices;
     std::vector<BakedSlice> blend_slices;
@@ -693,14 +695,13 @@ inline int clip_tri_frustum(const ProjParams& pp,
     return n;
 }
 
-inline PicaVert make_clip_vert_raw(const ProjParams& pp, float gx, float gy, float w, float z_bias,
-                                   float u, float v_uv,
-                                   rd::u8 r, rd::u8 g, rd::u8 b, rd::u8 a) noexcept {
+inline PicaVert make_clip_vert_raw_f32(const ProjParams& pp, float gx, float gy, float w, float z_bias,
+                                       float u, float v_uv,
+                                       float r, float g, float b, float a) noexcept {
     const float w_safe = std::max(static_cast<float>(kLisaNearW), w);
     const float gl_z = pp.cz_a * w_safe + pp.cz_b;
     const float raw_z = 0.5f * (gl_z - w_safe) - z_bias * w_safe;
     const float pica_z = std::clamp(raw_z, -0.9999f * w_safe, -0.0001f * w_safe);
-    constexpr float kInv255 = 1.0f / 255.0f;
     return PicaVert{
         gy,
         -gx,
@@ -708,11 +709,19 @@ inline PicaVert make_clip_vert_raw(const ProjParams& pp, float gx, float gy, flo
         w_safe,
         u * (1.0f / 256.0f),
         1.0f - v_uv * (1.0f / 256.0f),
-        static_cast<float>(r) * kInv255,
-        static_cast<float>(g) * kInv255,
-        static_cast<float>(b) * kInv255,
-        static_cast<float>(a) * kInv255,
+        r, g, b, a,
     };
+}
+
+inline PicaVert make_clip_vert_raw(const ProjParams& pp, float gx, float gy, float w, float z_bias,
+                                   float u, float v_uv,
+                                   rd::u8 r, rd::u8 g, rd::u8 b, rd::u8 a) noexcept {
+    constexpr float kInv255 = 1.0f / 255.0f;
+    return make_clip_vert_raw_f32(pp, gx, gy, w, z_bias, u, v_uv,
+                                  static_cast<float>(r) * kInv255,
+                                  static_cast<float>(g) * kInv255,
+                                  static_cast<float>(b) * kInv255,
+                                  static_cast<float>(a) * kInv255);
 }
 
 inline float pica_z_from_w(const ProjParams& pp, float w, float z_bias) noexcept {
@@ -934,9 +943,13 @@ struct CtrRaceRendererPica::Impl {
     std::vector<FastVert> proj_verts;
     std::vector<TriVerts> solid_opaque_tris;
     std::vector<TriVerts> line_blend_tris;
+    std::vector<TriVerts> weather_tex_blend_tris;
+    rd::i32 weather_tex_pid = -1;
     std::vector<std::vector<TriVerts>> opaque_bins;
     std::vector<std::vector<TriVerts>> cutout_bins;
     std::array<rd::i32, kNumBlendBuckets> blend_heads{};
+    rd::i32 min_blend_b = kNumBlendBuckets;
+    rd::i32 max_blend_b = -1;
     std::vector<BlendBucketTri> blend_items;
     std::vector<ObjectMvp> frame_mvps;
     std::vector<StaticDrawCmd> static_draws_opaque;
@@ -1224,6 +1237,8 @@ struct CtrRaceRendererPica::Impl {
     void push_blend_tri(rd::i32 bucket, DrawState state, rd::i32 page_id,
                         const PicaVert& a, const PicaVert& b, const PicaVert& c) {
         const rd::i32 bi = std::clamp<rd::i32>(bucket >> 3, 0, kNumBlendBuckets - 1);
+        if (bi < min_blend_b) min_blend_b = bi;
+        if (bi > max_blend_b) max_blend_b = bi;
         const rd::i32 idx = static_cast<rd::i32>(blend_items.size());
         blend_items.push_back(BlendBucketTri{blend_heads[bi], state, page_id, a, b, c});
         blend_heads[bi] = idx;
@@ -1702,6 +1717,10 @@ bool CtrRaceRendererPica::init() {
 
     impl_->solid_opaque_tris.reserve(256);
     impl_->line_blend_tris.reserve(512);
+    impl_->weather_tex_blend_tris.reserve(512);
+    impl_->blend_heads.fill(-1);
+    impl_->min_blend_b = kNumBlendBuckets;
+    impl_->max_blend_b = -1;
     impl_->blend_items.reserve(512);
     impl_->frame_mvps.reserve(256);
     impl_->static_draws_opaque.reserve(256);
@@ -2131,10 +2150,9 @@ bool CtrRaceRendererPica::ensure_track_ready(const rd::EngineContext& ctx, bool 
             cell.center_x = 0.5f * (acc.min_x + acc.max_x);
             cell.center_y = 0.5f * (acc.min_y + acc.max_y);
             cell.center_z = 0.5f * (acc.min_z + acc.max_z);
-            const float dx = 0.5f * (acc.max_x - acc.min_x);
-            const float dy = 0.5f * (acc.max_y - acc.min_y);
-            const float dz = 0.5f * (acc.max_z - acc.min_z);
-            cell.radius = std::sqrt(dx * dx + dy * dy + dz * dz) + 64.0f;
+            cell.half_x = 0.5f * (acc.max_x - acc.min_x) + 32.0f;
+            cell.half_y = 0.5f * (acc.max_y - acc.min_y) + 32.0f;
+            cell.half_z = 0.5f * (acc.max_z - acc.min_z) + 32.0f;
 
             auto push_slice = [](std::vector<BakedSlice>& list, rd::u32 first,
                                  DrawState st, rd::i32 pid, rd::u8 zb) {
@@ -2607,18 +2625,44 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
             const float wbz = static_cast<float>(vm[6] * wrx + vm[7] * wry + vm[8] * wrz);
             impl_->frame_mvps.push_back(build_object_mvp(pp, vm_f, wbx, wby, wbz, f_depth_bias));
 
+            const float abs_vm6 = std::abs(vm6), abs_vm7 = std::abs(vm7), abs_vm8 = std::abs(vm8);
+            const float abs_r0 = std::abs(vm0 - f_half_tan_x * vm6);
+            const float abs_r1 = std::abs(vm1 - f_half_tan_x * vm7);
+            const float abs_r2 = std::abs(vm2 - f_half_tan_x * vm8);
+            const float abs_l0 = std::abs(vm0 + f_half_tan_x * vm6);
+            const float abs_l1 = std::abs(vm1 + f_half_tan_x * vm7);
+            const float abs_l2 = std::abs(vm2 + f_half_tan_x * vm8);
+            const float abs_t0 = std::abs(vm3 - f_half_tan_y * vm6);
+            const float abs_t1 = std::abs(vm4 - f_half_tan_y * vm7);
+            const float abs_t2 = std::abs(vm5 - f_half_tan_y * vm8);
+            const float abs_b0 = std::abs(vm3 + f_half_tan_y * vm6);
+            const float abs_b1 = std::abs(vm4 + f_half_tan_y * vm7);
+            const float abs_b2 = std::abs(vm5 + f_half_tan_y * vm8);
+
             for (const auto& cell : impl_->world_cells) {
                 if (vis_region && cell.vis_region && cell.vis_region != vis_region) continue;
-                if (std::abs(cell.center_x - f_cam_x) > f_max_dist + cell.radius ||
-                    std::abs(cell.center_z - f_cam_z) > f_max_dist + cell.radius) {
+                const float crx = cell.center_x - f_cam_x;
+                const float crz = cell.center_z - f_cam_z;
+                if (std::abs(crx) > f_max_dist + cell.half_x ||
+                    std::abs(crz) > f_max_dist + cell.half_z) {
                     continue;
                 }
-                if (!is_object_in_frustum_f32(f_cam_x, f_cam_y, f_cam_z, vm_f, f_depth_bias,
-                                              f_half_tan_x, f_half_tan_y, f_hypot_x, f_hypot_y,
-                                              cell.center_x, cell.center_y, cell.center_z,
-                                              cell.radius)) {
-                    continue;
-                }
+                const float cry = cell.center_y - f_cam_y;
+                const float zc = vm6 * crx + vm7 * cry + vm8 * crz;
+                const float rz_ext = abs_vm6 * cell.half_x + abs_vm7 * cell.half_y + abs_vm8 * cell.half_z;
+                const float w_c = f_depth_bias + zc;
+                if (w_c + rz_ext <= 1.0f || zc - rz_ext > 12000.0f) continue;
+
+                const float xc = vm0 * crx + vm1 * cry + vm2 * crz;
+                const float hx_w = f_half_tan_x * w_c;
+                if (xc - hx_w > abs_r0 * cell.half_x + abs_r1 * cell.half_y + abs_r2 * cell.half_z) continue;
+                if (xc + hx_w < -(abs_l0 * cell.half_x + abs_l1 * cell.half_y + abs_l2 * cell.half_z)) continue;
+
+                const float yc = vm3 * crx + vm4 * cry + vm5 * crz;
+                const float hy_w = f_half_tan_y * w_c;
+                if (yc - hy_w > abs_t0 * cell.half_x + abs_t1 * cell.half_y + abs_t2 * cell.half_z) continue;
+                if (yc + hy_w < -(abs_b0 * cell.half_x + abs_b1 * cell.half_y + abs_b2 * cell.half_z)) continue;
+
                 for (const auto& sl : cell.opaque_slices) {
                     impl_->static_draws_opaque.push_back(
                         StaticDrawCmd{sl.state, sl.page_id, sl.zb_bucket, basis.mirrored,
@@ -2632,10 +2676,6 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                     static_tri_count += sl.count / 3u;
                 }
                 if (!cell.blend_slices.empty()) {
-                    const float crx = cell.center_x - f_cam_x;
-                    const float cry = cell.center_y - f_cam_y;
-                    const float crz = cell.center_z - f_cam_z;
-                    const float zc = vm6 * crx + vm7 * cry + vm8 * crz;
                     for (const auto& sl : cell.blend_slices) {
                         impl_->static_draws_blend.push_back(
                             StaticDrawCmd{sl.state, sl.page_id, sl.zb_bucket, basis.mirrored,
@@ -2700,9 +2740,12 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
 
         impl_->solid_opaque_tris.clear();
         impl_->line_blend_tris.clear();
+        impl_->weather_tex_blend_tris.clear();
+        impl_->weather_tex_pid = -1;
         for (auto& bin : impl_->opaque_bins) bin.clear();
         for (auto& bin : impl_->cutout_bins) bin.clear();
-        impl_->blend_heads.fill(-1);
+        impl_->min_blend_b = kNumBlendBuckets;
+        impl_->max_blend_b = -1;
         impl_->blend_items.clear();
         frame_candidates += static_cast<rd::u32>(impl_->candidates.size());
 
@@ -2810,9 +2853,9 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
             }
 
             impl_->proj_verts.resize(vcount);
+            const bool is_weather =
+                (obj_idx < impl_->obj_is_weather.size() && impl_->obj_is_weather[obj_idx] != 0);
             if (!has_rot) {
-                const bool is_weather =
-                    (obj_idx < impl_->obj_is_weather.size() && impl_->obj_is_weather[obj_idx] != 0);
                 if (is_weather) {
                     if (cached_weather_mesh != obj.binding.mesh.data() ||
                         cached_weather_vcount != vcount) {
@@ -2945,11 +2988,10 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                         rd::i32 d = (static_cast<rd::i32>(pv.depth_lisa) * 3) >> 4;
                         apply_primitive_material_bias(d, material);
                         const auto& e = impl_->shd_blend[cidx];
-                        const rd::u8 r = to_u8(e.add_r), g = to_u8(e.add_g), b = to_u8(e.add_b), a = to_u8(e.mul);
-                        const PicaVert q0 = make_screen_vert(pp, sx - kPtHalf, sy - kPtHalf, pz, 0, 0, r, g, b, a);
-                        const PicaVert q1 = make_screen_vert(pp, sx + kPtHalf, sy - kPtHalf, pz, 0, 0, r, g, b, a);
-                        const PicaVert q2 = make_screen_vert(pp, sx + kPtHalf, sy + kPtHalf, pz, 0, 0, r, g, b, a);
-                        const PicaVert q3 = make_screen_vert(pp, sx - kPtHalf, sy + kPtHalf, pz, 0, 0, r, g, b, a);
+                        const PicaVert q0 = make_screen_vert_f32(pp, sx - kPtHalf, sy - kPtHalf, pz, 0, 0, e.add_r, e.add_g, e.add_b, e.mul);
+                        const PicaVert q1 = make_screen_vert_f32(pp, sx + kPtHalf, sy - kPtHalf, pz, 0, 0, e.add_r, e.add_g, e.add_b, e.mul);
+                        const PicaVert q2 = make_screen_vert_f32(pp, sx + kPtHalf, sy + kPtHalf, pz, 0, 0, e.add_r, e.add_g, e.add_b, e.mul);
+                        const PicaVert q3 = make_screen_vert_f32(pp, sx - kPtHalf, sy + kPtHalf, pz, 0, 0, e.add_r, e.add_g, e.add_b, e.mul);
                         impl_->push_blend_tri(d, DrawState::solid_blend, -1, q0, q1, q2);
                         impl_->push_blend_tri(d, DrawState::solid_blend, -1, q0, q2, q3);
                     }
@@ -3056,29 +3098,48 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                     const float raw_x1 = sx + half_w;
                     const float raw_y0 = sy - half_h;
                     const float raw_y1 = sy + half_h;
-                    const float x0 = std::clamp(raw_x0, 0.0f, vp_w);
-                    const float x1 = std::clamp(raw_x1, 0.0f, vp_w);
-                    const float y0 = std::clamp(raw_y0, 0.0f, vp_h);
-                    const float y1 = std::clamp(raw_y1, 0.0f, vp_h);
-                    if (x1 - x0 < 0.05f || y1 - y0 < 0.05f) continue;
+                    float x0, x1, y0, y1, tu0, tu1, tv0, tv1;
+                    if (raw_x0 >= 0.0f && raw_x1 <= vp_w && raw_y0 >= 0.0f && raw_y1 <= vp_h) {
+                        x0 = raw_x0;
+                        x1 = raw_x1;
+                        y0 = raw_y0;
+                        y1 = raw_y1;
+                        tu0 = u0;
+                        tu1 = u1;
+                        tv0 = v0;
+                        tv1 = v1;
+                    } else {
+                        x0 = std::clamp(raw_x0, 0.0f, vp_w);
+                        x1 = std::clamp(raw_x1, 0.0f, vp_w);
+                        y0 = std::clamp(raw_y0, 0.0f, vp_h);
+                        y1 = std::clamp(raw_y1, 0.0f, vp_h);
+                        if (x1 - x0 < 0.05f || y1 - y0 < 0.05f) continue;
+                        const float inv_w_span = 1.0f / (raw_x1 - raw_x0);
+                        const float inv_h_span = 1.0f / (raw_y1 - raw_y0);
+                        tu0 = u0 + du * ((x0 - raw_x0) * inv_w_span);
+                        tu1 = u0 + du * ((x1 - raw_x0) * inv_w_span);
+                        tv0 = v0 + dv * ((y0 - raw_y0) * inv_h_span);
+                        tv1 = v0 + dv * ((y1 - raw_y0) * inv_h_span);
+                    }
 
                     const rd::i32 pid = impl_->get_or_upload_page(lisa.textures, sheet_idx, page_offset, kind);
                     if (pid < 0) continue;
                     const float pz = pica_z_from_w(pp, pv.w, 0.0003f);
-                    rd::i32 d = static_cast<rd::i32>(pv.depth_lisa * 2.8f) >> 4;
-                    if (material >= 100) d -= 92;
-                    const float inv_w_span = 1.0f / (raw_x1 - raw_x0);
-                    const float inv_h_span = 1.0f / (raw_y1 - raw_y0);
-                    const float tu0 = u0 + du * ((x0 - raw_x0) * inv_w_span);
-                    const float tu1 = u0 + du * ((x1 - raw_x0) * inv_w_span);
-                    const float tv0 = v0 + dv * ((y0 - raw_y0) * inv_h_span);
-                    const float tv1 = v0 + dv * ((y1 - raw_y0) * inv_h_span);
-                    const PicaVert q0 = make_screen_vert(pp, x0, y0, pz, tu0, tv0, 255, 255, 255, 255);
-                    const PicaVert q1 = make_screen_vert(pp, x1, y0, pz, tu1, tv0, 255, 255, 255, 255);
-                    const PicaVert q2 = make_screen_vert(pp, x1, y1, pz, tu1, tv1, 255, 255, 255, 255);
-                    const PicaVert q3 = make_screen_vert(pp, x0, y1, pz, tu0, tv1, 255, 255, 255, 255);
-                    impl_->push_blend_tri(d, DrawState::tex_blend, pid, q0, q1, q2);
-                    impl_->push_blend_tri(d, DrawState::tex_blend, pid, q0, q2, q3);
+                    const PicaVert q0 = make_screen_vert_f32(pp, x0, y0, pz, tu0, tv0, 1.0f, 1.0f, 1.0f, 1.0f);
+                    const PicaVert q1 = make_screen_vert_f32(pp, x1, y0, pz, tu1, tv0, 1.0f, 1.0f, 1.0f, 1.0f);
+                    const PicaVert q2 = make_screen_vert_f32(pp, x1, y1, pz, tu1, tv1, 1.0f, 1.0f, 1.0f, 1.0f);
+                    const PicaVert q3 = make_screen_vert_f32(pp, x0, y1, pz, tu0, tv1, 1.0f, 1.0f, 1.0f, 1.0f);
+                    if (is_weather && op == 7 &&
+                        (impl_->weather_tex_pid < 0 || impl_->weather_tex_pid == pid)) {
+                        impl_->weather_tex_pid = pid;
+                        impl_->weather_tex_blend_tris.push_back({q0, q1, q2});
+                        impl_->weather_tex_blend_tris.push_back({q0, q2, q3});
+                    } else {
+                        rd::i32 d = static_cast<rd::i32>(pv.depth_lisa * 2.8f) >> 4;
+                        if (material >= 100) d -= 92;
+                        impl_->push_blend_tri(d, DrawState::tex_blend, pid, q0, q1, q2);
+                        impl_->push_blend_tri(d, DrawState::tex_blend, pid, q0, q2, q3);
+                    }
                 } else if (op == 15 || op == 16 || op == 20) {
                     rd::u32 payload = 0;
                     if (!read_u32_ptr(cur, end, payload)) break;
@@ -3105,13 +3166,12 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                             rd::i32 d = static_cast<rd::i32>(depth_sum) >> 4;
                             if (material >= 100) d -= 76;
                             const auto& e = impl_->shd_blend[cidx];
-                            const rd::u8 r = to_u8(e.add_r), g = to_u8(e.add_g), b_c = to_u8(e.add_b), al = to_u8(e.mul);
                             constexpr float kShadowBias = 0.00045f;
                             impl_->push_blend_tri(
                                 d, DrawState::solid_blend, -1,
-                                make_clip_vert_raw(pp, a.gx, a.gy, a.w, kShadowBias, 0.0f, 0.0f, r, g, b_c, al),
-                                make_clip_vert_raw(pp, b.gx, b.gy, b.w, kShadowBias, 0.0f, 0.0f, r, g, b_c, al),
-                                make_clip_vert_raw(pp, c.gx, c.gy, c.w, kShadowBias, 0.0f, 0.0f, r, g, b_c, al));
+                                make_clip_vert_raw_f32(pp, a.gx, a.gy, a.w, kShadowBias, 0.0f, 0.0f, e.add_r, e.add_g, e.add_b, e.mul),
+                                make_clip_vert_raw_f32(pp, b.gx, b.gy, b.w, kShadowBias, 0.0f, 0.0f, e.add_r, e.add_g, e.add_b, e.mul),
+                                make_clip_vert_raw_f32(pp, c.gx, c.gy, c.w, kShadowBias, 0.0f, 0.0f, e.add_r, e.add_g, e.add_b, e.mul));
                         } else {
                             const auto col = pal[cidx];
                             const float zb = (material >= 100) ? 0.00015f : 0.0f;
@@ -3163,16 +3223,16 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                         if (opaque) {
                             const float zb = (material >= 100 || op == 21 || extended_run) ? 0.00015f : 0.0f;
                             impl_->opaque_bins[static_cast<std::size_t>(pid)].push_back({
-                                make_clip_vert_raw(pp, a.gx, a.gy, a.w, zb, a.u, a.tv, 255, 255, 255, 255),
-                                make_clip_vert_raw(pp, b.gx, b.gy, b.w, zb, b.u, b.tv, 255, 255, 255, 255),
-                                make_clip_vert_raw(pp, c.gx, c.gy, c.w, zb, c.u, c.tv, 255, 255, 255, 255),
+                                make_clip_vert_raw_f32(pp, a.gx, a.gy, a.w, zb, a.u, a.tv, 1.0f, 1.0f, 1.0f, 1.0f),
+                                make_clip_vert_raw_f32(pp, b.gx, b.gy, b.w, zb, b.u, b.tv, 1.0f, 1.0f, 1.0f, 1.0f),
+                                make_clip_vert_raw_f32(pp, c.gx, c.gy, c.w, zb, c.u, c.tv, 1.0f, 1.0f, 1.0f, 1.0f),
                             });
                         } else if (cutout) {
                             const float zb = (material >= 100 || op == 22) ? 0.00018f : 0.00005f;
                             impl_->cutout_bins[static_cast<std::size_t>(pid)].push_back({
-                                make_clip_vert_raw(pp, a.gx, a.gy, a.w, zb, a.u, a.tv, 255, 255, 255, 255),
-                                make_clip_vert_raw(pp, b.gx, b.gy, b.w, zb, b.u, b.tv, 255, 255, 255, 255),
-                                make_clip_vert_raw(pp, c.gx, c.gy, c.w, zb, c.u, c.tv, 255, 255, 255, 255),
+                                make_clip_vert_raw_f32(pp, a.gx, a.gy, a.w, zb, a.u, a.tv, 1.0f, 1.0f, 1.0f, 1.0f),
+                                make_clip_vert_raw_f32(pp, b.gx, b.gy, b.w, zb, b.u, b.tv, 1.0f, 1.0f, 1.0f, 1.0f),
+                                make_clip_vert_raw_f32(pp, c.gx, c.gy, c.w, zb, c.u, c.tv, 1.0f, 1.0f, 1.0f, 1.0f),
                             });
                         } else {
                             rd::i32 d = static_cast<rd::i32>(depth_sum) >> 4;
@@ -3181,9 +3241,9 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                             constexpr float kBlendBias = 0.00025f;
                             impl_->push_blend_tri(
                                 d, DrawState::tex_blend, pid,
-                                make_clip_vert_raw(pp, a.gx, a.gy, a.w, kBlendBias, a.u, a.tv, 255, 255, 255, 255),
-                                make_clip_vert_raw(pp, b.gx, b.gy, b.w, kBlendBias, b.u, b.tv, 255, 255, 255, 255),
-                                make_clip_vert_raw(pp, c.gx, c.gy, c.w, kBlendBias, c.u, c.tv, 255, 255, 255, 255));
+                                make_clip_vert_raw_f32(pp, a.gx, a.gy, a.w, kBlendBias, a.u, a.tv, 1.0f, 1.0f, 1.0f, 1.0f),
+                                make_clip_vert_raw_f32(pp, b.gx, b.gy, b.w, kBlendBias, b.u, b.tv, 1.0f, 1.0f, 1.0f, 1.0f),
+                                make_clip_vert_raw_f32(pp, c.gx, c.gy, c.w, kBlendBias, c.u, c.tv, 1.0f, 1.0f, 1.0f, 1.0f));
                         }
                     }
                 }
@@ -3248,9 +3308,9 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                             const auto& b = clipped[ci];
                             const auto& c = clipped[ci + 1];
                             bin.push_back({
-                                make_clip_vert_raw(pp, a.gx, a.gy, a.w, kStitchBias, a.u, a.tv, 255, 255, 255, 255),
-                                make_clip_vert_raw(pp, b.gx, b.gy, b.w, kStitchBias, b.u, b.tv, 255, 255, 255, 255),
-                                make_clip_vert_raw(pp, c.gx, c.gy, c.w, kStitchBias, c.u, c.tv, 255, 255, 255, 255),
+                                make_clip_vert_raw_f32(pp, a.gx, a.gy, a.w, kStitchBias, a.u, a.tv, 1.0f, 1.0f, 1.0f, 1.0f),
+                                make_clip_vert_raw_f32(pp, b.gx, b.gy, b.w, kStitchBias, b.u, b.tv, 1.0f, 1.0f, 1.0f, 1.0f),
+                                make_clip_vert_raw_f32(pp, c.gx, c.gy, c.w, kStitchBias, c.u, c.tv, 1.0f, 1.0f, 1.0f, 1.0f),
                             });
                         }
                     }
@@ -3300,14 +3360,24 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
         pass.dyn_blend_begin = static_cast<rd::u32>(impl_->dyn_batches.size());
         frame_dyn_blend_tris += static_cast<rd::u32>(impl_->blend_items.size());
         frame_line_blend_tris += static_cast<rd::u32>(impl_->line_blend_tris.size());
-        for (rd::i32 b = kNumBlendBuckets - 1; b >= 0; --b) {
-            for (rd::i32 idx = impl_->blend_heads[b]; idx >= 0; idx = impl_->blend_items[idx].next) {
-                const auto& item = impl_->blend_items[idx];
-                impl_->emit_dyn_tri(vbo_dst, vert_count, item.state, item.page_id,
-                                    item.v0, item.v1, item.v2);
+        if (!impl_->blend_items.empty()) {
+            for (rd::i32 b = impl_->max_blend_b; b >= impl_->min_blend_b; --b) {
+                rd::i32 idx = impl_->blend_heads[b];
+                if (idx < 0) continue;
+                impl_->blend_heads[b] = -1;
+                for (; idx >= 0; idx = impl_->blend_items[idx].next) {
+                    const auto& item = impl_->blend_items[idx];
+                    impl_->emit_dyn_tri(vbo_dst, vert_count, item.state, item.page_id,
+                                        item.v0, item.v1, item.v2);
+                }
             }
         }
         impl_->emit_bin_batch(vbo_dst, vert_count, DrawState::solid_blend, -1, impl_->line_blend_tris);
+        if (impl_->weather_tex_pid >= 0 && !impl_->weather_tex_blend_tris.empty()) {
+            frame_line_blend_tris += static_cast<rd::u32>(impl_->weather_tex_blend_tris.size());
+            impl_->emit_bin_batch(vbo_dst, vert_count, DrawState::tex_blend,
+                                  impl_->weather_tex_pid, impl_->weather_tex_blend_tris);
+        }
         pass.dyn_blend_end = static_cast<rd::u32>(impl_->dyn_batches.size());
 
         impl_->passes.push_back(pass);
