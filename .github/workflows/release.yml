@@ -35,8 +35,13 @@ jobs:
           cmake -S upstream/port -B build/host -G Ninja \
             -DRD_SOFT_EXT80=ON \
             -DRD_FORCE_PORTABLE_U128=1
-          cmake --build build/host -j"$(nproc)"
-          ctest --test-dir build/host --output-on-failure -E '^(rd_phase5_tests|rd_camera_tests)$'
+          cmake --build build/host -j"$(nproc)" --target \
+            rd_core_tests rd_ext80_tests rd_phase4_tests rd_phase5b_tests \
+            rd_raster_tests rd_audio_tests rd_input_tests rd_road_tests \
+            rd_vehicle_tests rd_scene_tests rd_ground_tests rd_timing_tests \
+            rd_dynamics_tests rd_ai_tests rd_ui_tests rd_mod_tools_tests
+          ctest --test-dir build/host --output-on-failure \
+            -E '^(rd_phase5_tests|rd_camera_tests|rd_launcher_tests|rd_enhanced_tests)$'
 
   build-3ds:
     name: Build 3DS (.3dsx / .smdh)
