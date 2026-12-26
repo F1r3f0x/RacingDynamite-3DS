@@ -23,6 +23,7 @@ class CtrAudio final : public rd::hal::IAudioOutput {
     bool available() const noexcept;
     rd::u32 sample_rate() const noexcept override;
     rd::u64 mixed_frames() const noexcept;
+    rd::u32 dropped_frames() const noexcept;
 
     void advance_clock(rd::Engine& engine);
     void reset_clock() noexcept;

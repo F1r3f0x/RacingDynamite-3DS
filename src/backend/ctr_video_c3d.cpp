@@ -425,7 +425,7 @@ void CtrVideoC3d::update_hud_overlay(const rd::hal::FrameView& frame,
 void CtrVideoC3d::present_pica_race(const std::function<void()>& prepare_async_fn,
                                     const std::function<void()>& commit_sync_fn,
                                     const std::function<void()>& draw_3d_fn, bool draw_hud,
-                                    bool redraw_bottom) {
+                                    bool redraw_bottom, bool clear_color) {
     if (!impl_->initialized || impl_->gpu_hung) return;
 
     // Overlap CPU preparation of frame N (into the idle double-buffered dyn_vbo) with
@@ -474,7 +474,11 @@ void CtrVideoC3d::present_pica_race(const std::function<void()>& prepare_async_f
 
     const ::u64 t_draw0 = svcGetSystemTick();
 
-    C2D_TargetClear(impl_->top_target, C2D_Color32(0, 0, 0, 255));
+    if (clear_color) {
+        C2D_TargetClear(impl_->top_target, C2D_Color32(0, 0, 0, 255));
+    } else {
+        C3D_RenderTargetClear(impl_->top_target, C3D_CLEAR_DEPTH, 0, 0);
+    }
     C3D_FrameDrawOn(impl_->top_target);
 
     if (draw_3d_fn) draw_3d_fn();

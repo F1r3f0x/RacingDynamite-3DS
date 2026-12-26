@@ -18,7 +18,7 @@ namespace {
 
 constexpr rd::i64 kCdRate = 44100;
 constexpr rd::i64 kSector = kCdRate / 75; // 588 frames per 75 Hz CD sector
-constexpr std::size_t kHwBufCount = 8; // ~92.9 ms @ 44.1 kHz, 8 bufs = ~743 ms (128 KiB LinRAM)
+constexpr std::size_t kHwBufCount = 12; // ~92.9 ms @ 44.1 kHz, 12 bufs = ~1.11 s (192 KiB LinRAM)
 constexpr rd::u32 kHwFramesPerBuf = 4096;
 
 std::string to_lower_ascii(std::string_view text) {
@@ -169,7 +169,8 @@ bool valid_tracks(const std::vector<rd::hal::CdTrackInfo>& tracks, rd::i32 leado
 
 void apply_channel_volume(int channel, bool enabled) {
     float mix[12] = {};
-    const float vol = enabled ? 1.0f : 0.0f;
+    // Leave 0.45f headroom for SFX channels 2..9 so loud 320 kbps OGG tracks + SFX never clip DSP master.
+    const float vol = enabled ? 0.55f : 0.0f;
     mix[0] = vol;
     mix[1] = vol;
     ndspChnSetMix(channel, mix);
@@ -332,6 +333,10 @@ struct CtrCdAudio::HwStream {
     rd::u32 cmd_generation = 0;
     rd::u32 applied_generation = 0;
     bool reached_end = false;
+    bool vol_dirty = false;
+    bool stream_started = false;
+    rd::u32 underrun_count = 0;
+    double last_decode_ms = 0.0;
 
     rd::i16* pcm_slab = nullptr;
     std::array<ndspWaveBuf, kHwBufCount> wave_bufs{};
@@ -368,6 +373,18 @@ int CtrCdAudio::hw_thread_core() const noexcept {
     return hw_ ? hw_->thread_core : -1;
 }
 
+rd::u32 CtrCdAudio::hw_underruns() const noexcept {
+    if (!hw_) return 0u;
+    LockGuard guard(&hw_->lock);
+    return hw_->underrun_count;
+}
+
+double CtrCdAudio::hw_decode_ms() const noexcept {
+    if (!hw_) return 0.0;
+    LockGuard guard(&hw_->lock);
+    return hw_->last_decode_ms;
+}
+
 bool CtrCdAudio::attach_ndsp_channel(int channel) {
     detach_ndsp();
     if (channel < 0 || channel > 23) return false;
@@ -393,10 +410,12 @@ bool CtrCdAudio::attach_ndsp_channel(int channel) {
 
     ndspChnReset(channel);
     ndspChnInitParams(channel);
-    ndspChnSetInterp(channel, NDSP_INTERP_LINEAR);
+    ndspChnSetInterp(channel, NDSP_INTERP_POLYPHASE);
     ndspChnSetRate(channel, static_cast<float>(kCdRate));
     ndspChnSetFormat(channel, NDSP_FORMAT_STEREO_PCM16);
     apply_channel_volume(channel, audio_enabled_ && !user_muted_);
+    hw->worker_rate = static_cast<rd::i32>(kCdRate);
+    hw->worker_channels = 2;
 
     hw_ = std::move(hw);
     hw_->active = true;
@@ -466,6 +485,7 @@ void CtrCdAudio::hw_thread_loop() {
 
     while (!hw->quit) {
         bool need_apply = false;
+        bool need_vol = false;
         bool cmd_playing = false;
         bool cmd_enabled = true;
         rd::i32 cmd_track = 0;
@@ -478,6 +498,8 @@ void CtrCdAudio::hw_thread_loop() {
             if (hw->quit) break;
             cmd_gen = hw->cmd_generation;
             need_apply = (cmd_gen != hw->applied_generation);
+            need_vol = hw->vol_dirty;
+            hw->vol_dirty = false;
             cmd_playing = playing_;
             cmd_enabled = audio_enabled_ && !user_muted_;
             cmd_track = current_track_;
@@ -485,13 +507,29 @@ void CtrCdAudio::hw_thread_loop() {
             cmd_end_sample = end_sample_;
         }
 
+        if (need_vol && !need_apply) {
+            apply_channel_volume(hw->channel, cmd_enabled);
+        }
+
         if (need_apply) {
+            bool any_was_busy = false;
+            for (const auto& wb : hw->wave_bufs) {
+                if (wb.status == NDSP_WBUF_QUEUED || wb.status == NDSP_WBUF_PLAYING) {
+                    any_was_busy = true;
+                    break;
+                }
+            }
             ndspChnWaveBufClear(hw->channel);
+            if (any_was_busy) {
+                // Allow one 4.89 ms DSP frame to drain so DMA never reads overwritten slab bytes.
+                svcSleepThread(6'000'000LL);
+            }
             for (auto& wb : hw->wave_bufs) {
                 wb.status = NDSP_WBUF_FREE;
             }
             hw->next_buf = 0;
             hw->reached_end = false;
+            hw->stream_started = false;
             hw->applied_generation = cmd_gen;
 
             if (!cmd_playing) {
@@ -511,7 +549,7 @@ void CtrCdAudio::hw_thread_loop() {
                 if (sr != hw->worker_rate || ch != hw->worker_channels) {
                     ndspChnReset(hw->channel);
                     ndspChnInitParams(hw->channel);
-                    ndspChnSetInterp(hw->channel, NDSP_INTERP_LINEAR);
+                    ndspChnSetInterp(hw->channel, NDSP_INTERP_POLYPHASE);
                     ndspChnSetRate(hw->channel, static_cast<float>(sr));
                     ndspChnSetFormat(hw->channel,
                                      ch == 1 ? NDSP_FORMAT_MONO_PCM16 : NDSP_FORMAT_STEREO_PCM16);
@@ -575,8 +613,12 @@ void CtrCdAudio::hw_thread_loop() {
                 const rd::i64 want_frames =
                     std::min<rd::i64>(static_cast<rd::i64>(kHwFramesPerBuf), rem_src_frames);
                 auto& buf = hw->wave_bufs[p];
+                const ::u64 dec_t0 = svcGetSystemTick();
                 const rd::i64 got_frames =
                     hw->worker_stream->read_bulk(src_pos, buf.data_pcm16, want_frames);
+                const ::u64 dec_t1 = svcGetSystemTick();
+                const double dec_ms =
+                    static_cast<double>(dec_t1 - dec_t0) * (1000.0 / static_cast<double>(SYSCLOCK_ARM11));
                 if (got_frames <= 0) {
                     hw->reached_end = (limit_sample >= cmd_end_sample);
                     break;
@@ -595,6 +637,7 @@ void CtrCdAudio::hw_thread_loop() {
                 DSP_FlushDataCache(buf.data_pcm16, total_i16 * sizeof(rd::i16));
                 {
                     LockGuard guard(&hw->lock);
+                    hw->last_decode_ms = dec_ms;
                     if (hw->cmd_generation != hw->applied_generation || !playing_) {
                         prefilled = 0;
                         break;
@@ -628,6 +671,7 @@ void CtrCdAudio::hw_thread_loop() {
                         ndspChnWaveBufAdd(hw->channel, &hw->wave_bufs[k]);
                     }
                     hw->next_buf = prefilled % kHwBufCount;
+                    hw->stream_started = true;
                 }
             }
         }
@@ -653,6 +697,21 @@ void CtrCdAudio::hw_thread_loop() {
             }
             LightEvent_WaitTimeout(&hw->wake_event, 50'000'000LL);
             continue;
+        }
+
+        // Detect Core 1 audio starvation: all queued buffers drained before we woke up.
+        if (hw->stream_started) {
+            bool any_busy = false;
+            for (const auto& wb : hw->wave_bufs) {
+                if (wb.status == NDSP_WBUF_QUEUED || wb.status == NDSP_WBUF_PLAYING) {
+                    any_busy = true;
+                    break;
+                }
+            }
+            if (!any_busy) {
+                LockGuard guard(&hw->lock);
+                ++hw->underrun_count;
+            }
         }
 
         // Fill all available wave buffers in the ring.
@@ -726,8 +785,12 @@ void CtrCdAudio::hw_thread_loop() {
             const rd::i64 want_frames =
                 std::min<rd::i64>(static_cast<rd::i64>(kHwFramesPerBuf), rem_src_frames);
 
+            const ::u64 dec_t0 = svcGetSystemTick();
             const rd::i64 got_frames =
                 hw->worker_stream->read_bulk(src_pos, buf.data_pcm16, want_frames);
+            const ::u64 dec_t1 = svcGetSystemTick();
+            const double dec_ms =
+                static_cast<double>(dec_t1 - dec_t0) * (1000.0 / static_cast<double>(SYSCLOCK_ARM11));
 
             if (got_frames <= 0) {
                 // Reached EOF before sector-padded track boundary.
@@ -762,11 +825,15 @@ void CtrCdAudio::hw_thread_loop() {
 
             {
                 LockGuard guard(&hw->lock);
+                hw->last_decode_ms = (hw->last_decode_ms <= 0.0)
+                                         ? dec_ms
+                                         : (hw->last_decode_ms * 0.75 + dec_ms * 0.25);
                 if (hw->cmd_generation != hw->applied_generation || !playing_) {
                     break;
                 }
                 ndspChnWaveBufAdd(hw->channel, &buf);
                 hw->next_buf = (hw->next_buf + 1) % kHwBufCount;
+                hw->stream_started = true;
 
                 const rd::i64 advance_cd =
                     (src_rate == kCdRate)
@@ -936,20 +1003,34 @@ bool CtrCdAudio::has_nonzero_output() const noexcept {
 }
 
 bool CtrCdAudio::set_audio_enabled(bool enabled) {
-    LockGuard guard(hw_ ? &hw_->lock : nullptr);
-    audio_enabled_ = enabled;
-    if (hw_ && hw_->active) {
-        apply_channel_volume(hw_->channel, audio_enabled_ && !user_muted_);
+    bool signal = false;
+    {
+        LockGuard guard(hw_ ? &hw_->lock : nullptr);
+        if (audio_enabled_ != enabled) {
+            audio_enabled_ = enabled;
+            if (hw_ && hw_->active) {
+                hw_->vol_dirty = true;
+                signal = true;
+            }
+        }
     }
+    if (signal) LightEvent_Signal(&hw_->wake_event);
     return true;
 }
 
 void CtrCdAudio::set_user_muted(bool muted) {
-    LockGuard guard(hw_ ? &hw_->lock : nullptr);
-    user_muted_ = muted;
-    if (hw_ && hw_->active) {
-        apply_channel_volume(hw_->channel, audio_enabled_ && !user_muted_);
+    bool signal = false;
+    {
+        LockGuard guard(hw_ ? &hw_->lock : nullptr);
+        if (user_muted_ != muted) {
+            user_muted_ = muted;
+            if (hw_ && hw_->active) {
+                hw_->vol_dirty = true;
+                signal = true;
+            }
+        }
     }
+    if (signal) LightEvent_Signal(&hw_->wake_event);
 }
 
 bool CtrCdAudio::user_muted() const noexcept {

@@ -32,7 +32,7 @@ class CtrVideoC3d final : public rd::hal::IVideoOutput {
     void present_pica_race(const std::function<void()>& prepare_async_fn,
                            const std::function<void()>& commit_sync_fn,
                            const std::function<void()>& draw_3d_fn, bool draw_hud,
-                           bool redraw_bottom = true);
+                           bool redraw_bottom = true, bool clear_color = true);
     void present_ui_only();
 
     void toggle_aspect() noexcept;

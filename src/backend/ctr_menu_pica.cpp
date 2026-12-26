@@ -136,6 +136,11 @@ inline uint16_t pack_rgba4(const rd::enhanced::LutBlendEntry& e) noexcept {
                                  (to4(e.add_b) << 4) | to4(e.mul));
 }
 
+inline uint32_t pack_rgba8_blend(const rd::enhanced::LutBlendEntry& e) noexcept {
+    return (uint32_t(pack_c8(e.add_r)) << 24) | (uint32_t(pack_c8(e.add_g)) << 16) |
+           (uint32_t(pack_c8(e.add_b)) << 8) | uint32_t(pack_c8(e.mul));
+}
+
 template <typename PixelT>
 void morton_swizzle_rect(const rd::u8* src, rd::u32 src_w, rd::u32 src_h, rd::u32 src_pitch,
                          const PixelT* lut, PixelT* dst, uint16_t tw, uint16_t th) noexcept {
@@ -439,7 +444,7 @@ struct CtrMenuRendererPica::Impl {
     std::array<rd::enhanced::LutBlendEntry, 256> car_trans_blend{};
     std::array<std::array<uint8_t, 4>, 256> car_trans_u8{};
     std::array<uint16_t, 256> panel_lut_rgba4{};
-    std::array<uint16_t, 256> overlay_lut_rgba5551{};
+    std::array<uint32_t, 256> menu_shade_lut_rgba8{};
     std::array<uint16_t, 256> page_lut_rgba5551{};
     std::array<uint16_t, 256> bd_shade_lut_rgba4{};
     std::array<uint16_t, 256> bd_trans_lut_rgba4{};
@@ -521,20 +526,25 @@ struct CtrMenuRendererPica::Impl {
             return;
         }
         cached_palette = g.palette;
-        overlay_lut_rgba5551[0] = 0;
         page_lut_rgba5551[0] = pack_rgba5551(cached_palette[0], false);
         for (std::size_t i = 1; i < 256; ++i) {
-            const uint16_t px = pack_rgba5551(cached_palette[i], true);
-            overlay_lut_rgba5551[i] = px;
-            page_lut_rgba5551[i] = px;
+            page_lut_rgba5551[i] = pack_rgba5551(cached_palette[i], true);
         }
 
         if (g.shade.size() == 65536) {
             rd::enhanced::fit_lut_blend_table(g.shade, cached_palette, menu_shade_blend);
-            // Index 0 in panel_layer is transparent background (no shade blit).
+            // Index 0 in panel_layer / primary_surface is transparent background (no shade blit).
             menu_shade_blend[0] = {0.0f, 0.0f, 0.0f, 1.0f};
             for (std::size_t i = 0; i < 256; ++i) {
                 panel_lut_rgba4[i] = pack_rgba4(menu_shade_blend[i]);
+                menu_shade_lut_rgba8[i] = pack_rgba8_blend(menu_shade_blend[i]);
+            }
+        } else {
+            menu_shade_lut_rgba8[0] = 0x000000FFu;
+            for (std::size_t i = 1; i < 256; ++i) {
+                const auto c = cached_palette[i];
+                menu_shade_lut_rgba8[i] =
+                    (uint32_t(c.r) << 24) | (uint32_t(c.g) << 16) | (uint32_t(c.b) << 8);
             }
         }
         if (g.backdrop) {
@@ -785,19 +795,19 @@ bool CtrMenuRendererPica::ensure_ready(const rd::EngineContext& ctx, bool linear
 
     const GPU_TEXTURE_FILTER_PARAM f = linear_filter ? GPU_LINEAR : GPU_NEAREST;
     if (!C3D_TexInit(&impl_->panel_tex, 512, 256, GPU_RGBA4) ||
-        !C3D_TexInit(&impl_->overlay_tex, 512, 256, GPU_RGBA5551)) {
+        !C3D_TexInit(&impl_->overlay_tex, 512, 256, GPU_RGBA8)) {
         impl_->release_resources_internal();
         return false;
     }
     C3D_TexSetWrap(&impl_->panel_tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
     C3D_TexSetFilter(&impl_->panel_tex, f, f);
-    std::memset(impl_->panel_tex.data, 0, 512u * 256u * sizeof(uint16_t));
+    std::fill_n(static_cast<uint16_t*>(impl_->panel_tex.data), 512u * 256u, uint16_t{0x000Fu});
     GSPGPU_FlushDataCache(impl_->panel_tex.data, 512u * 256u * sizeof(uint16_t));
 
     C3D_TexSetWrap(&impl_->overlay_tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
     C3D_TexSetFilter(&impl_->overlay_tex, f, f);
-    std::memset(impl_->overlay_tex.data, 0, 512u * 256u * sizeof(uint16_t));
-    GSPGPU_FlushDataCache(impl_->overlay_tex.data, 512u * 256u * sizeof(uint16_t));
+    std::fill_n(static_cast<uint32_t*>(impl_->overlay_tex.data), 512u * 256u, uint32_t{0x000000FFu});
+    GSPGPU_FlushDataCache(impl_->overlay_tex.data, 512u * 256u * sizeof(uint32_t));
 
     // Pre-upload backdrop & car model textures into VRAM (with FCRAM fallback).
     void* staging = linearAlloc(kStagingBytes);
@@ -946,7 +956,7 @@ bool CtrMenuRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
             impl_->last_overlay_hash = oh;
             impl_->overlay_upload_pending = true;
         }
-        impl_->emit_quad(vbo_dst, vert_count, 2, MenuDrawState::tex_cutout_2d, &impl_->overlay_tex,
+        impl_->emit_quad(vbo_dst, vert_count, 2, MenuDrawState::tex_blend_2d, &impl_->overlay_tex,
                          0.0f, 0.0f, kMenuLogicalW, kMenuLogicalH,
                          0.0f, 0.0f, 320.0f / 512.0f, 200.0f / 256.0f,
                          255, 255, 255, 255);
@@ -1119,9 +1129,9 @@ void CtrMenuRendererPica::commit_gpu_uploads(const rd::EngineContext& ctx, bool 
     }
     if (need_overlay) {
         morton_swizzle_rect(ctx.primary_surface.pixels.data(), 320u, 200u, 320u,
-                            impl_->overlay_lut_rgba5551.data(),
-                            static_cast<uint16_t*>(impl_->overlay_tex.data), 512u, 256u);
-        GSPGPU_FlushDataCache(impl_->overlay_tex.data, 512u * 256u * sizeof(uint16_t));
+                            impl_->menu_shade_lut_rgba8.data(),
+                            static_cast<uint32_t*>(impl_->overlay_tex.data), 512u, 256u);
+        GSPGPU_FlushDataCache(impl_->overlay_tex.data, 512u * 256u * sizeof(uint32_t));
         impl_->overlay_upload_pending = false;
     }
     impl_->stats.cpu_build_ms +=

@@ -44,6 +44,11 @@ if(NINTENDO_3DS)
 
     target_include_directories(RacingDynamite PRIVATE src upstream/port/enhanced/include)
     target_compile_options(RacingDynamite PRIVATE -O3 -flto=auto)
+    set_source_files_properties(
+        src/backend/ctr_race_pica.cpp
+        src/backend/ctr_menu_pica.cpp
+        PROPERTIES COMPILE_OPTIONS "-fno-math-errno;-fno-trapping-math;-ffp-contract=fast"
+    )
     target_link_options(RacingDynamite PRIVATE
         -O3 -flto=auto
         -fsigned-char -fwrapv -ffp-contract=off -fno-fast-math -fno-strict-aliasing

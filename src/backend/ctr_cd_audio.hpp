@@ -25,6 +25,8 @@ class CtrCdAudio final : public rd::hal::ICdAudio {
     void detach_ndsp();
     bool hw_streaming() const noexcept;
     int hw_thread_core() const noexcept;
+    rd::u32 hw_underruns() const noexcept;
+    double hw_decode_ms() const noexcept;
 
     bool probe_media() override;
     bool media_present() const noexcept override { return media_present_; }
