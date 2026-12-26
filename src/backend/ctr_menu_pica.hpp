@@ -38,7 +38,8 @@ class CtrMenuRendererPica {
     // Build the 5-pass menu draw list (backdrop, panel_layer, 2D overlay, 3D cars, wipe).
     // Writes only to the idle double-buffered dyn_vbo[vbo_idx] and flags dirty texture uploads,
     // so it may overlap PICA200 rasterization of the previous frame.
-    bool prepare_frame(const rd::EngineContext& ctx, bool wide_aspect, bool linear_filter);
+    bool prepare_frame(const rd::EngineContext& ctx, bool wide_aspect, bool linear_filter,
+                       bool stereo_active = false);
 
     // Apply texture filter changes and Morton-swizzle dirty panel_tex / overlay_tex.
     // Must run after C3D_FrameBegin(...) when the PICA200 is idle.
@@ -46,7 +47,7 @@ class CtrMenuRendererPica {
 
     // Draw the prepared menu passes onto the bound top_target.
     // Caller must call C2D_Prepare() afterward before any C2D draws.
-    void draw_prepared();
+    void draw_prepared(float eye_slider = 0.0f, bool flip_vbo = true);
 
     const PicaMenuStats& last_stats() const noexcept;
 

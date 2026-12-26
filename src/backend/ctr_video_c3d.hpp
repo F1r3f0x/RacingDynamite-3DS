@@ -31,8 +31,8 @@ class CtrVideoC3d final : public rd::hal::IVideoOutput {
     void update_hud_overlay(const rd::hal::FrameView& frame, std::span<const rd::u8> panel_lookup);
     void present_pica_race(const std::function<void()>& prepare_async_fn,
                            const std::function<void()>& commit_sync_fn,
-                           const std::function<void()>& draw_3d_fn, bool draw_hud,
-                           bool redraw_bottom = true, bool clear_color = true);
+                           const std::function<void(float eye_slider, bool flip_vbo)>& draw_3d_fn,
+                           bool draw_hud, bool redraw_bottom = true, bool clear_color = true);
     void present_ui_only();
 
     void toggle_aspect() noexcept;

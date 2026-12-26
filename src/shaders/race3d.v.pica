@@ -4,6 +4,7 @@
 .fvec tintClr
 .fvec mvp[4]
 .fvec zBias
+.fvec stereo
 
 ; Constants (0, 1, 1/1024, 0)
 .constf myconst(0.0, 1.0, 0.0009765625, 0.0)
@@ -25,6 +26,9 @@
 	dp4 r0.w, mvp[3], inpos
 	mul r1.x, zBias.x, r0.w
 	add r0.z, r0.z, r1.x
+	mul r1.y, stereo.x, r0.w
+	add r0.y, r0.y, r1.y
+	add r0.y, stereo.y, r0.y
 	mov outpos, r0
 	mul outtc0.xy, myconst.zz, intex
 	mov outtc0.zw, myconst.xy

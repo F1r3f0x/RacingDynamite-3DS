@@ -66,7 +66,9 @@ inline void wait_gpu_idle() noexcept {
 struct CtrVideoC3d::Impl {
     bool initialized = false;
     C3D_RenderTarget* top_target = nullptr;
+    C3D_RenderTarget* top_target_right = nullptr;
     C3D_RenderTarget* bottom_target = nullptr;
+    bool stereo_enabled = false;
     BottomDrawFn bottom_drawer;
     C3D_Tex tex{};
     bool tex_valid = false;
@@ -287,8 +289,20 @@ bool CtrVideoC3d::open() {
     }
     C3D_RenderTargetSetOutput(impl_->top_target, GFX_TOP, GFX_LEFT, Impl::kDisplayTransferFlagsRgb565);
     C3D_RenderTargetSetOutput(impl_->bottom_target, GFX_BOTTOM, GFX_LEFT, Impl::kDisplayTransferFlagsRgb565);
+
+    // Optional right-eye stereo target (192 KiB RGB565 color ONLY; borrows top_target's DEPTH16).
+    impl_->top_target_right = C3D_RenderTargetCreate(240, 400, GPU_RB_RGB565, C3D_DEPTHTYPE(-1));
+    if (impl_->top_target_right) {
+        C3D_FrameBufDepth(&impl_->top_target_right->frameBuf,
+                          impl_->top_target->frameBuf.depthBuf, GPU_RB_DEPTH16);
+        C3D_RenderTargetSetOutput(impl_->top_target_right, GFX_TOP, GFX_RIGHT,
+                                  Impl::kDisplayTransferFlagsRgb565);
+    }
+
     impl_->initialized = true;
-    log_printf("VIDEO", "citro3d/citro2d opened (fmt=RGB565/D16, cmdbuf=%lu KiB, lin_free=%lu KiB, vram_free=%lu KiB)",
+    log_printf("VIDEO",
+               "citro3d/citro2d opened (fmt=RGB565/D16, top_r=%d, cmdbuf=%lu KiB, lin_free=%lu KiB, vram_free=%lu KiB)",
+               impl_->top_target_right ? 1 : 0,
                static_cast<unsigned long>((C3D_DEFAULT_CMDBUF_SIZE * 4) / 1024u),
                static_cast<unsigned long>(linearSpaceFree() / 1024u),
                static_cast<unsigned long>(vramSpaceFree() / 1024u));
@@ -299,11 +313,20 @@ void CtrVideoC3d::close() {
     if (!impl_ || !impl_->initialized) return;
     impl_->bottom_drawer = nullptr;
     impl_->release_surface();
+    // Detach borrowed DEPTH16 pointer before C3D_Fini() deletes render targets so it is not double-freed.
+    if (impl_->top_target_right) {
+        C3D_FrameBufDepth(&impl_->top_target_right->frameBuf, nullptr, GPU_RB_DEPTH16);
+    }
+    if (impl_->stereo_enabled) {
+        gfxSet3D(false);
+        impl_->stereo_enabled = false;
+    }
     C2D_Fini();
     C3D_Fini();
     gfxSetScreenFormat(GFX_TOP, GSP_BGR8_OES);
     gfxSetScreenFormat(GFX_BOTTOM, GSP_BGR8_OES);
     impl_->top_target = nullptr;
+    impl_->top_target_right = nullptr;
     impl_->bottom_target = nullptr;
     impl_->initialized = false;
 }
@@ -448,11 +471,15 @@ void CtrVideoC3d::update_hud_overlay(const rd::hal::FrameView& frame,
     impl_->hud_has_data = true;
 }
 
-void CtrVideoC3d::present_pica_race(const std::function<void()>& prepare_async_fn,
-                                    const std::function<void()>& commit_sync_fn,
-                                    const std::function<void()>& draw_3d_fn, bool draw_hud,
-                                    bool redraw_bottom, bool clear_color) {
+void CtrVideoC3d::present_pica_race(
+    const std::function<void()>& prepare_async_fn,
+    const std::function<void()>& commit_sync_fn,
+    const std::function<void(float eye_slider, bool flip_vbo)>& draw_3d_fn, bool draw_hud,
+    bool redraw_bottom, bool clear_color) {
     if (!impl_->initialized || impl_->gpu_hung) return;
+
+    const float slider = std::clamp(osGet3DSliderState(), 0.0f, 1.0f);
+    const bool stereo_active = (slider > 0.01f) && (impl_->top_target_right != nullptr);
 
     // Overlap CPU preparation of frame N (into the idle double-buffered dyn_vbo) with
     // PICA200 rasterization of frame N-1 before waiting for the GPU queue to go idle.
@@ -495,17 +522,33 @@ void CtrVideoC3d::present_pica_race(const std::function<void()>& prepare_async_f
 
     const ::u64 t_wait1 = svcGetSystemTick();
 
-    // PICA200 is now 100% idle: commit staged skid patches, filter changes, and dirty menu uploads.
+    // PICA200 is now 100% idle: switch hardware 3D barrier cleanly if slider crossed threshold,
+    // then commit staged skid patches, filter changes, and dirty menu uploads.
+    if (stereo_active != impl_->stereo_enabled) {
+        gfxSet3D(stereo_active);
+        impl_->stereo_enabled = stereo_active;
+    }
     if (commit_sync_fn) commit_sync_fn();
 
     const ::u64 t_draw0 = svcGetSystemTick();
 
+    // Left eye (or mono center when slider == 0).
     C3D_RenderTargetClear(impl_->top_target,
                           clear_color ? C3D_CLEAR_ALL : C3D_CLEAR_DEPTH,
                           Impl::kTopClearRgb565, 0);
     C3D_FrameDrawOn(impl_->top_target);
 
-    if (draw_3d_fn) draw_3d_fn();
+    if (draw_3d_fn) draw_3d_fn(stereo_active ? -slider : 0.0f, !stereo_active);
+
+    // Right eye when stereoscopic 3D slider > 0 (shares DEPTH16 with top_target).
+    if (stereo_active) {
+        C3D_FrameSplit(0);
+        C3D_RenderTargetClear(impl_->top_target_right,
+                              clear_color ? C3D_CLEAR_ALL : C3D_CLEAR_DEPTH,
+                              Impl::kTopClearRgb565, 0);
+        C3D_FrameDrawOn(impl_->top_target_right);
+        if (draw_3d_fn) draw_3d_fn(+slider, true);
+    }
 
     // Switch back to citro2d only when drawing legacy HUD overlay or dirty bottom-screen UI.
     const bool need_bottom = redraw_bottom && impl_->bottom_target && impl_->bottom_drawer;
@@ -517,18 +560,24 @@ void CtrVideoC3d::present_pica_race(const std::function<void()>& prepare_async_f
         C3D_FrameSplit(0);
         C2D_Prepare();
         if (need_legacy_hud) {
-            C2D_SceneBegin(impl_->top_target);
-            C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
-            C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_SRC_ALPHA, GPU_ZERO, GPU_ONE);
-            // Composite Results overlay aspect-correct 4:3 centered over full Hor+ 3D track.
-            const float x = 40.0f;
-            const float dest_w = 320.0f;
-            const float dest_h = 240.0f;
-            const C2D_Image hud_img{&impl_->hud_tex, &impl_->hud_subtex};
-            C2D_DrawImageAt(hud_img, x, 0.0f, 0.5f, nullptr,
-                            dest_w / static_cast<float>(impl_->hud_w),
-                            dest_h / static_cast<float>(impl_->hud_h));
-            C2D_Flush();
+            auto draw_legacy_on = [&](C3D_RenderTarget* tgt) {
+                C2D_SceneBegin(tgt);
+                C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+                C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_SRC_ALPHA, GPU_ZERO, GPU_ONE);
+                // Composite Results overlay aspect-correct 4:3 centered over full Hor+ 3D track.
+                const float x = 40.0f;
+                const float dest_w = 320.0f;
+                const float dest_h = 240.0f;
+                const C2D_Image hud_img{&impl_->hud_tex, &impl_->hud_subtex};
+                C2D_DrawImageAt(hud_img, x, 0.0f, 0.5f, nullptr,
+                                dest_w / static_cast<float>(impl_->hud_w),
+                                dest_h / static_cast<float>(impl_->hud_h));
+                C2D_Flush();
+            };
+            draw_legacy_on(impl_->top_target);
+            if (stereo_active) {
+                draw_legacy_on(impl_->top_target_right);
+            }
             C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA,
                            GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
             C3D_DepthTest(true, GPU_ALWAYS, GPU_WRITE_ALL);
@@ -690,6 +739,11 @@ void CtrVideoC3d::present(const rd::hal::FrameView& frame) {
     const ::u64 t_conv = svcGetSystemTick();
 
     // Synchronize with previous GPU frame before overwriting VRAM texture.
+    if (impl_->stereo_enabled) {
+        wait_gpu_idle();
+        gfxSet3D(false);
+        impl_->stereo_enabled = false;
+    }
     C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
 
     constexpr ::u32 kTransferFlags =

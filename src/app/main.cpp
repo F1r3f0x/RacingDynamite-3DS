@@ -465,10 +465,12 @@ int main(int, char**) {
                 // Bake static track/car VBOs and upload textures to VRAM BEFORE C3D_FrameBegin.
                 pica_race.ensure_track_ready(*ctx, video.is_linear());
                 const bool redraw_bottom = bottom_ui.needs_redraw();
+                const bool stereo_now = (osGet3DSliderState() > 0.01f);
                 video.present_pica_race(
                     [&] {
                         pica_race.prepare_frame(*ctx, video.is_wide(), video.is_linear(),
-                                                interp_active ? &interp : nullptr, alpha, true);
+                                                interp_active ? &interp : nullptr, alpha, true,
+                                                stereo_now);
                     },
                     [&] {
                         pica_race.commit_gpu_uploads(video.is_linear());
@@ -482,7 +484,9 @@ int main(int, char**) {
                             video.clear_hud_overlay();
                         }
                     },
-                    [&] { pica_race.draw_prepared(); },
+                    [&](float eye_slider, bool flip_vbo) {
+                        pica_race.draw_prepared(eye_slider, flip_vbo);
+                    },
                     show_results_overlay, redraw_bottom, !video.is_wide());
                 was_results_overlay = show_results_overlay;
                 if (redraw_bottom) bottom_ui.consume_redraw();
@@ -550,10 +554,13 @@ int main(int, char**) {
             if (menu_gpu_now) {
                 pica_menu.ensure_ready(*ctx, video.is_linear());
                 const bool redraw_bottom = bottom_ui.needs_redraw();
+                const bool stereo_now = (osGet3DSliderState() > 0.01f);
                 video.present_pica_race(
-                    [&] { pica_menu.prepare_frame(*ctx, video.is_wide(), video.is_linear()); },
+                    [&] { pica_menu.prepare_frame(*ctx, video.is_wide(), video.is_linear(), stereo_now); },
                     [&] { pica_menu.commit_gpu_uploads(*ctx, video.is_linear()); },
-                    [&] { pica_menu.draw_prepared(); },
+                    [&](float eye_slider, bool flip_vbo) {
+                        pica_menu.draw_prepared(eye_slider, flip_vbo);
+                    },
                     false, redraw_bottom);
                 if (redraw_bottom) bottom_ui.consume_redraw();
                 presented = true;

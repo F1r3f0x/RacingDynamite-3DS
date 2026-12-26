@@ -414,6 +414,7 @@ struct CtrMenuRendererPica::Impl {
     int uLoc_tintClr = -1;
     int uLoc_mvp = -1;
     int uLoc_zBias = -1;
+    int uLoc_stereo = -1;
     C3D_AttrInfo attr_info{};
 
     // Lazily allocated while menu is active; freed before entering a race.
@@ -461,6 +462,7 @@ struct CtrMenuRendererPica::Impl {
 
     std::vector<MenuBatch> batches;
     std::vector<ObjectMvp> car_mvps;
+    std::vector<float> car_focus_w;
     std::vector<std::array<float, 3>> car_verts_scratch;
     ::u32 vp_px = 0, vp_py = 0, vp_pw = 240, vp_ph = 320;
     bool vp_scissor = false;
@@ -513,6 +515,7 @@ struct CtrMenuRendererPica::Impl {
         resources_ready = false;
         batches.clear();
         car_mvps.clear();
+        car_focus_w.clear();
     }
 
     void update_filter_all(bool linear) {
@@ -766,12 +769,14 @@ bool CtrMenuRendererPica::init() {
     impl_->uLoc_tintClr = shaderInstanceGetUniformLocation(impl_->program.vertexShader, "tintClr");
     impl_->uLoc_mvp = shaderInstanceGetUniformLocation(impl_->program.vertexShader, "mvp");
     impl_->uLoc_zBias = shaderInstanceGetUniformLocation(impl_->program.vertexShader, "zBias");
+    impl_->uLoc_stereo = shaderInstanceGetUniformLocation(impl_->program.vertexShader, "stereo");
     AttrInfo_Init(&impl_->attr_info);
     AttrInfo_AddLoader(&impl_->attr_info, 0, GPU_FLOAT, 4);
     AttrInfo_AddLoader(&impl_->attr_info, 1, GPU_SHORT, 2);
     AttrInfo_AddLoader(&impl_->attr_info, 2, GPU_UNSIGNED_BYTE, 4);
     impl_->batches.reserve(256);
     impl_->car_mvps.reserve(4);
+    impl_->car_focus_w.reserve(4);
     impl_->initialized = true;
     return true;
 }
@@ -859,7 +864,7 @@ bool CtrMenuRendererPica::ensure_ready(const rd::EngineContext& ctx, bool linear
 }
 
 bool CtrMenuRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_aspect,
-                                        bool linear_filter) {
+                                        bool linear_filter, bool stereo_active) {
     if (!impl_->initialized || !impl_->resources_ready) return false;
     const auto& g = ctx.menu_graphics;
     if (!g.backdrop) return false;
@@ -869,6 +874,7 @@ bool CtrMenuRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
     impl_->ensure_tables(ctx);
     impl_->batches.clear();
     impl_->car_mvps.clear();
+    impl_->car_focus_w.clear();
 
     const int canvas_x = wide_aspect ? 0 : 40;
     const int canvas_w = wide_aspect ? 400 : 320;
@@ -885,6 +891,8 @@ bool CtrMenuRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
 
     // Full-bleed cover mapping for animated backdrop (matches Linux BackdropAspect::cover):
     // 400/320 = 1.25x vertical scale keeps 4:3 background proportions un-stretched across 400x240.
+    // Slightly overscale horizontally when stereo is active so recessed parallax never exposes an edge.
+    const float bg_x_scale = stereo_active ? 1.03f : 1.0f;
     const float bg_y_scale = wide_aspect ? 1.25f : 1.0f;
     // Centered 4:3 safe area for menu chrome, panels, overlay, and 3D spinning cars.
     const float ui_x_scale = wide_aspect ? (320.0f / 400.0f) : 1.0f;
@@ -900,28 +908,28 @@ bool CtrMenuRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                              c.r, c.g, c.b, 255);
         } else if (cmd.opcode == 15 || cmd.opcode == 16) {
             const auto c = pal[cmd.payload & 255u];
-            const PicaVert v0 = make_2d_vert(cmd.vertices[0].x * kInv256, cmd.vertices[0].y * kInv256, 0, 0, c.r, c.g, c.b, 255, 1.0f, bg_y_scale);
-            const PicaVert v1 = make_2d_vert(cmd.vertices[1].x * kInv256, cmd.vertices[1].y * kInv256, 0, 0, c.r, c.g, c.b, 255, 1.0f, bg_y_scale);
-            const PicaVert v2 = make_2d_vert(cmd.vertices[2].x * kInv256, cmd.vertices[2].y * kInv256, 0, 0, c.r, c.g, c.b, 255, 1.0f, bg_y_scale);
+            const PicaVert v0 = make_2d_vert(cmd.vertices[0].x * kInv256, cmd.vertices[0].y * kInv256, 0, 0, c.r, c.g, c.b, 255, bg_x_scale, bg_y_scale);
+            const PicaVert v1 = make_2d_vert(cmd.vertices[1].x * kInv256, cmd.vertices[1].y * kInv256, 0, 0, c.r, c.g, c.b, 255, bg_x_scale, bg_y_scale);
+            const PicaVert v2 = make_2d_vert(cmd.vertices[2].x * kInv256, cmd.vertices[2].y * kInv256, 0, 0, c.r, c.g, c.b, 255, bg_x_scale, bg_y_scale);
             impl_->emit_tri(vbo_dst, vert_count, 0, MenuDrawState::solid_opaque_2d, nullptr, -1, v0, v1, v2);
         } else if (cmd.opcode == 19 || cmd.opcode == 20) {
             const bool is_trans = (cmd.lookup == rd::gfx::LisaLookup::transparency);
             const auto& tbl = is_trans ? impl_->backdrop_trans_u8 : impl_->backdrop_shade_u8;
             const auto& e = tbl[cmd.payload & 255u];
-            const PicaVert v0 = make_2d_vert(cmd.vertices[0].x * kInv256, cmd.vertices[0].y * kInv256, 0, 0, e[0], e[1], e[2], e[3], 1.0f, bg_y_scale);
-            const PicaVert v1 = make_2d_vert(cmd.vertices[1].x * kInv256, cmd.vertices[1].y * kInv256, 0, 0, e[0], e[1], e[2], e[3], 1.0f, bg_y_scale);
-            const PicaVert v2 = make_2d_vert(cmd.vertices[2].x * kInv256, cmd.vertices[2].y * kInv256, 0, 0, e[0], e[1], e[2], e[3], 1.0f, bg_y_scale);
+            const PicaVert v0 = make_2d_vert(cmd.vertices[0].x * kInv256, cmd.vertices[0].y * kInv256, 0, 0, e[0], e[1], e[2], e[3], bg_x_scale, bg_y_scale);
+            const PicaVert v1 = make_2d_vert(cmd.vertices[1].x * kInv256, cmd.vertices[1].y * kInv256, 0, 0, e[0], e[1], e[2], e[3], bg_x_scale, bg_y_scale);
+            const PicaVert v2 = make_2d_vert(cmd.vertices[2].x * kInv256, cmd.vertices[2].y * kInv256, 0, 0, e[0], e[1], e[2], e[3], bg_x_scale, bg_y_scale);
             impl_->emit_tri(vbo_dst, vert_count, 0, MenuDrawState::solid_blend_2d, nullptr, -1, v0, v1, v2);
         } else if (cmd.opcode == 17) {
             C3D_Tex* tex = impl_->get_or_upload_page(bd_tex, 0, static_cast<rd::u16>(cmd.sheet),
                                                      cmd.page_offset, 0);
             if (!tex) continue;
             const PicaVert v0 = make_2d_vert(cmd.vertices[0].x * kInv256, cmd.vertices[0].y * kInv256,
-                                             cmd.uv[0] * kInv65536, cmd.uv[1] * kInv65536, 255, 255, 255, 255, 1.0f, bg_y_scale);
+                                             cmd.uv[0] * kInv65536, cmd.uv[1] * kInv65536, 255, 255, 255, 255, bg_x_scale, bg_y_scale);
             const PicaVert v1 = make_2d_vert(cmd.vertices[1].x * kInv256, cmd.vertices[1].y * kInv256,
-                                             cmd.uv[2] * kInv65536, cmd.uv[3] * kInv65536, 255, 255, 255, 255, 1.0f, bg_y_scale);
+                                             cmd.uv[2] * kInv65536, cmd.uv[3] * kInv65536, 255, 255, 255, 255, bg_x_scale, bg_y_scale);
             const PicaVert v2 = make_2d_vert(cmd.vertices[2].x * kInv256, cmd.vertices[2].y * kInv256,
-                                             cmd.uv[4] * kInv65536, cmd.uv[5] * kInv65536, 255, 255, 255, 255, 1.0f, bg_y_scale);
+                                             cmd.uv[4] * kInv65536, cmd.uv[5] * kInv65536, 255, 255, 255, 255, bg_x_scale, bg_y_scale);
             impl_->emit_tri(vbo_dst, vert_count, 0, MenuDrawState::tex_opaque_2d, tex, -1, v0, v1, v2);
         } else if (cmd.opcode == 18) {
             const rd::u8 kind = (cmd.lookup == rd::gfx::LisaLookup::transparency) ? 2u : 1u;
@@ -929,11 +937,11 @@ bool CtrMenuRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                                                      cmd.page_offset, kind);
             if (!tex) continue;
             const PicaVert v0 = make_2d_vert(cmd.vertices[0].x * kInv256, cmd.vertices[0].y * kInv256,
-                                             cmd.uv[0] * kInv65536, cmd.uv[1] * kInv65536, 255, 255, 255, 255, 1.0f, bg_y_scale);
+                                             cmd.uv[0] * kInv65536, cmd.uv[1] * kInv65536, 255, 255, 255, 255, bg_x_scale, bg_y_scale);
             const PicaVert v1 = make_2d_vert(cmd.vertices[1].x * kInv256, cmd.vertices[1].y * kInv256,
-                                             cmd.uv[2] * kInv65536, cmd.uv[3] * kInv65536, 255, 255, 255, 255, 1.0f, bg_y_scale);
+                                             cmd.uv[2] * kInv65536, cmd.uv[3] * kInv65536, 255, 255, 255, 255, bg_x_scale, bg_y_scale);
             const PicaVert v2 = make_2d_vert(cmd.vertices[2].x * kInv256, cmd.vertices[2].y * kInv256,
-                                             cmd.uv[4] * kInv65536, cmd.uv[5] * kInv65536, 255, 255, 255, 255, 1.0f, bg_y_scale);
+                                             cmd.uv[4] * kInv65536, cmd.uv[5] * kInv65536, 255, 255, 255, 255, bg_x_scale, bg_y_scale);
             impl_->emit_tri(vbo_dst, vert_count, 0, MenuDrawState::tex_blend_2d, tex, -1, v0, v1, v2);
         } else if (cmd.opcode == 7) {
             const rd::u8 kind = (cmd.lookup == rd::gfx::LisaLookup::transparency) ? 2u : 1u;
@@ -945,11 +953,11 @@ bool CtrMenuRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                               cmd.uv.data(), cmd.width, cmd.u_axis_y, cmd.v_axis_x, cmd.height, pts);
             for (int ti = 0; ti < 6; ti += 3) {
                 const PicaVert v0 = make_2d_vert(pts[ti + 0].x * kInv256, pts[ti + 0].y * kInv256,
-                                                 pts[ti + 0].u * kInv65536, pts[ti + 0].v * kInv65536, 255, 255, 255, 255, 1.0f, bg_y_scale);
+                                                 pts[ti + 0].u * kInv65536, pts[ti + 0].v * kInv65536, 255, 255, 255, 255, bg_x_scale, bg_y_scale);
                 const PicaVert v1 = make_2d_vert(pts[ti + 1].x * kInv256, pts[ti + 1].y * kInv256,
-                                                 pts[ti + 1].u * kInv65536, pts[ti + 1].v * kInv65536, 255, 255, 255, 255, 1.0f, bg_y_scale);
+                                                 pts[ti + 1].u * kInv65536, pts[ti + 1].v * kInv65536, 255, 255, 255, 255, bg_x_scale, bg_y_scale);
                 const PicaVert v2 = make_2d_vert(pts[ti + 2].x * kInv256, pts[ti + 2].y * kInv256,
-                                                 pts[ti + 2].u * kInv65536, pts[ti + 2].v * kInv65536, 255, 255, 255, 255, 1.0f, bg_y_scale);
+                                                 pts[ti + 2].u * kInv65536, pts[ti + 2].v * kInv65536, 255, 255, 255, 255, bg_x_scale, bg_y_scale);
                 impl_->emit_tri(vbo_dst, vert_count, 0, MenuDrawState::tex_blend_2d, tex, -1, v0, v1, v2);
             }
         }
@@ -1062,6 +1070,7 @@ bool CtrMenuRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
             const rd::i32 mvp_idx = static_cast<rd::i32>(impl_->car_mvps.size());
             impl_->car_mvps.push_back(build_car_mvp(cx_scale, cy_scale, cx_shift, cy_shift,
                                                     om.data(), bx, by, bz, depth_bias));
+            impl_->car_focus_w.push_back(std::clamp(bz + depth_bias, 200.0f, 4000.0f));
 
             const rd::u8* cur = obj.binding.mesh.data();
             const rd::u8* end = cur + obj.binding.mesh.size();
@@ -1202,7 +1211,7 @@ void CtrMenuRendererPica::commit_gpu_uploads(const rd::EngineContext& ctx, bool 
         static_cast<double>(svcGetSystemTick() - t0) * 1000.0 / static_cast<double>(SYSCLOCK_ARM11);
 }
 
-void CtrMenuRendererPica::draw_prepared() {
+void CtrMenuRendererPica::draw_prepared(float eye_slider, bool flip_vbo) {
     if (!impl_->initialized || !impl_->resources_ready || impl_->batches.empty()) return;
 
     C3D_BindProgram(&impl_->program);
@@ -1210,6 +1219,7 @@ void CtrMenuRendererPica::draw_prepared() {
     C3D_SetBufInfo(&impl_->dyn_buf_info[impl_->vbo_idx]);
     C3D_FVUnifSet(GPU_VERTEX_SHADER, impl_->uLoc_tintClr, kInv255, kInv255, kInv255, kInv255);
     C3D_FVUnifSet(GPU_VERTEX_SHADER, impl_->uLoc_zBias, 0.0f, 0.0f, 0.0f, 0.0f);
+    C3D_FVUnifSet(GPU_VERTEX_SHADER, impl_->uLoc_stereo, 0.0f, 0.0f, 0.0f, 0.0f);
     set_identity_mvp(impl_->uLoc_mvp);
 
     for (int stage = 1; stage < 6; ++stage) {
@@ -1317,12 +1327,34 @@ void CtrMenuRendererPica::draw_prepared() {
     C3D_Tex* cur_tex = nullptr;
     rd::i32 cur_mvp = -2;
     int prev_pass = 0;
+    float cur_st_x = 0.0f;
+    float cur_st_y = 0.0f;
+    auto set_stereo = [&](float sx, float sy) {
+        if (sx != cur_st_x || sy != cur_st_y) {
+            C3D_FVUnifSet(GPU_VERTEX_SHADER, impl_->uLoc_stereo, sx, sy, 0.0f, 0.0f);
+            cur_st_x = sx;
+            cur_st_y = sy;
+        }
+    };
 
-    for (const auto& b : impl_->batches) {
+    for (std::size_t bi = 0; bi < impl_->batches.size(); ++bi) {
+        const auto& b = impl_->batches[bi];
         if (b.count == 0) continue;
         if (b.pass != prev_pass) {
             C3D_FrameSplit(0);
             prev_pass = b.pass;
+        }
+        if (b.pass == 0) {
+            // Keep Pass 0 solid background clear unshifted; recess animated track backdrop behind UI.
+            const bool is_bg_clear = (bi == 0 && b.state == MenuDrawState::solid_opaque_2d && b.count == 6);
+            set_stereo(is_bg_clear ? 0.0f : (-eye_slider * 0.012f), 0.0f);
+        } else if (b.pass == 3 && b.mvp_idx >= 0 &&
+                   static_cast<std::size_t>(b.mvp_idx) < impl_->car_focus_w.size()) {
+            constexpr float kMenuCarParallaxNdc = 0.028f;
+            const float fw = impl_->car_focus_w[static_cast<std::size_t>(b.mvp_idx)];
+            set_stereo(-eye_slider * kMenuCarParallaxNdc, +eye_slider * kMenuCarParallaxNdc * fw);
+        } else {
+            set_stereo(0.0f, 0.0f);
         }
         if (!state_valid || cur_state != b.state) {
             apply_state(b.state);
@@ -1357,7 +1389,9 @@ void CtrMenuRendererPica::draw_prepared() {
     C3D_AlphaTest(false, GPU_ALWAYS, 0);
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA,
                    GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
-    impl_->vbo_idx ^= 1;
+    if (flip_vbo) {
+        impl_->vbo_idx ^= 1;
+    }
 }
 
 const PicaMenuStats& CtrMenuRendererPica::last_stats() const noexcept {

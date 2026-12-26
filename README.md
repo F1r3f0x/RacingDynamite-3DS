@@ -78,6 +78,7 @@ Default profile uses Ignition's analog **Joystick Mode 1** so menus, triggers, a
 | **`SELECT`** | Cycle camera / toggle debug overlay | Cycle results camera (`Tab`) / debug overlay |
 | **`SELECT + L / R`** | Toggle Hor+ Full / 4:3 aspect and Linear / Nearest filter | Same |
 | **Touch Screen** | Companion dashboard (Race HUD / Telemetry / Controls) + Render (`PICA 3D`/`Software`), Aspect (`Hor+ Full`/`4:3`), Music Mute, Pause, two-tap Exit | Same + native 3DS keyboard (`swkbd`) when editing driver names |
+| **3D Depth Slider** | Live hardware Stereoscopic 3D (`GFX_LEFT` + `GFX_RIGHT`) | Stereoscopic 3D backdrop & spinning 3D cars |
 | **`L + R + START + SELECT`** | Exit to Homebrew Launcher | Exit to Homebrew Launcher |
 
 ## Documentation

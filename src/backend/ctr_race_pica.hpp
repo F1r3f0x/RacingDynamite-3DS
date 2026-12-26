@@ -55,15 +55,17 @@ class CtrRaceRendererPica {
     // rasterization of the previous frame.
     bool prepare_frame(const rd::EngineContext& ctx, bool wide_aspect, bool linear_filter,
                        const rd::enhanced::InterpolationState* interp, double alpha,
-                       bool draw_hud = true);
+                       bool draw_hud = true, bool stereo_active = false);
 
     // Apply staged skid-ring writes and texture filter updates. Must run after C3D_FrameBegin(...)
     // when the PICA200 is idle.
     void commit_gpu_uploads(bool linear_filter);
 
     // Draw the prepared 3D scene (and native HUD pass if prepared) onto the bound top_target.
+    // eye_slider is 0 in mono, -slider for Left eye, +slider for Right eye; flip_vbo should be
+    // true only on the final eye of the frame so both eyes read the same dyn_vbo.
     // Caller must call C2D_Prepare() afterward before any C2D draws.
-    void draw_prepared();
+    void draw_prepared(float eye_slider = 0.0f, bool flip_vbo = true);
 
     const PicaRaceStats& last_stats() const noexcept;
     void log_last_batches() const;
