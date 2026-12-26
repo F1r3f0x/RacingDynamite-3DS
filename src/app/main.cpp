@@ -322,7 +322,7 @@ int main(int, char**) {
         }
         if (ui_actions.toggle_aspect) {
             video.toggle_aspect();
-            rd::ctr::log_printf("UI", "toggle_aspect -> %s", video.is_wide() ? "16:9" : "4:3");
+            rd::ctr::log_printf("UI", "toggle_aspect -> %s", video.is_wide() ? "Hor+" : "4:3");
         }
         if (ui_actions.toggle_filter) {
             video.toggle_filter();

@@ -211,7 +211,7 @@ struct CtrBottomUi::Impl {
         parse_text(btn_sub[0], telemetry.pica_enabled ? "PICA 3D" : "Software");
 
         parse_text(btn_title[1], "ASPECT");
-        parse_text(btn_sub[1], telemetry.wide_aspect ? "Full 16:9" : "4:3");
+        parse_text(btn_sub[1], telemetry.wide_aspect ? "Hor+ Full" : "4:3");
 
         parse_text(btn_title[2], "MUSIC");
         parse_text(btn_sub[2],

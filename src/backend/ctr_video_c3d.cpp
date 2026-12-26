@@ -103,7 +103,7 @@ struct CtrVideoC3d::Impl {
     rd::u32 height = 0;
     uint16_t tex_w = 0;
     uint16_t tex_h = 0;
-    bool wide_aspect = false;
+    bool wide_aspect = true;
     bool linear_filter = true;
     rd::u64 present_count = 0;
     double last_present_ms = 0.0;
@@ -204,7 +204,21 @@ struct CtrVideoC3d::Impl {
         return true;
     }
 
+    static constexpr ::u32 kTopClearRgb565 = 0x0000u;
+    static constexpr ::u32 kBottomClearRgb565 = ((16u >> 3) << 11) | ((20u >> 2) << 5) | (28u >> 3);
+
+    static constexpr ::u32 kDisplayTransferFlagsRgb565 =
+        GX_TRANSFER_FLIP_VERT(0) |
+        GX_TRANSFER_OUT_TILED(0) |
+        GX_TRANSFER_RAW_COPY(0) |
+        GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGB565) |
+        GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB565) |
+        GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO);
+
     void draw_top_and_bottom() {
+        // Clear top_target before C2D_Prepare() writes GPU commands to the command list.
+        C3D_RenderTargetClear(top_target, C3D_CLEAR_ALL, kTopClearRgb565, 0);
+
         // Defensively restore citro2d program, alpha-test, and standard alpha-blend state
         // so no PICA200 3D state can ever leak into menu, pause, or bottom-screen frames.
         C2D_Prepare();
@@ -212,12 +226,12 @@ struct CtrVideoC3d::Impl {
         C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA,
                        GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
 
-        C2D_TargetClear(top_target, C2D_Color32(0, 0, 0, 255));
         C2D_SceneBegin(top_target);
         if (tex_valid && width > 0 && height > 0) {
-            const float x = wide_aspect ? 0.0f : 40.0f;
+            // Keep 2D software screens (Language, Intro CDP, Pause) aspect-correct 4:3 centered.
+            const float x = 40.0f;
             const float y = 0.0f;
-            const float dest_w = wide_aspect ? 400.0f : 320.0f;
+            const float dest_w = 320.0f;
             const float dest_h = 240.0f;
             const C2D_Image img{&tex, &subtex};
             C2D_DrawImageAt(img, x, y, 0.5f, nullptr,
@@ -226,7 +240,9 @@ struct CtrVideoC3d::Impl {
         }
 
         if (bottom_target && bottom_drawer) {
-            C2D_TargetClear(bottom_target, C2D_Color32(16, 20, 28, 255));
+            C2D_Flush();
+            C3D_FrameSplit(0);
+            C3D_RenderTargetClear(bottom_target, C3D_CLEAR_ALL, kBottomClearRgb565, 0);
             C2D_SceneBegin(bottom_target);
             bottom_drawer();
         }
@@ -241,6 +257,10 @@ CtrVideoC3d::~CtrVideoC3d() {
 
 bool CtrVideoC3d::open() {
     if (impl_->initialized) return true;
+    // Match native LCD framebuffer format to GPU_RB_RGB565 so real-HW PPF does a
+    // supported same-format RGB565->RGB565 DisplayTransfer (up-converting RGB565->RGB8 is invalid on HW).
+    gfxSetScreenFormat(GFX_TOP, GSP_RGB565_OES);
+    gfxSetScreenFormat(GFX_BOTTOM, GSP_RGB565_OES);
     if (!C3D_Init(C3D_DEFAULT_CMDBUF_SIZE * 4)) {
         log_printf("VIDEO", "ERROR: C3D_Init(%lu) failed",
                    static_cast<unsigned long>(C3D_DEFAULT_CMDBUF_SIZE * 4));
@@ -252,19 +272,23 @@ bool CtrVideoC3d::open() {
         return false;
     }
     C2D_Prepare();
-    impl_->top_target = C2D_CreateScreenTarget(GFX_TOP, GFX_LEFT);
-    impl_->bottom_target = C2D_CreateScreenTarget(GFX_BOTTOM, GFX_LEFT);
+    impl_->top_target = C3D_RenderTargetCreate(240, 400, GPU_RB_RGB565, GPU_RB_DEPTH16);
+    impl_->bottom_target = C3D_RenderTargetCreate(240, 320, GPU_RB_RGB565, GPU_RB_DEPTH16);
     if (!impl_->top_target || !impl_->bottom_target) {
-        log_printf("VIDEO", "ERROR: C2D_CreateScreenTarget failed (top=%d bot=%d)",
+        log_printf("VIDEO", "ERROR: C3D_RenderTargetCreate failed (top=%d bot=%d)",
                    impl_->top_target ? 1 : 0, impl_->bottom_target ? 1 : 0);
+        if (impl_->top_target) C3D_RenderTargetDelete(impl_->top_target);
+        if (impl_->bottom_target) C3D_RenderTargetDelete(impl_->bottom_target);
         C2D_Fini();
         C3D_Fini();
         impl_->top_target = nullptr;
         impl_->bottom_target = nullptr;
         return false;
     }
+    C3D_RenderTargetSetOutput(impl_->top_target, GFX_TOP, GFX_LEFT, Impl::kDisplayTransferFlagsRgb565);
+    C3D_RenderTargetSetOutput(impl_->bottom_target, GFX_BOTTOM, GFX_LEFT, Impl::kDisplayTransferFlagsRgb565);
     impl_->initialized = true;
-    log_printf("VIDEO", "citro3d/citro2d opened (cmdbuf=%lu KiB, lin_free=%lu KiB, vram_free=%lu KiB)",
+    log_printf("VIDEO", "citro3d/citro2d opened (fmt=RGB565/D16, cmdbuf=%lu KiB, lin_free=%lu KiB, vram_free=%lu KiB)",
                static_cast<unsigned long>((C3D_DEFAULT_CMDBUF_SIZE * 4) / 1024u),
                static_cast<unsigned long>(linearSpaceFree() / 1024u),
                static_cast<unsigned long>(vramSpaceFree() / 1024u));
@@ -277,6 +301,8 @@ void CtrVideoC3d::close() {
     impl_->release_surface();
     C2D_Fini();
     C3D_Fini();
+    gfxSetScreenFormat(GFX_TOP, GSP_BGR8_OES);
+    gfxSetScreenFormat(GFX_BOTTOM, GSP_BGR8_OES);
     impl_->top_target = nullptr;
     impl_->bottom_target = nullptr;
     impl_->initialized = false;
@@ -474,11 +500,9 @@ void CtrVideoC3d::present_pica_race(const std::function<void()>& prepare_async_f
 
     const ::u64 t_draw0 = svcGetSystemTick();
 
-    if (clear_color) {
-        C2D_TargetClear(impl_->top_target, C2D_Color32(0, 0, 0, 255));
-    } else {
-        C3D_RenderTargetClear(impl_->top_target, C3D_CLEAR_DEPTH, 0, 0);
-    }
+    C3D_RenderTargetClear(impl_->top_target,
+                          clear_color ? C3D_CLEAR_ALL : C3D_CLEAR_DEPTH,
+                          Impl::kTopClearRgb565, 0);
     C3D_FrameDrawOn(impl_->top_target);
 
     if (draw_3d_fn) draw_3d_fn();
@@ -496,8 +520,9 @@ void CtrVideoC3d::present_pica_race(const std::function<void()>& prepare_async_f
             C2D_SceneBegin(impl_->top_target);
             C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
             C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_SRC_ALPHA, GPU_ZERO, GPU_ONE);
-            const float x = impl_->wide_aspect ? 0.0f : 40.0f;
-            const float dest_w = impl_->wide_aspect ? 400.0f : 320.0f;
+            // Composite Results overlay aspect-correct 4:3 centered over full Hor+ 3D track.
+            const float x = 40.0f;
+            const float dest_w = 320.0f;
             const float dest_h = 240.0f;
             const C2D_Image hud_img{&impl_->hud_tex, &impl_->hud_subtex};
             C2D_DrawImageAt(hud_img, x, 0.0f, 0.5f, nullptr,
@@ -510,7 +535,10 @@ void CtrVideoC3d::present_pica_race(const std::function<void()>& prepare_async_f
         }
 
         if (need_bottom) {
-            C2D_TargetClear(impl_->bottom_target, C2D_Color32(16, 20, 28, 255));
+            if (need_legacy_hud) {
+                C3D_FrameSplit(0);
+            }
+            C3D_RenderTargetClear(impl_->bottom_target, C3D_CLEAR_ALL, Impl::kBottomClearRgb565, 0);
             C2D_SceneBegin(impl_->bottom_target);
             impl_->bottom_drawer();
         }
@@ -758,7 +786,8 @@ bool CtrVideoC3d::save_top_framebuffer_ppm(const char* path) const {
     ::u16 fb_w = 0, fb_h = 0;
     ::u8* fb = gfxGetFramebuffer(GFX_TOP, GFX_LEFT, &fb_w, &fb_h);
     if (!fb || fb_w != 240 || fb_h != 400) return false;
-    GSPGPU_InvalidateDataCache(fb, 240u * 400u * 3u);
+    const bool is_565 = (gfxGetScreenFormat(GFX_TOP) == GSP_RGB565_OES);
+    GSPGPU_InvalidateDataCache(fb, 240u * 400u * (is_565 ? 2u : 3u));
 
     std::FILE* fp = std::fopen(path, "wb");
     if (!fp) return false;
@@ -767,15 +796,24 @@ bool CtrVideoC3d::save_top_framebuffer_ppm(const char* path) const {
     constexpr int kOutH = 240;
     std::fprintf(fp, "P6\n%d %d\n255\n", kOutW, kOutH);
 
-    // 3DS top framebuffer is 240x400 BGR8 rotated 90 deg CCW.
+    // 3DS top framebuffer is 240x400 rotated 90 deg CCW (RGB565 or BGR8).
     std::vector<rd::u8> row_rgb(static_cast<std::size_t>(kOutW) * 3u);
+    const uint16_t* fb16 = reinterpret_cast<const uint16_t*>(fb);
     for (int y = 0; y < kOutH; ++y) {
         const int src_col = (kOutH - 1) - y;
         for (int x = 0; x < kOutW; ++x) {
-            const ::u8* px = fb + (static_cast<std::size_t>(x) * 240u + static_cast<std::size_t>(src_col)) * 3u;
-            row_rgb[static_cast<std::size_t>(x) * 3u + 0u] = px[2]; // R
-            row_rgb[static_cast<std::size_t>(x) * 3u + 1u] = px[1]; // G
-            row_rgb[static_cast<std::size_t>(x) * 3u + 2u] = px[0]; // B
+            const std::size_t idx = static_cast<std::size_t>(x) * 240u + static_cast<std::size_t>(src_col);
+            if (is_565) {
+                const uint16_t px = fb16[idx];
+                row_rgb[static_cast<std::size_t>(x) * 3u + 0u] = static_cast<rd::u8>(((px >> 11) & 0x1Fu) * 255u / 31u);
+                row_rgb[static_cast<std::size_t>(x) * 3u + 1u] = static_cast<rd::u8>(((px >> 5) & 0x3Fu) * 255u / 63u);
+                row_rgb[static_cast<std::size_t>(x) * 3u + 2u] = static_cast<rd::u8>((px & 0x1Fu) * 255u / 31u);
+            } else {
+                const ::u8* px = fb + idx * 3u;
+                row_rgb[static_cast<std::size_t>(x) * 3u + 0u] = px[2]; // R
+                row_rgb[static_cast<std::size_t>(x) * 3u + 1u] = px[1]; // G
+                row_rgb[static_cast<std::size_t>(x) * 3u + 2u] = px[0]; // B
+            }
         }
         if (std::fwrite(row_rgb.data(), 1, row_rgb.size(), fp) != row_rgb.size()) {
             std::fclose(fp);
@@ -791,29 +829,34 @@ bool CtrVideoC3d::capture_framebuffers_to_log(const char* tag) const {
 
     gspWaitForVBlank();
 
-    bool top_ok = false;
-    ::u16 tw = 0, th = 0;
-    ::u8* top_fb = gfxGetFramebuffer(GFX_TOP, GFX_LEFT, &tw, &th);
-    if (top_fb && tw == 240 && th == 400) {
-        constexpr ::u32 kTopBytes = 240u * 400u * 3u;
-        GSPGPU_InvalidateDataCache(top_fb, kTopBytes);
-        char top_tag[96];
-        std::snprintf(top_tag, sizeof(top_tag), "%s_top", base);
-        top_ok = log_send_frame(top_tag, tw, th, top_fb, kTopBytes);
-    }
-
-    if (top_ok) {
-        ::u16 bw = 0, bh = 0;
-        ::u8* bot_fb = gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, &bw, &bh);
-        if (bot_fb && bw == 240 && bh == 320) {
-            constexpr ::u32 kBotBytes = 240u * 320u * 3u;
-            GSPGPU_InvalidateDataCache(bot_fb, kBotBytes);
-            char bot_tag[96];
-            std::snprintf(bot_tag, sizeof(bot_tag), "%s_bottom", base);
-            log_send_frame(bot_tag, bw, bh, bot_fb, kBotBytes);
+    auto send_screen = [&](gfxScreen_t screen, ::u16 expect_w, ::u16 expect_h, const char* suffix) -> bool {
+        ::u16 w = 0, h = 0;
+        ::u8* fb = gfxGetFramebuffer(screen, GFX_LEFT, &w, &h);
+        if (!fb || w != expect_w || h != expect_h) return false;
+        char full_tag[96];
+        std::snprintf(full_tag, sizeof(full_tag), "%s_%s", base, suffix);
+        const std::size_t npix = std::size_t(w) * std::size_t(h);
+        if (gfxGetScreenFormat(screen) == GSP_RGB565_OES) {
+            GSPGPU_InvalidateDataCache(fb, static_cast<::u32>(npix * 2u));
+            std::vector<::u8> bgr(npix * 3u);
+            const uint16_t* src16 = reinterpret_cast<const uint16_t*>(fb);
+            for (std::size_t i = 0; i < npix; ++i) {
+                const uint16_t px = src16[i];
+                bgr[i * 3u + 0u] = static_cast<::u8>((px & 0x1Fu) * 255u / 31u);         // B
+                bgr[i * 3u + 1u] = static_cast<::u8>(((px >> 5) & 0x3Fu) * 255u / 63u);  // G
+                bgr[i * 3u + 2u] = static_cast<::u8>(((px >> 11) & 0x1Fu) * 255u / 31u); // R
+            }
+            return log_send_frame(full_tag, w, h, bgr.data(), static_cast<::u32>(bgr.size()));
         }
-    }
+        const ::u32 bytes = static_cast<::u32>(npix * 3u);
+        GSPGPU_InvalidateDataCache(fb, bytes);
+        return log_send_frame(full_tag, w, h, fb, bytes);
+    };
 
+    const bool top_ok = send_screen(GFX_TOP, 240, 400, "top");
+    if (top_ok) {
+        send_screen(GFX_BOTTOM, 240, 320, "bottom");
+    }
     return top_ok;
 }
 

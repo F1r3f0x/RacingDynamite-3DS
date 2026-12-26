@@ -51,6 +51,7 @@ constexpr rd::i32 kNumBlendBuckets = 1024;
 constexpr std::size_t kMaxDynVerts = 8192;      // 24 B/vert -> 192 KiB per dynamic VBO (2x = 384 KiB)
 constexpr std::size_t kMaxStaticVerts = 57344;  // 20 B/vert -> 1120 KiB (< 65535 for uint16_t indices)
 constexpr std::size_t kMaxStaticIndices = 81920; // 2 B/idx -> 160 KiB contiguous right after static_vbo
+constexpr std::size_t kMaxWorldFrameIndices = 32768; // 2 B/idx -> 64 KiB x2 coalesced frame WorldCell IBO
 constexpr float kInv255 = 1.0f / 255.0f;
 constexpr std::size_t kVramReserveBytes = 512u * 1024u;
 constexpr std::size_t kStagingBytes = 256u * 256u * 4u; // 256 KiB temp upload staging
@@ -226,6 +227,7 @@ struct StaticDrawCmd {
     rd::i32 page_id = -1;
     rd::u8 zb_bucket = 0;
     bool mirrored = false;
+    bool use_frame_ibo = false;
     rd::u16 mvp_idx = 0;
     rd::u32 first = 0;
     rd::u32 count = 0;
@@ -779,6 +781,34 @@ inline float pica_z_from_w(const ProjParams& pp, float w, float z_bias) noexcept
     return std::clamp(0.5f * (gl_z_ndc - 1.0f) - z_bias, -0.9999f, -0.0001f);
 }
 
+inline float pica_z_from_inv_w(const ProjParams& pp, float inv_w, float z_bias) noexcept {
+    const float gl_z_ndc = pp.cz_a + pp.cz_b * inv_w;
+    return std::clamp(0.5f * (gl_z_ndc - 1.0f) - z_bias, -0.9999f, -0.0001f);
+}
+
+inline PicaDynVert make_screen_vert_notex(const ProjParams& pp, float sx, float sy, float pica_z,
+                                          rd::u8 r, rd::u8 g, rd::u8 b, rd::u8 a) noexcept {
+    const float vp_w = pp.half_vp_w * 2.0f;
+    const float vp_h = pp.half_vp_h * 2.0f;
+    const float cx = std::clamp(sx, 0.0f, vp_w);
+    const float cy = std::clamp(sy, 0.0f, vp_h);
+    const float gl_x = cx * pp.inv_vp_w * 2.0f - 1.0f;
+    const float gl_y = 1.0f - cy * pp.inv_vp_h * 2.0f;
+    return PicaDynVert{gl_y, -gl_x, pica_z, 1.0f, 0, 1024, r, g, b, a};
+}
+
+inline PicaDynVert make_screen_vert_uv16(const ProjParams& pp, float sx, float sy, float pica_z,
+                                         int16_t su, int16_t sv,
+                                         rd::u8 r, rd::u8 g, rd::u8 b, rd::u8 a) noexcept {
+    const float vp_w = pp.half_vp_w * 2.0f;
+    const float vp_h = pp.half_vp_h * 2.0f;
+    const float cx = std::clamp(sx, 0.0f, vp_w);
+    const float cy = std::clamp(sy, 0.0f, vp_h);
+    const float gl_x = cx * pp.inv_vp_w * 2.0f - 1.0f;
+    const float gl_y = 1.0f - cy * pp.inv_vp_h * 2.0f;
+    return PicaDynVert{gl_y, -gl_x, pica_z, 1.0f, su, sv, r, g, b, a};
+}
+
 inline PicaDynVert make_screen_vert(const ProjParams& pp, float sx, float sy, float pica_z,
                                     float u, float v_uv,
                                     rd::u8 r, rd::u8 g, rd::u8 b, rd::u8 a) noexcept {
@@ -926,12 +956,13 @@ struct CtrRaceRendererPica::Impl {
     PicaDynVert* dyn_vbo[2] = {nullptr, nullptr};
     int vbo_idx = 0;
 
-    // Single contiguous allocation holds static_vbo followed immediately by static_ibo
-    // so osConvertVirtToPhys(static_ibo + first) >= static_buf_info.base_paddr on real HW.
+    // Single contiguous allocation holds static_vbo followed immediately by static_ibo and
+    // double-buffered frame_world_ibo so osConvertVirtToPhys(ibo + first) >= base_paddr on real HW.
     C3D_BufInfo static_buf_info{};
     rd::u8* static_mem = nullptr;
     PicaStaticVert* static_vbo = nullptr;
     uint16_t* static_ibo = nullptr;
+    uint16_t* frame_world_ibo[2] = {nullptr, nullptr};
     std::size_t static_vert_count = 0;
     std::size_t static_index_count = 0;
     bool static_cap_warned = false;
@@ -1062,6 +1093,7 @@ struct CtrRaceRendererPica::Impl {
     HudTexEntry hud_signs_tex{};
     HudTexEntry hud_start_tex{};
     std::deque<HudTexEntry> hud_sprite_tex;
+    int hud_tier = 0;
     bool hud_tex_ready = false;
 
     // Reusable per-frame scratch buffers.
@@ -1107,6 +1139,7 @@ struct CtrRaceRendererPica::Impl {
         del(hud_start_tex);
         for (auto& e : hud_sprite_tex) del(e);
         hud_sprite_tex.clear();
+        hud_tier = 0;
         hud_tex_ready = false;
     }
 
@@ -1864,7 +1897,8 @@ bool CtrRaceRendererPica::init() {
 
     const std::size_t static_vbo_bytes = kMaxStaticVerts * sizeof(PicaStaticVert);
     const std::size_t static_ibo_bytes = kMaxStaticIndices * sizeof(uint16_t);
-    const std::size_t static_total_bytes = static_vbo_bytes + static_ibo_bytes;
+    const std::size_t frame_ibo_bytes = kMaxWorldFrameIndices * sizeof(uint16_t);
+    const std::size_t static_total_bytes = static_vbo_bytes + static_ibo_bytes + frame_ibo_bytes * 2u;
     impl_->static_mem = static_cast<rd::u8*>(linearAlloc(static_total_bytes));
     if (!impl_->static_mem) {
         log_printf("PICA", "WARN: static_mem (%lu KiB) linearAlloc failed; falling back to dynamic path",
@@ -1872,6 +1906,8 @@ bool CtrRaceRendererPica::init() {
     } else {
         impl_->static_vbo = reinterpret_cast<PicaStaticVert*>(impl_->static_mem);
         impl_->static_ibo = reinterpret_cast<uint16_t*>(impl_->static_mem + static_vbo_bytes);
+        impl_->frame_world_ibo[0] = reinterpret_cast<uint16_t*>(impl_->static_mem + static_vbo_bytes + static_ibo_bytes);
+        impl_->frame_world_ibo[1] = reinterpret_cast<uint16_t*>(impl_->static_mem + static_vbo_bytes + static_ibo_bytes + frame_ibo_bytes);
         BufInfo_Init(&impl_->static_buf_info);
         BufInfo_Add(&impl_->static_buf_info, impl_->static_vbo, sizeof(PicaStaticVert), 3, 0x210);
     }
@@ -1890,11 +1926,12 @@ bool CtrRaceRendererPica::init() {
     impl_->dyn_batches.reserve(128);
     impl_->hud_batches.reserve(32);
     impl_->initialized = true;
-    log_printf("PICA", "initialized (dyn=%lu KiB x2, static=%lu KiB [vbo=%lu+ibo=%lu], lin_free=%lu KiB, vram_free=%lu KiB)",
+    log_printf("PICA", "initialized (dyn=%lu KiB x2, static=%lu KiB [vbo=%lu+ibo=%lu+fibo=%lux2], lin_free=%lu KiB, vram_free=%lu KiB)",
                static_cast<unsigned long>(dyn_bytes / 1024u),
                static_cast<unsigned long>(impl_->static_mem ? (static_total_bytes / 1024u) : 0u),
                static_cast<unsigned long>(impl_->static_mem ? (static_vbo_bytes / 1024u) : 0u),
                static_cast<unsigned long>(impl_->static_mem ? (static_ibo_bytes / 1024u) : 0u),
+               static_cast<unsigned long>(impl_->static_mem ? (frame_ibo_bytes / 1024u) : 0u),
                static_cast<unsigned long>(linearSpaceFree() / 1024u),
                static_cast<unsigned long>(vramSpaceFree() / 1024u));
     return true;
@@ -1917,6 +1954,8 @@ void CtrRaceRendererPica::shutdown() {
         impl_->static_mem = nullptr;
         impl_->static_vbo = nullptr;
         impl_->static_ibo = nullptr;
+        impl_->frame_world_ibo[0] = nullptr;
+        impl_->frame_world_ibo[1] = nullptr;
     }
     if (impl_->vsh_dvlb) {
         shaderProgramFree(&impl_->program);
@@ -2562,13 +2601,26 @@ bool CtrRaceRendererPica::ensure_track_ready(const rd::EngineContext& ctx, bool 
 
     // Pre-upload native HUD textures into VRAM (with FCRAM fallback) while outside C3D_FrameBegin.
     if (staging) {
-        if (w.raster.small_panel.size() >= 123u * 139u) {
-            impl_->upload_hud_sheet(impl_->hud_panel_tex, w.raster.small_panel.data(),
-                                    123u, 139u, 123u, staging);
-        }
-        if (w.raster.signs[0].size() >= 56u * 56u) {
-            impl_->upload_hud_sheet(impl_->hud_signs_tex, w.raster.signs[0].data(),
-                                    56u, 56u, 56u, staging);
+        const bool use_tier1 = (w.raster.normal_panel.size() >= 227u * 256u) &&
+                               (w.raster.signs[1].size() >= 112u * 112u) &&
+                               (w.instruments[1][0] >= 0 && w.instruments[1][1] >= 0 && w.instruments[1][2] >= 0);
+        impl_->hud_tier = use_tier1 ? 1 : 0;
+        if (use_tier1) {
+            // Rows 0..255 cover all non-start-light rects (0..32) of normal_panel in one 256x256 RGBA8 texture;
+            // start lights (rect 33) are uploaded separately into hud_start_tex below.
+            impl_->upload_hud_sheet(impl_->hud_panel_tex, w.raster.normal_panel.data(),
+                                    227u, 256u, 227u, staging);
+            impl_->upload_hud_sheet(impl_->hud_signs_tex, w.raster.signs[1].data(),
+                                    112u, 112u, 112u, staging);
+        } else {
+            if (w.raster.small_panel.size() >= 123u * 139u) {
+                impl_->upload_hud_sheet(impl_->hud_panel_tex, w.raster.small_panel.data(),
+                                        123u, 139u, 123u, staging);
+            }
+            if (w.raster.signs[0].size() >= 56u * 56u) {
+                impl_->upload_hud_sheet(impl_->hud_signs_tex, w.raster.signs[0].data(),
+                                        56u, 56u, 56u, staging);
+            }
         }
         if (!w.raster.normal_panel.empty()) {
             const auto& h0 = rd_hud_layouts[0];
@@ -2586,9 +2638,10 @@ bool CtrRaceRendererPica::ensure_track_ready(const rd::EngineContext& ctx, bool 
             }
         }
         // Pre-upload atlas pages for HUD fonts (matching prepare_frame's hud_fonts) and screen corners.
+        const int t = impl_->hud_tier;
         const std::array<rd::i32, 4> preload_fonts = {
-            w.instruments[0][0], w.instruments[0][1], w.instruments[0][2],
-            ctx.fonts.system_fonts[6],
+            w.instruments[t][0], w.instruments[t][1], w.instruments[t][2],
+            ctx.fonts.system_fonts[t > 0 ? 7 : 6],
         };
         for (rd::i32 fid : preload_fonts) {
             if (fid < 0 || static_cast<std::size_t>(fid) >= ctx.fonts.fonts.size()) continue;
@@ -2699,6 +2752,8 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
             : (scale_y / 550.0);
 
     PicaDynVert* vbo_dst = impl_->dyn_vbo[impl_->vbo_idx];
+    uint16_t* dst_fibo = impl_->frame_world_ibo[impl_->vbo_idx];
+    std::size_t frame_ibo_used = 0;
     std::size_t vert_count = 0;
     rd::u32 static_tri_count = 0;
     rd::u32 frame_op_mask = 0;
@@ -2768,26 +2823,28 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
             basis.mirrored,
         };
 
-        // Dynamic sky/ground background quads (depth test OFF).
+        // Dynamic sky/ground background quads (Early-Z rejected after opaque draws).
         pass.dyn_sky_begin = static_cast<rd::u32>(impl_->dyn_batches.size());
         {
             const auto bg = w.orbit_view
                                 ? pal[kTrackBg[static_cast<std::size_t>(track_idx)]]
                                 : kTrackGroundBg[static_cast<std::size_t>(track_idx)];
-            const PicaDynVert q0 = make_screen_vert(pp, 0.0f, 0.0f, -0.9999f, 0.0f, 0.0f, bg.r, bg.g, bg.b, 255);
-            const PicaDynVert q1 = make_screen_vert(pp, vp_w, 0.0f, -0.9999f, 0.0f, 0.0f, bg.r, bg.g, bg.b, 255);
-            const PicaDynVert q2 = make_screen_vert(pp, vp_w, vp_h, -0.9999f, 0.0f, 0.0f, bg.r, bg.g, bg.b, 255);
-            const PicaDynVert q3 = make_screen_vert(pp, 0.0f, vp_h, -0.9999f, 0.0f, 0.0f, bg.r, bg.g, bg.b, 255);
+            constexpr float kSkyFarZ = -0.00005f;
+            const PicaDynVert q0 = make_screen_vert_notex(pp, 0.0f, 0.0f, kSkyFarZ, bg.r, bg.g, bg.b, 255);
+            const PicaDynVert q1 = make_screen_vert_notex(pp, vp_w, 0.0f, kSkyFarZ, bg.r, bg.g, bg.b, 255);
+            const PicaDynVert q2 = make_screen_vert_notex(pp, vp_w, vp_h, kSkyFarZ, bg.r, bg.g, bg.b, 255);
+            const PicaDynVert q3 = make_screen_vert_notex(pp, 0.0f, vp_h, kSkyFarZ, bg.r, bg.g, bg.b, 255);
             impl_->emit_dyn_tri(vbo_dst, vert_count, DrawState::sky_solid, -1, q0, q1, q2);
             impl_->emit_dyn_tri(vbo_dst, vert_count, DrawState::sky_solid, -1, q0, q2, q3);
         }
         if (track_idx == 2) {
             const float band_h = static_cast<float>(std::lround(vp_h * 25.0f / 200.0f));
             const auto sky = pal[114];
-            const PicaDynVert q0 = make_screen_vert(pp, 0.0f, 0.0f, -0.9999f, 0.0f, 0.0f, sky.r, sky.g, sky.b, 255);
-            const PicaDynVert q1 = make_screen_vert(pp, vp_w, 0.0f, -0.9999f, 0.0f, 0.0f, sky.r, sky.g, sky.b, 255);
-            const PicaDynVert q2 = make_screen_vert(pp, vp_w, band_h, -0.9999f, 0.0f, 0.0f, sky.r, sky.g, sky.b, 255);
-            const PicaDynVert q3 = make_screen_vert(pp, 0.0f, band_h, -0.9999f, 0.0f, 0.0f, sky.r, sky.g, sky.b, 255);
+            constexpr float kSkyFarZ = -0.00005f;
+            const PicaDynVert q0 = make_screen_vert_notex(pp, 0.0f, 0.0f, kSkyFarZ, sky.r, sky.g, sky.b, 255);
+            const PicaDynVert q1 = make_screen_vert_notex(pp, vp_w, 0.0f, kSkyFarZ, sky.r, sky.g, sky.b, 255);
+            const PicaDynVert q2 = make_screen_vert_notex(pp, vp_w, band_h, kSkyFarZ, sky.r, sky.g, sky.b, 255);
+            const PicaDynVert q3 = make_screen_vert_notex(pp, 0.0f, band_h, kSkyFarZ, sky.r, sky.g, sky.b, 255);
             impl_->emit_dyn_tri(vbo_dst, vert_count, DrawState::sky_solid, -1, q0, q1, q2);
             impl_->emit_dyn_tri(vbo_dst, vert_count, DrawState::sky_solid, -1, q0, q2, q3);
         }
@@ -2885,20 +2942,20 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
 
                 for (const auto& sl : cell.opaque_slices) {
                     impl_->static_draws_opaque.push_back(
-                        StaticDrawCmd{sl.state, sl.page_id, sl.zb_bucket, basis.mirrored,
+                        StaticDrawCmd{sl.state, sl.page_id, sl.zb_bucket, basis.mirrored, false,
                                       world_mvp_idx, sl.first, sl.count, 0.0f});
                     static_tri_count += sl.count / 3u;
                 }
                 for (const auto& sl : cell.cutout_slices) {
                     impl_->static_draws_cutout.push_back(
-                        StaticDrawCmd{sl.state, sl.page_id, sl.zb_bucket, basis.mirrored,
+                        StaticDrawCmd{sl.state, sl.page_id, sl.zb_bucket, basis.mirrored, false,
                                       world_mvp_idx, sl.first, sl.count, 0.0f});
                     static_tri_count += sl.count / 3u;
                 }
                 if (!cell.blend_slices.empty()) {
                     for (const auto& sl : cell.blend_slices) {
                         impl_->static_draws_blend.push_back(
-                            StaticDrawCmd{sl.state, sl.page_id, sl.zb_bucket, basis.mirrored,
+                            StaticDrawCmd{sl.state, sl.page_id, sl.zb_bucket, basis.mirrored, false,
                                           world_mvp_idx, sl.first, sl.count, zc});
                         static_tri_count += sl.count / 3u;
                     }
@@ -2906,7 +2963,7 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
             }
             if (impl_->skid_active_count > 0 && impl_->skid_ring_cap > 0) {
                 impl_->static_draws_blend.push_back(
-                    StaticDrawCmd{DrawState::solid_blend, -1, 6u, basis.mirrored,
+                    StaticDrawCmd{DrawState::solid_blend, -1, 6u, basis.mirrored, false,
                                   world_mvp_idx, impl_->skid_ibo_base,
                                   impl_->skid_active_count * 12u, 0.0f});
                 static_tri_count += impl_->skid_active_count * 4u;
@@ -3045,7 +3102,7 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                 impl_->frame_mvps.push_back(build_object_mvp(pp, m_ptr, bx, by, bz, f_depth_bias));
                 for (const auto& sl : baked->slices) {
                     const float zc = (sl.state == DrawState::solid_blend || sl.state == DrawState::tex_blend) ? bz : 0.0f;
-                    StaticDrawCmd cmd{sl.state, sl.page_id, sl.zb_bucket, basis.mirrored,
+                    StaticDrawCmd cmd{sl.state, sl.page_id, sl.zb_bucket, basis.mirrored, false,
                                       mvp_idx, sl.first, sl.count, zc};
                     if (sl.state == DrawState::tex_cutout) {
                         impl_->static_draws_cutout.push_back(cmd);
@@ -3059,7 +3116,7 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                 if (has_stitch_slices) {
                     for (const auto& sl : impl_->obj_stitch_slices[obj_idx]) {
                         impl_->static_draws_opaque.push_back(
-                            StaticDrawCmd{sl.state, sl.page_id, sl.zb_bucket, basis.mirrored,
+                            StaticDrawCmd{sl.state, sl.page_id, sl.zb_bucket, basis.mirrored, false,
                                           mvp_idx, sl.first, sl.count, 0.0f});
                         static_tri_count += sl.count / 3u;
                     }
@@ -3149,11 +3206,15 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                                     if (emit) {
                                         const rd::i32 pid = impl_->get_or_upload_page(lisa.textures, sheet_idx, pl[4], 1u);
                                         if (pid >= 0) {
-                                            const float pz = pica_z_from_w(pp, wv, 0.00025f);
-                                            const PicaDynVert q0 = make_screen_vert(pp, x0, y0, pz, tu0, tv0, 255, 255, 255, 255);
-                                            const PicaDynVert q1 = make_screen_vert(pp, x1, y0, pz, tu1, tv0, 255, 255, 255, 255);
-                                            const PicaDynVert q2 = make_screen_vert(pp, x1, y1, pz, tu1, tv1, 255, 255, 255, 255);
-                                            const PicaDynVert q3 = make_screen_vert(pp, x0, y1, pz, tu0, tv1, 255, 255, 255, 255);
+                                            const float pz = pica_z_from_inv_w(pp, inv_w, 0.00025f);
+                                            const int16_t su0 = pack_uv_s16(tu0 * (1.0f / 256.0f));
+                                            const int16_t su1 = pack_uv_s16(tu1 * (1.0f / 256.0f));
+                                            const int16_t sv0 = pack_uv_s16(1.0f - tv0 * (1.0f / 256.0f));
+                                            const int16_t sv1 = pack_uv_s16(1.0f - tv1 * (1.0f / 256.0f));
+                                            const PicaDynVert q0 = make_screen_vert_uv16(pp, x0, y0, pz, su0, sv0, 255, 255, 255, 255);
+                                            const PicaDynVert q1 = make_screen_vert_uv16(pp, x1, y0, pz, su1, sv0, 255, 255, 255, 255);
+                                            const PicaDynVert q2 = make_screen_vert_uv16(pp, x1, y1, pz, su1, sv1, 255, 255, 255, 255);
+                                            const PicaDynVert q3 = make_screen_vert_uv16(pp, x0, y1, pz, su0, sv1, 255, 255, 255, 255);
                                             rd::i32 d = static_cast<rd::i32>(dl * 2.8f) >> 4;
                                             if (material >= 100) d -= 92;
                                             impl_->push_blend_tri(d, DrawState::tex_blend, pid, q0, q1, q2);
@@ -3290,22 +3351,22 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                     const float sx = pp.half_vp_w + pp.scale_x * pv.xc * inv_w;
                     const float sy = pp.half_vp_h + pp.scale_y * pv.yc * inv_w;
                     if (sx < -4.0f || sx > vp_w + 4.0f || sy < -4.0f || sy > vp_h + 4.0f) continue;
-                    const float pz = pica_z_from_w(pp, pv.w, 0.0003f);
+                    const float pz = pica_z_from_inv_w(pp, inv_w, 0.0003f);
                     const rd::u8 cidx = static_cast<rd::u8>(color & 255u);
                     if (op == 1) {
                         const auto c = pal[cidx];
-                        const PicaDynVert q0 = make_screen_vert(pp, sx - kPtHalf, sy - kPtHalf, pz, 0, 0, c.r, c.g, c.b, 255);
-                        const PicaDynVert q1 = make_screen_vert(pp, sx + kPtHalf, sy - kPtHalf, pz, 0, 0, c.r, c.g, c.b, 255);
-                        const PicaDynVert q2 = make_screen_vert(pp, sx + kPtHalf, sy + kPtHalf, pz, 0, 0, c.r, c.g, c.b, 255);
-                        const PicaDynVert q3 = make_screen_vert(pp, sx - kPtHalf, sy + kPtHalf, pz, 0, 0, c.r, c.g, c.b, 255);
+                        const PicaDynVert q0 = make_screen_vert_notex(pp, sx - kPtHalf, sy - kPtHalf, pz, c.r, c.g, c.b, 255);
+                        const PicaDynVert q1 = make_screen_vert_notex(pp, sx + kPtHalf, sy - kPtHalf, pz, c.r, c.g, c.b, 255);
+                        const PicaDynVert q2 = make_screen_vert_notex(pp, sx + kPtHalf, sy + kPtHalf, pz, c.r, c.g, c.b, 255);
+                        const PicaDynVert q3 = make_screen_vert_notex(pp, sx - kPtHalf, sy + kPtHalf, pz, c.r, c.g, c.b, 255);
                         impl_->solid_opaque_tris.push_back({q0, q1, q2});
                         impl_->solid_opaque_tris.push_back({q0, q2, q3});
                     } else {
                         const auto& e = impl_->shd_blend_u8[cidx];
-                        const PicaDynVert q0 = make_screen_vert(pp, sx - kPtHalf, sy - kPtHalf, pz, 0, 0, e[0], e[1], e[2], e[3]);
-                        const PicaDynVert q1 = make_screen_vert(pp, sx + kPtHalf, sy - kPtHalf, pz, 0, 0, e[0], e[1], e[2], e[3]);
-                        const PicaDynVert q2 = make_screen_vert(pp, sx + kPtHalf, sy + kPtHalf, pz, 0, 0, e[0], e[1], e[2], e[3]);
-                        const PicaDynVert q3 = make_screen_vert(pp, sx - kPtHalf, sy + kPtHalf, pz, 0, 0, e[0], e[1], e[2], e[3]);
+                        const PicaDynVert q0 = make_screen_vert_notex(pp, sx - kPtHalf, sy - kPtHalf, pz, e[0], e[1], e[2], e[3]);
+                        const PicaDynVert q1 = make_screen_vert_notex(pp, sx + kPtHalf, sy - kPtHalf, pz, e[0], e[1], e[2], e[3]);
+                        const PicaDynVert q2 = make_screen_vert_notex(pp, sx + kPtHalf, sy + kPtHalf, pz, e[0], e[1], e[2], e[3]);
+                        const PicaDynVert q3 = make_screen_vert_notex(pp, sx - kPtHalf, sy + kPtHalf, pz, e[0], e[1], e[2], e[3]);
                         impl_->line_blend_tris.push_back({q0, q1, q2});
                         impl_->line_blend_tris.push_back({q0, q2, q3});
                     }
@@ -3332,10 +3393,12 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                         b.yc += (a.yc - b.yc) * t;
                         b.w = f_near_w;
                     }
-                    const float ax = pp.half_vp_w + pp.scale_x * a.xc / std::max(1.0f, a.w);
-                    const float ay = pp.half_vp_h + pp.scale_y * a.yc / std::max(1.0f, a.w);
-                    const float bx_s = pp.half_vp_w + pp.scale_x * b.xc / std::max(1.0f, b.w);
-                    const float by_s = pp.half_vp_h + pp.scale_y * b.yc / std::max(1.0f, b.w);
+                    const float inv_wa = 1.0f / a.w;
+                    const float inv_wb = 1.0f / b.w;
+                    const float ax = pp.half_vp_w + pp.scale_x * a.xc * inv_wa;
+                    const float ay = pp.half_vp_h + pp.scale_y * a.yc * inv_wa;
+                    const float bx_s = pp.half_vp_w + pp.scale_x * b.xc * inv_wb;
+                    const float by_s = pp.half_vp_h + pp.scale_y * b.yc * inv_wb;
                     if ((ax < -2.0f && bx_s < -2.0f) || (ax > vp_w + 2.0f && bx_s > vp_w + 2.0f) ||
                         (ay < -2.0f && by_s < -2.0f) || (ay > vp_h + 2.0f && by_s > vp_h + 2.0f)) {
                         continue;
@@ -3344,25 +3407,26 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                     const float dy = by_s - ay;
                     const float len = std::sqrt(dx * dx + dy * dy);
                     if (len < 1e-4f) continue;
-                    const float nx = (-dy / len) * kLineHalf;
-                    const float ny = (dx / len) * kLineHalf;
-                    const float pza = pica_z_from_w(pp, a.w, 0.0003f);
-                    const float pzb = pica_z_from_w(pp, b.w, 0.0003f);
+                    const float inv_len = kLineHalf / len;
+                    const float nx = -dy * inv_len;
+                    const float ny = dx * inv_len;
+                    const float pza = pica_z_from_inv_w(pp, inv_wa, 0.0003f);
+                    const float pzb = pica_z_from_inv_w(pp, inv_wb, 0.0003f);
                     if (op == 13) {
                         const auto& e0 = impl_->shd_blend_u8[(payload[0] >> 8) & 255u];
                         const auto& e1 = impl_->shd_blend_u8[(payload[1] >> 8) & 255u];
-                        const PicaDynVert q0 = make_screen_vert(pp, ax + nx, ay + ny, pza, 0, 0, e0[0], e0[1], e0[2], e0[3]);
-                        const PicaDynVert q1 = make_screen_vert(pp, bx_s + nx, by_s + ny, pzb, 0, 0, e1[0], e1[1], e1[2], e1[3]);
-                        const PicaDynVert q2 = make_screen_vert(pp, bx_s - nx, by_s - ny, pzb, 0, 0, e1[0], e1[1], e1[2], e1[3]);
-                        const PicaDynVert q3 = make_screen_vert(pp, ax - nx, ay - ny, pza, 0, 0, e0[0], e0[1], e0[2], e0[3]);
+                        const PicaDynVert q0 = make_screen_vert_notex(pp, ax + nx, ay + ny, pza, e0[0], e0[1], e0[2], e0[3]);
+                        const PicaDynVert q1 = make_screen_vert_notex(pp, bx_s + nx, by_s + ny, pzb, e1[0], e1[1], e1[2], e1[3]);
+                        const PicaDynVert q2 = make_screen_vert_notex(pp, bx_s - nx, by_s - ny, pzb, e1[0], e1[1], e1[2], e1[3]);
+                        const PicaDynVert q3 = make_screen_vert_notex(pp, ax - nx, ay - ny, pza, e0[0], e0[1], e0[2], e0[3]);
                         impl_->line_blend_tris.push_back({q0, q1, q2});
                         impl_->line_blend_tris.push_back({q0, q2, q3});
                     } else {
                         const auto c = pal[payload[0] & 255u];
-                        const PicaDynVert q0 = make_screen_vert(pp, ax + nx, ay + ny, pza, 0, 0, c.r, c.g, c.b, 255);
-                        const PicaDynVert q1 = make_screen_vert(pp, bx_s + nx, by_s + ny, pzb, 0, 0, c.r, c.g, c.b, 255);
-                        const PicaDynVert q2 = make_screen_vert(pp, bx_s - nx, by_s - ny, pzb, 0, 0, c.r, c.g, c.b, 255);
-                        const PicaDynVert q3 = make_screen_vert(pp, ax - nx, ay - ny, pza, 0, 0, c.r, c.g, c.b, 255);
+                        const PicaDynVert q0 = make_screen_vert_notex(pp, ax + nx, ay + ny, pza, c.r, c.g, c.b, 255);
+                        const PicaDynVert q1 = make_screen_vert_notex(pp, bx_s + nx, by_s + ny, pzb, c.r, c.g, c.b, 255);
+                        const PicaDynVert q2 = make_screen_vert_notex(pp, bx_s - nx, by_s - ny, pzb, c.r, c.g, c.b, 255);
+                        const PicaDynVert q3 = make_screen_vert_notex(pp, ax - nx, ay - ny, pza, c.r, c.g, c.b, 255);
                         impl_->solid_opaque_tris.push_back({q0, q1, q2});
                         impl_->solid_opaque_tris.push_back({q0, q2, q3});
                     }
@@ -3438,11 +3502,15 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
 
                     const rd::i32 pid = impl_->get_or_upload_page(lisa.textures, sheet_idx, page_offset, kind);
                     if (pid < 0) continue;
-                    const float pz = pica_z_from_w(pp, pv.w, 0.0003f);
-                    const PicaDynVert q0 = make_screen_vert(pp, x0, y0, pz, tu0, tv0, 255, 255, 255, 255);
-                    const PicaDynVert q1 = make_screen_vert(pp, x1, y0, pz, tu1, tv0, 255, 255, 255, 255);
-                    const PicaDynVert q2 = make_screen_vert(pp, x1, y1, pz, tu1, tv1, 255, 255, 255, 255);
-                    const PicaDynVert q3 = make_screen_vert(pp, x0, y1, pz, tu0, tv1, 255, 255, 255, 255);
+                    const float pz = pica_z_from_inv_w(pp, inv_w, 0.0003f);
+                    const int16_t su0 = pack_uv_s16(tu0 * (1.0f / 256.0f));
+                    const int16_t su1 = pack_uv_s16(tu1 * (1.0f / 256.0f));
+                    const int16_t sv0 = pack_uv_s16(1.0f - tv0 * (1.0f / 256.0f));
+                    const int16_t sv1 = pack_uv_s16(1.0f - tv1 * (1.0f / 256.0f));
+                    const PicaDynVert q0 = make_screen_vert_uv16(pp, x0, y0, pz, su0, sv0, 255, 255, 255, 255);
+                    const PicaDynVert q1 = make_screen_vert_uv16(pp, x1, y0, pz, su1, sv0, 255, 255, 255, 255);
+                    const PicaDynVert q2 = make_screen_vert_uv16(pp, x1, y1, pz, su1, sv1, 255, 255, 255, 255);
+                    const PicaDynVert q3 = make_screen_vert_uv16(pp, x0, y1, pz, su0, sv1, 255, 255, 255, 255);
                     if (is_weather && op == 7 &&
                         (impl_->weather_tex_pid < 0 || impl_->weather_tex_pid == pid)) {
                         impl_->weather_tex_pid = pid;
@@ -3636,17 +3704,64 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
         pass.static_cutout_end = static_cast<rd::u32>(impl_->static_draws_cutout.size());
         pass.static_blend_end = static_cast<rd::u32>(impl_->static_draws_blend.size());
 
-        auto sort_static = [](std::vector<StaticDrawCmd>& list, rd::u32 begin, rd::u32 end) {
+        auto sort_key = [](const StaticDrawCmd& c) noexcept -> uint64_t {
+            return (static_cast<uint64_t>(c.state) << 40) |
+                   (static_cast<uint64_t>(static_cast<uint32_t>(c.page_id + 1)) << 24) |
+                   (static_cast<uint64_t>(c.zb_bucket) << 16) |
+                   static_cast<uint64_t>(c.mvp_idx);
+        };
+        auto sort_static = [&](std::vector<StaticDrawCmd>& list, rd::u32 begin, rd::u32 end) {
             std::sort(list.begin() + begin, list.begin() + end,
-                      [](const StaticDrawCmd& a, const StaticDrawCmd& b) {
-                          if (a.state != b.state) return a.state < b.state;
-                          if (a.page_id != b.page_id) return a.page_id < b.page_id;
-                          if (a.zb_bucket != b.zb_bucket) return a.zb_bucket < b.zb_bucket;
-                          return a.mvp_idx < b.mvp_idx;
+                      [&](const StaticDrawCmd& a, const StaticDrawCmd& b) {
+                          return sort_key(a) < sort_key(b);
                       });
         };
+        auto coalesce_static_range = [&](std::vector<StaticDrawCmd>& list, rd::u32 begin, rd::u32& end) {
+            if (!dst_fibo || !impl_->static_ibo || end - begin < 2u) return;
+            rd::u32 write_pos = begin;
+            rd::u32 i = begin;
+            while (i < end) {
+                const StaticDrawCmd& first_cmd = list[i];
+                rd::u32 j = i + 1u;
+                rd::u32 total_idx = first_cmd.count;
+                while (j < end &&
+                       list[j].state == first_cmd.state &&
+                       list[j].page_id == first_cmd.page_id &&
+                       list[j].zb_bucket == first_cmd.zb_bucket &&
+                       list[j].mirrored == first_cmd.mirrored &&
+                       list[j].mvp_idx == first_cmd.mvp_idx) {
+                    total_idx += list[j].count;
+                    ++j;
+                }
+                if (j - i >= 2u && frame_ibo_used + total_idx <= kMaxWorldFrameIndices) {
+                    const rd::u32 run_first = static_cast<rd::u32>(frame_ibo_used);
+                    uint16_t* out = dst_fibo + frame_ibo_used;
+                    for (rd::u32 k = i; k < j; ++k) {
+                        const auto& c = list[k];
+                        std::memcpy(out, impl_->static_ibo + c.first,
+                                    static_cast<std::size_t>(c.count) * sizeof(uint16_t));
+                        out += c.count;
+                    }
+                    frame_ibo_used += total_idx;
+                    StaticDrawCmd merged = first_cmd;
+                    merged.use_frame_ibo = true;
+                    merged.first = run_first;
+                    merged.count = total_idx;
+                    list[write_pos++] = merged;
+                } else {
+                    for (rd::u32 k = i; k < j; ++k) {
+                        list[write_pos++] = list[k];
+                    }
+                }
+                i = j;
+            }
+            list.resize(write_pos);
+            end = write_pos;
+        };
         sort_static(impl_->static_draws_opaque, pass.static_opaque_begin, pass.static_opaque_end);
+        coalesce_static_range(impl_->static_draws_opaque, pass.static_opaque_begin, pass.static_opaque_end);
         sort_static(impl_->static_draws_cutout, pass.static_cutout_begin, pass.static_cutout_end);
+        coalesce_static_range(impl_->static_draws_cutout, pass.static_cutout_begin, pass.static_cutout_end);
         std::sort(impl_->static_draws_blend.begin() + pass.static_blend_begin,
                   impl_->static_draws_blend.begin() + pass.static_blend_end,
                   [](const StaticDrawCmd& a, const StaticDrawCmd& b) {
@@ -3706,9 +3821,10 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
         impl_->hud_vp_pw = static_cast<::u32>(kCanvasH);
         impl_->hud_vp_ph = static_cast<::u32>(canvas_w);
 
-        const auto& h0 = rd_hud_layouts[0];
-        const auto* coords = h0.coordinates;
-        const auto& inst = w.instruments[0];
+        const int tier = impl_->hud_tier;
+        const auto& h = rd_hud_layouts[tier];
+        const auto* coords = h.coordinates;
+        const auto& inst = w.instruments[tier];
         const auto& sys = ctx.fonts.system_fonts;
         const std::array<rd::i32, 9> hud_fonts = {
             inst[0], inst[1], inst[2], sys[0], sys[1], sys[4], sys[3], sys[6], sys[7],
@@ -3727,8 +3843,20 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
             if (r.has_quit_or_finished && w.timing.finish > 120.0) continue;
 
             const auto& vr = view_rects[static_cast<std::size_t>(vi_idx)];
-            const float vp_sx = static_cast<float>(vr.lw) / 320.0f;
-            const float vp_sy = static_cast<float>(vr.lh) / 200.0f;
+            float vp_sx, vp_sy;
+            if (tier > 0) {
+                // Tier 1 (normal_panel): crisp 1:1 native 3DS pixels in single-player (400x240 Hor+ or 320x240 4:3);
+                // uniformly shrink in split-screen so left/right elements fit inside half-width viewports.
+                vp_sx = split ? (static_cast<float>(vr.lw) / 320.0f) : 1.0f;
+                vp_sy = vp_sx;
+            } else {
+                vp_sy = static_cast<float>(vr.lh) / 200.0f;
+                vp_sx = wide_aspect ? vp_sy : (static_cast<float>(vr.lw) / 320.0f);
+            }
+            const float hud_w_f = static_cast<float>(vr.lw) / vp_sx;
+            const float hud_h_f = static_cast<float>(vr.lh) / vp_sy;
+            const int hud_w = static_cast<int>(std::lround(hud_w_f));
+            const int hud_h = static_cast<int>(std::lround(hud_h_f));
             const float vp_ox = static_cast<float>(vr.lx - canvas_x);
             const float vp_oy = static_cast<float>(vr.ly);
             auto to_x = [&](float lx) { return vp_ox + lx * vp_sx; };
@@ -3747,7 +3875,7 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                                      static_cast<float>(ry + rh) * inv_th);
             };
             auto emit_panel_rect = [&](int rect_idx, float dx, float dy) {
-                const auto* rc = h0.rectangles + 4 * rect_idx;
+                const auto* rc = h.rectangles + 4 * rect_idx;
                 emit_rect_vp(impl_->hud_panel_tex, rc[0], rc[1], rc[2], rc[3], dx, dy);
             };
             auto emit_text_vp = [&](const char* txt, rd::i32 fid, int lx, int ly, int align) {
@@ -3789,7 +3917,7 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
             };
 
             rd::u32 local_seed = w.ai_random;
-            const auto bounds = rd_hud_bounds(0, 0, 320, 200,
+            const auto bounds = rd_hud_bounds(0, 0, hud_w, hud_h,
                                               w.cameras[static_cast<std::size_t>(vi_idx)].height_offset,
                                               ctx.platform.race_paused, &local_seed);
 
@@ -3799,7 +3927,7 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                                    {r.splits[0], r.splits[1], r.splits[2]}};
             RdHudReadout draws[8]{};
             const rd::i32 rcount = rd_hud_readouts(
-                draws, &times, 0, bounds.left, bounds.top, bounds.bottom, w.settings.game_mode,
+                draws, &times, tier, bounds.left, bounds.top, bounds.bottom, w.settings.game_mode,
                 static_cast<int>(w.racers.size()), w.replay.opponent_pose() != nullptr,
                 w.pursuit.remaining, w.timing.countdown);
             for (rd::i32 i = 0; i < rcount; ++i) {
@@ -3847,7 +3975,7 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
             emit_panel_rect(26, static_cast<float>(bounds.dial_right + coords[7]),
                             static_cast<float>(bounds.dial_bottom + coords[8]));
             const auto spd_str = rd::RacerState::speed_text(w.physics[static_cast<std::size_t>(vi_idx)].speed);
-            emit_text_vp(spd_str.c_str(), hud_fonts[2], 320 + h0.text[6], 200 + h0.text[7], 0);
+            emit_text_vp(spd_str.c_str(), hud_fonts[2], hud_w + h.text[6], hud_h + h.text[7], 0);
             const rd::i32 gear = static_cast<rd::i32>(r.gear_frame);
             if (gear >= 0 && gear <= 8) {
                 emit_panel_rect(4 + gear, static_cast<float>(bounds.right + coords[3]),
@@ -3857,7 +3985,7 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
             // 2-triangle vector turbo bar.
             {
                 uint32_t bar_packets[24]{};
-                rd_hud_bar(bar_packets, coords, 0, bounds.right, bounds.bottom, r.turbo_charge);
+                rd_hud_bar(bar_packets, coords, tier, bounds.right, bounds.bottom, r.turbo_charge);
                 for (int bi = 0; bi < 2; ++bi) {
                     const uint32_t* pkt = bar_packets + 12 * bi;
                     const auto& be = impl_->pan_blend[pkt[10] & 255u];
@@ -3885,12 +4013,12 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
 
             // Road sign.
             if (r.sign_tile >= 0 && r.sign_tile < 16 && impl_->hud_signs_tex.tex.data) {
-                const rd::i32* srect = h0.rectangles + 136;
+                const rd::i32* srect = h.rectangles + 136;
                 emit_rect_vp(impl_->hud_signs_tex,
                              srect[0] + (r.sign_tile % 4) * srect[2],
                              srect[1] + (r.sign_tile / 4) * srect[3],
                              srect[2], srect[3],
-                             static_cast<float>(160 - srect[2] / 2),
+                             hud_w_f * 0.5f - static_cast<float>(srect[2]) * 0.5f,
                              static_cast<float>(bounds.top + coords[27]));
             }
 
@@ -3920,9 +4048,9 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
 
             // Start countdown lights.
             if (r.start_panel >= 0 && r.start_panel < 4 && impl_->hud_start_tex.tex.data) {
-                const rd::i32* srect = h0.rectangles + 132;
+                const rd::i32* srect = h.rectangles + 132;
                 emit_rect_vp(impl_->hud_start_tex, 0, r.start_panel * srect[3], srect[2], srect[3],
-                             static_cast<float>(160 - coords[24] / 2),
+                             hud_w_f * 0.5f - static_cast<float>(coords[24]) * 0.5f,
                              static_cast<float>(bounds.top + coords[25]));
             }
 
@@ -3932,7 +4060,7 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                 const auto finish = rd_finish_draw(&local_fh, vi_idx, w.settings.game_mode,
                                                    static_cast<int>(w.racers.size()),
                                                    r.finish_position, r.has_quit_or_finished,
-                                                   w.timing.finish, 0, 320,
+                                                   w.timing.finish, 0, hud_w,
                                                    bounds.top, bounds.bottom, &local_seed);
                 if (finish.place >= 1 && finish.place <= 3) {
                     impl_->emit_hud_sprite(vbo_dst, vert_count, *w.raster.result_sprites,
@@ -3946,12 +4074,13 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
 
             // Centered race notifications.
             {
-                const RdNoticeView nviews[2] = {{0, 320, 200}, {0, 320, 200}};
+                const int nlayout = (tier > 0) ? 7 : 6;
+                const RdNoticeView nviews[2] = {{0, hud_w, hud_h}, {0, hud_w, hud_h}};
                 RdRaceTextPosition npos[5]{};
-                rd_notice_draw(w.notifications.data(), nviews, 320, 6, npos);
+                rd_notice_draw(w.notifications.data(), nviews, hud_w, nlayout, npos);
                 for (std::size_t i = 0; i < w.notifications.size(); ++i) {
                     if (!npos[i].visible) continue;
-                    emit_text_vp(w.notifications[i].text, hud_fonts[7], npos[i].x, npos[i].y, 1);
+                    emit_text_vp(w.notifications[i].text, hud_fonts[nlayout + 1], npos[i].x, npos[i].y, 1);
                 }
             }
         }
@@ -3966,15 +4095,17 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
         const bool border = (!w.settings.screen_size || w.results.page) &&
                             (!w.settings.game_splitscreen || w.timing.merged_view);
         if (border) {
+            const float corner_sx = wide_aspect ? sy_scale : sx_scale;
+            const float corner_w_f = cw / corner_sx;
             for (int ci = 0; ci < 4; ++ci) {
                 const auto handle = ctx.menu_graphics.corners[ci];
                 const auto* rec = ctx.sprites.get_handle(handle);
                 if (!rec || rec->image_id == 0) continue;
                 const auto img = ctx.sprites.get_image(rec->image_id);
-                const float lx = (ci & 1) ? (320.0f - static_cast<float>(img.width)) : 0.0f;
+                const float lx = (ci & 1) ? (corner_w_f - static_cast<float>(img.width)) : 0.0f;
                 const float ly = (ci & 2) ? (200.0f - static_cast<float>(img.height)) : 0.0f;
                 impl_->emit_hud_sprite(vbo_dst, vert_count, ctx.sprites, handle,
-                                       cw, ch, sx_scale, sy_scale,
+                                       cw, ch, corner_sx, sy_scale,
                                        static_cast<rd::i32>(lx * 256.0f),
                                        static_cast<rd::i32>(ly * 256.0f), 1.0f);
             }
@@ -3987,6 +4118,14 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
         }
 
         impl_->has_hud_pass = !impl_->hud_batches.empty();
+    }
+
+    if (frame_ibo_used > 0 && dst_fibo) {
+        const std::size_t raw_bytes = frame_ibo_used * sizeof(uint16_t);
+        const std::size_t flush_bytes =
+            std::min<std::size_t>((raw_bytes + 31u) & ~std::size_t{31u},
+                                  kMaxWorldFrameIndices * sizeof(uint16_t));
+        GSPGPU_FlushDataCache(dst_fibo, static_cast<::u32>(flush_bytes));
     }
 
     if (vert_count > 0) {
@@ -4081,52 +4220,68 @@ void CtrRaceRendererPica::draw_prepared() {
         C3D_TexEnvInit(C3D_GetTexEnv(stage));
     }
 
-    auto apply_state = [](DrawState st) {
-        C3D_TexEnv* env = C3D_GetTexEnv(0);
-        C3D_TexEnvInit(env);
+    int cur_texenv = -1; // 0 = replace, 1 = modulate
+    int cur_depth = -1;  // 0 = greater_color (sky), 1 = greater_all, 2 = greater_color_blend
+    int cur_alpha = -1;  // 0 = off, 1 = greater 0
+    int cur_blend = -1;  // 0 = opaque, 1 = add one/src_alpha
+
+    auto apply_state = [&](DrawState st) {
+        int want_texenv = 0, want_depth = 0, want_alpha = 0, want_blend = 0;
         switch (st) {
             case DrawState::sky_solid:
-                C3D_TexEnvSrc(env, C3D_Both, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
-                C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
-                C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
-                C3D_AlphaTest(false, GPU_ALWAYS, 0);
-                C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+                want_texenv = 0; want_depth = 0; want_alpha = 0; want_blend = 0;
                 break;
             case DrawState::solid_opaque:
-                C3D_TexEnvSrc(env, C3D_Both, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
-                C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
-                C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
-                C3D_AlphaTest(false, GPU_ALWAYS, 0);
-                C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+                want_texenv = 0; want_depth = 1; want_alpha = 0; want_blend = 0;
                 break;
             case DrawState::tex_opaque:
-                C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
-                C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
-                C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
-                C3D_AlphaTest(false, GPU_ALWAYS, 0);
-                C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+                want_texenv = 1; want_depth = 1; want_alpha = 0; want_blend = 0;
                 break;
             case DrawState::tex_cutout:
-                C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
-                C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
-                C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
-                C3D_AlphaTest(true, GPU_GREATER, 0);
-                C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+                want_texenv = 1; want_depth = 1; want_alpha = 1; want_blend = 0;
                 break;
             case DrawState::solid_blend:
-                C3D_TexEnvSrc(env, C3D_Both, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
-                C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
-                C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_COLOR);
-                C3D_AlphaTest(false, GPU_ALWAYS, 0);
-                C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_SRC_ALPHA, GPU_ZERO, GPU_ONE);
+                want_texenv = 0; want_depth = 2; want_alpha = 0; want_blend = 1;
                 break;
             case DrawState::tex_blend:
+                want_texenv = 1; want_depth = 2; want_alpha = 0; want_blend = 1;
+                break;
+        }
+        if (cur_texenv != want_texenv) {
+            C3D_TexEnv* env = C3D_GetTexEnv(0);
+            C3D_TexEnvInit(env);
+            if (want_texenv == 1) {
                 C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
                 C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
+            } else {
+                C3D_TexEnvSrc(env, C3D_Both, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+                C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+            }
+            cur_texenv = want_texenv;
+        }
+        if (cur_depth != want_depth) {
+            if (want_depth == 1) {
+                C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
+            } else {
                 C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_COLOR);
+            }
+            cur_depth = want_depth;
+        }
+        if (cur_alpha != want_alpha) {
+            if (want_alpha == 1) {
+                C3D_AlphaTest(true, GPU_GREATER, 0);
+            } else {
                 C3D_AlphaTest(false, GPU_ALWAYS, 0);
+            }
+            cur_alpha = want_alpha;
+        }
+        if (cur_blend != want_blend) {
+            if (want_blend == 1) {
                 C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_SRC_ALPHA, GPU_ZERO, GPU_ONE);
-                break;
+            } else {
+                C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+            }
+            cur_blend = want_blend;
         }
     };
 
@@ -4192,8 +4347,10 @@ void CtrRaceRendererPica::draw_prepared() {
                                         : (c.mirrored ? GPU_CULL_FRONT_CCW : GPU_CULL_BACK_CCW));
             bind_zb(c.zb_bucket);
             bind_mvp(static_cast<rd::i32>(c.mvp_idx));
+            const uint16_t* ibo_base =
+                c.use_frame_ibo ? impl_->frame_world_ibo[impl_->vbo_idx] : impl_->static_ibo;
             C3D_DrawElements(GPU_TRIANGLES, static_cast<int>(c.count),
-                             C3D_UNSIGNED_SHORT, impl_->static_ibo + c.first);
+                             C3D_UNSIGNED_SHORT, ibo_base + c.first);
         }
     };
 
@@ -4219,7 +4376,7 @@ void CtrRaceRendererPica::draw_prepared() {
         }
     };
 
-    // Phase 0: Sky + Static Opaque + Dynamic Opaque.
+    // Phase 0: Static Opaque + Dynamic Opaque, then Early-Z rejected Sky/Ground backdrop.
     for (const auto& pass : impl_->passes) {
         C3D_SetViewport(pass.px, pass.py, pass.pw, pass.ph);
         if (pass.scissor) {
@@ -4227,9 +4384,9 @@ void CtrRaceRendererPica::draw_prepared() {
         } else {
             C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
         }
-        draw_dyn_range(pass.dyn_sky_begin, pass.dyn_sky_end);
         draw_static_list(impl_->static_draws_opaque, pass.static_opaque_begin, pass.static_opaque_end);
         draw_dyn_range(pass.dyn_opaque_begin, pass.dyn_opaque_end);
+        draw_dyn_range(pass.dyn_sky_begin, pass.dyn_sky_end);
     }
 
     // Phase 1: Cutout (alpha test).

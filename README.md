@@ -76,8 +76,8 @@ Default profile uses Ignition's analog **Joystick Mode 1** so menus, triggers, a
 | **`X`** | Rear view | — |
 | **`START`** | Pause / Resume | Skip intro / Cancel / Back (`Esc`) |
 | **`SELECT`** | Cycle camera / toggle debug overlay | Cycle results camera (`Tab`) / debug overlay |
-| **`SELECT + L / R`** | Toggle 4:3 / Full aspect and Linear / Nearest filter | Same |
-| **Touch Screen** | Companion dashboard (Race HUD / Telemetry / Controls) + Render (`PICA 3D`/`Software`), Aspect (`Full`/`4:3`), Music Mute, Pause, two-tap Exit | Same + native 3DS keyboard (`swkbd`) when editing driver names |
+| **`SELECT + L / R`** | Toggle Hor+ Full / 4:3 aspect and Linear / Nearest filter | Same |
+| **Touch Screen** | Companion dashboard (Race HUD / Telemetry / Controls) + Render (`PICA 3D`/`Software`), Aspect (`Hor+ Full`/`4:3`), Music Mute, Pause, two-tap Exit | Same + native 3DS keyboard (`swkbd`) when editing driver names |
 | **`L + R + START + SELECT`** | Exit to Homebrew Launcher | Exit to Homebrew Launcher |
 
 ## Documentation
