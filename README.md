@@ -3,16 +3,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/F1r3f0x/RacingDynamite-3DS/actions/workflows/release.yml">
-    <img src="https://github.com/F1r3f0x/RacingDynamite-3DS/actions/workflows/release.yml/badge.svg" alt="Build &amp; Release 3DS" />
-  </a>
-  <a href="https://github.com/F1r3f0x/RacingDynamite-3DS/releases">
-    <img src="https://img.shields.io/github/v/release/F1r3f0x/RacingDynamite-3DS?include_prereleases" alt="Latest Release" />
-  </a>
+  <a href="https://github.com/F1r3f0x/RacingDynamite-3DS/actions/workflows/release.yml"><img src="https://github.com/F1r3f0x/RacingDynamite-3DS/actions/workflows/release.yml/badge.svg?branch=master" alt="Build &amp; Release 3DS" /></a>
+  <a href="https://github.com/F1r3f0x/RacingDynamite-3DS/releases"><img src="https://img.shields.io/github/v/release/F1r3f0x/RacingDynamite-3DS?include_prereleases&amp;sort=date&amp;display_name=tag" alt="Latest Release" /></a>
   <img src="https://img.shields.io/badge/platform-Nintendo%203DS-ce181e" alt="Platform: Nintendo 3DS" />
-  <a href="LICENSE">
-    <img src="https://img.shields.io/github/license/F1r3f0x/RacingDynamite-3DS" alt="License" />
-  </a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/F1r3f0x/RacingDynamite-3DS" alt="License" /></a>
 </p>
 
 # Racing Dynamite 3DS

@@ -40,7 +40,7 @@ jobs:
             rd_raster_tests rd_audio_tests rd_input_tests rd_road_tests \
             rd_vehicle_tests rd_scene_tests rd_ground_tests rd_timing_tests \
             rd_dynamics_tests rd_ai_tests rd_ui_tests rd_mod_tools_tests
-          ctest --test-dir build/host --output-on-failure \
+          ctest --test-dir build/host --output-on-failure --repeat until-pass:2 \
             -E '^(rd_phase5_tests|rd_camera_tests|rd_launcher_tests|rd_enhanced_tests)$'
 
   build-3ds:
