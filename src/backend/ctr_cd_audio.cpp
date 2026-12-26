@@ -324,11 +324,15 @@ struct CtrCdAudio::Stream {
 struct CtrCdAudio::HwStream {
     LightLock lock{};
     LightEvent wake_event{};
+    LightEvent parked_event{};
     Thread thread = nullptr;
     int channel = 1;
     int thread_core = -1;
     bool active = false;
     volatile bool quit = false;
+    bool suspended = false;
+    bool worker_parked = false;
+    bool skip_next_underrun = false;
 
     rd::u32 cmd_generation = 0;
     rd::u32 applied_generation = 0;
@@ -392,6 +396,7 @@ bool CtrCdAudio::attach_ndsp_channel(int channel) {
     auto hw = std::make_unique<HwStream>();
     LightLock_Init(&hw->lock);
     LightEvent_Init(&hw->wake_event, RESET_ONESHOT);
+    LightEvent_Init(&hw->parked_event, RESET_STICKY);
     hw->channel = channel;
 
     const std::size_t samples_per_buf = static_cast<std::size_t>(kHwFramesPerBuf) * 2u;
@@ -456,6 +461,7 @@ void CtrCdAudio::detach_ndsp() {
     {
         LockGuard guard(&hw_->lock);
         hw_->quit = true;
+        hw_->suspended = false;
         playing_ = false;
         ++hw_->cmd_generation;
     }
@@ -479,11 +485,51 @@ void CtrCdAudio::detach_ndsp() {
     hw_.reset();
 }
 
+void CtrCdAudio::set_suspended(bool suspended) {
+    if (!hw_ || !hw_->active) return;
+    bool need_wait = false;
+    {
+        LockGuard guard(&hw_->lock);
+        if (hw_->suspended == suspended) return;
+        hw_->suspended = suspended;
+        if (suspended) {
+            need_wait = !hw_->worker_parked;
+            if (need_wait) LightEvent_Clear(&hw_->parked_event);
+        } else {
+            hw_->skip_next_underrun = true;
+        }
+    }
+    LightEvent_Signal(&hw_->wake_event);
+    if (need_wait) {
+        LightEvent_WaitTimeout(&hw_->parked_event, 200'000'000LL);
+    }
+}
+
 void CtrCdAudio::hw_thread_loop() {
     auto* hw = hw_.get();
     if (!hw) return;
 
+    auto wait_while_suspended = [&]() -> bool {
+        for (;;) {
+            {
+                LockGuard guard(&hw->lock);
+                if (hw->quit) {
+                    hw->worker_parked = false;
+                    return false;
+                }
+                if (!hw->suspended) {
+                    hw->worker_parked = false;
+                    return true;
+                }
+                hw->worker_parked = true;
+            }
+            LightEvent_Signal(&hw->parked_event);
+            LightEvent_Wait(&hw->wake_event);
+        }
+    };
+
     while (!hw->quit) {
+        if (!wait_while_suspended()) break;
         bool need_apply = false;
         bool need_vol = false;
         bool cmd_playing = false;
@@ -567,7 +613,7 @@ void CtrCdAudio::hw_thread_loop() {
                 if (hw->quit || hw->reached_end) break;
                 {
                     LockGuard guard(&hw->lock);
-                    if (hw->cmd_generation != hw->applied_generation || !playing_) {
+                    if (hw->suspended || hw->cmd_generation != hw->applied_generation || !playing_) {
                         prefilled = 0;
                         break;
                     }
@@ -637,8 +683,10 @@ void CtrCdAudio::hw_thread_loop() {
                 DSP_FlushDataCache(buf.data_pcm16, total_i16 * sizeof(rd::i16));
                 {
                     LockGuard guard(&hw->lock);
-                    hw->last_decode_ms = dec_ms;
-                    if (hw->cmd_generation != hw->applied_generation || !playing_) {
+                    if (!hw->suspended && dec_ms < 5000.0) {
+                        hw->last_decode_ms = dec_ms;
+                    }
+                    if (hw->suspended || hw->cmd_generation != hw->applied_generation || !playing_) {
                         prefilled = 0;
                         break;
                     }
@@ -710,7 +758,14 @@ void CtrCdAudio::hw_thread_loop() {
             }
             if (!any_busy) {
                 LockGuard guard(&hw->lock);
-                ++hw->underrun_count;
+                if (hw->skip_next_underrun) {
+                    hw->skip_next_underrun = false;
+                } else {
+                    ++hw->underrun_count;
+                }
+            } else {
+                LockGuard guard(&hw->lock);
+                hw->skip_next_underrun = false;
             }
         }
 
@@ -718,10 +773,10 @@ void CtrCdAudio::hw_thread_loop() {
         for (std::size_t iter = 0; iter < kHwBufCount; ++iter) {
             if (hw->quit || hw->reached_end) break;
 
-            // Abort early if Core 0 issued a new seek/play/stop command.
+            // Abort early if Core 0 issued a new seek/play/stop command or suspended.
             {
                 LockGuard guard(&hw->lock);
-                if (hw->cmd_generation != hw->applied_generation || !playing_) break;
+                if (hw->suspended || hw->cmd_generation != hw->applied_generation || !playing_) break;
                 cmd_track = current_track_;
                 cmd_sample = sample_;
                 cmd_end_sample = end_sample_;
@@ -825,10 +880,12 @@ void CtrCdAudio::hw_thread_loop() {
 
             {
                 LockGuard guard(&hw->lock);
-                hw->last_decode_ms = (hw->last_decode_ms <= 0.0)
-                                         ? dec_ms
-                                         : (hw->last_decode_ms * 0.75 + dec_ms * 0.25);
-                if (hw->cmd_generation != hw->applied_generation || !playing_) {
+                if (!hw->suspended && dec_ms < 5000.0) {
+                    hw->last_decode_ms = (hw->last_decode_ms <= 0.0)
+                                             ? dec_ms
+                                             : (hw->last_decode_ms * 0.75 + dec_ms * 0.25);
+                }
+                if (hw->suspended || hw->cmd_generation != hw->applied_generation || !playing_) {
                     break;
                 }
                 ndspChnWaveBufAdd(hw->channel, &buf);

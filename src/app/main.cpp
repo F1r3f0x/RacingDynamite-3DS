@@ -36,6 +36,53 @@ extern "C" {
 
 namespace {
 
+struct AptSuspendState {
+    rd::ctr::CtrVideoC3d* video = nullptr;
+    rd::ctr::CtrCdAudio* cd_audio = nullptr;
+    rd::ctr::CtrBottomUi* bottom_ui = nullptr;
+    bool suspended = false;
+    bool just_resumed = false;
+    bool pending_auto_pause = false;
+    bool log_suspend = false;
+    bool log_resume = false;
+    APT_HookType last_suspend_type = APTHOOK_ONSUSPEND;
+    APT_HookType last_resume_type = APTHOOK_ONRESTORE;
+};
+
+void apt_hook_cb(APT_HookType hook, void* param) {
+    auto* st = static_cast<AptSuspendState*>(param);
+    if (!st) return;
+    switch (hook) {
+    case APTHOOK_ONSUSPEND:
+    case APTHOOK_ONSLEEP:
+        if (!st->suspended) {
+            st->suspended = true;
+            st->last_suspend_type = hook;
+            st->log_suspend = true;
+            st->pending_auto_pause = true;
+            if (st->video) st->video->on_suspend();
+            if (st->cd_audio) st->cd_audio->set_suspended(true);
+        }
+        break;
+    case APTHOOK_ONRESTORE:
+    case APTHOOK_ONWAKEUP:
+        st->suspended = false;
+        st->just_resumed = true;
+        st->last_resume_type = hook;
+        st->log_resume = true;
+        if (st->bottom_ui) st->bottom_ui->mark_dirty();
+        if (st->cd_audio) st->cd_audio->set_suspended(false);
+        break;
+    case APTHOOK_ONEXIT:
+        st->suspended = false;
+        if (st->cd_audio) st->cd_audio->set_suspended(false);
+        if (st->video) st->video->on_suspend();
+        break;
+    default:
+        break;
+    }
+}
+
 void wait_for_start_exit(const char* title, const char* line1, const char* line2) {
     PrintConsole bottom_console{};
     consoleInit(GFX_BOTTOM, &bottom_console);
@@ -336,7 +383,42 @@ int main(int, char**) {
     rd::u32 screenshot_seq = 0;
     rd::ctr::PicaRaceStats prev_pica_stats{};
 
+    AptSuspendState apt_state{&video, &cd_audio, &bottom_ui};
+    aptHookCookie apt_cookie{};
+    aptHook(&apt_cookie, apt_hook_cb, &apt_state);
+
     while (aptMainLoop()) {
+        bool force_ui_present = false;
+        if (apt_state.just_resumed) {
+            apt_state.just_resumed = false;
+            if (apt_state.log_suspend) {
+                apt_state.log_suspend = false;
+                rd::ctr::log_printf("APT", "suspended (hook=%d)",
+                                    static_cast<int>(apt_state.last_suspend_type));
+            }
+            if (apt_state.log_resume) {
+                apt_state.log_resume = false;
+                rd::ctr::log_printf("APT", "resumed (hook=%d)",
+                                    static_cast<int>(apt_state.last_resume_type));
+            }
+            prev_loop_ns = real_clock.monotonic_ns();
+            has_race_vb = false;
+            prev_present_ns = 0;
+            last_fps_ms = real_clock.real_ms();
+            last_presents = video.present_count();
+            last_log_ms = last_fps_ms;
+            ft_min_ms = 1e9;
+            ft_max_ms = 0.0;
+            ft_over19 = 0;
+            ft_over25 = 0;
+            ft_count = 0;
+            enh_clock.reset_accumulator();
+            interp.reset();
+            audio.reset_clock();
+            bottom_ui.mark_dirty();
+            force_ui_present = true;
+        }
+
         const rd::u64 loop_now_ns = real_clock.monotonic_ns();
         const rd::u64 dt_ns = (loop_now_ns >= prev_loop_ns) ? (loop_now_ns - prev_loop_ns) : 0ull;
         prev_loop_ns = loop_now_ns;
@@ -371,6 +453,14 @@ int main(int, char**) {
         }
 
         input.poll();
+        if (!autotest.active() && apt_state.pending_auto_pause) {
+            apt_state.pending_auto_pause = false;
+            if (in_race && !paused && page == 0 && ctx->world.timing.active &&
+                ctx->world.pause.prompt == 0 && !input.is_key_held(1)) {
+                input.inject_key_tap(1);
+                rd::ctr::log_printf("APT", "auto-paused active race on resume");
+            }
+        }
         if (!autotest.active() && bottom_ui.is_remapping()) {
             rd::ctr::CtrButton new_btn = rd::ctr::CtrButton::a;
             if (input.consume_remapped_button(new_btn)) {
@@ -870,6 +960,10 @@ int main(int, char**) {
             prev_loop_ns = real_clock.monotonic_ns();
             has_race_vb = false;
             prev_present_ns = 0;
+            last_fps_ms = real_clock.real_ms();
+            last_presents = video.present_count();
+            bottom_ui.mark_dirty();
+            force_ui_present = true;
         }
         if (save_after_name_commit && !ctx->menu.editing_name) {
             save_after_name_commit = false;
@@ -1014,12 +1108,14 @@ int main(int, char**) {
             run_bottom_ui_update(now_ms);
         }
 
-        if (ui_actions.ui_dirty && !presented) {
+        if ((ui_actions.ui_dirty || force_ui_present) && !presented) {
             video.present_ui_only();
         } else if (!presented && ctx->game.in_race != 0 && ctx->platform.race_paused == 0) {
             svcSleepThread(1'000'000LL);
         }
     }
+
+    aptUnhook(&apt_cookie);
 
     {
         const auto m = rd::ctr::query_mem_stats();

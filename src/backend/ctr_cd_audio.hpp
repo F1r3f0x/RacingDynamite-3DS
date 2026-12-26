@@ -23,6 +23,7 @@ class CtrCdAudio final : public rd::hal::ICdAudio {
     // Must be called after ndspInit() (CtrAudio::open) and detached before ndspExit().
     bool attach_ndsp_channel(int channel = 1);
     void detach_ndsp();
+    void set_suspended(bool suspended);
     bool hw_streaming() const noexcept;
     int hw_thread_core() const noexcept;
     rd::u32 hw_underruns() const noexcept;

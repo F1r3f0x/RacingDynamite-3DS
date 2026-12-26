@@ -22,6 +22,7 @@ class CtrVideoC3d final : public rd::hal::IVideoOutput {
 
     bool open();
     void close();
+    void on_suspend() noexcept;
 
     bool set_mode(rd::u32 width, rd::u32 height) override;
     void present(const rd::hal::FrameView& frame) override;

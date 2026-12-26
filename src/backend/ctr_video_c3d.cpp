@@ -319,6 +319,15 @@ bool CtrVideoC3d::open() {
     return true;
 }
 
+void CtrVideoC3d::on_suspend() noexcept {
+    if (!impl_ || !impl_->initialized) return;
+    if (!impl_->gpu_hung) {
+        gxCmdQueueWait(&__C3D_Context, 3'000'000'000LL);
+    }
+    impl_->prev_pica_submitted = false;
+    impl_->prev_vb_at_submit = 0;
+}
+
 void CtrVideoC3d::close() {
     if (!impl_ || !impl_->initialized) return;
     impl_->bottom_drawer = nullptr;
