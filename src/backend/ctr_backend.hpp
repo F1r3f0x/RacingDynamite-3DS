@@ -1,6 +1,8 @@
 #ifndef RD_CTR_BACKEND_HPP
 #define RD_CTR_BACKEND_HPP
 
+#include "backend/ctr_controls.hpp"
+
 #include <rd/core/hal/audio.hpp>
 #include <rd/core/hal/clock.hpp>
 #include <rd/core/hal/game_time.h>
@@ -16,7 +18,10 @@ struct CtrUiHints {
     bool in_race = false;
     bool results_advance = false;
     bool confirm_prompt = false;
+    bool remap_capture = false;
+    bool keyboard_mode = false;
     rd::u8 confirm_yes_scan = 21; // EN=21(Y), DE/SE=36(J), ES/IT=31(S), FR=24(O)
+    std::array<rd::u8, 8> p1_keys{};
 };
 
 class CtrClock final : public rd::hal::IClock {
@@ -41,6 +46,14 @@ class CtrClock final : public rd::hal::IClock {
 class CtrInput final : public rd::hal::IInputSource {
   public:
     void set_ui_hints(CtrUiHints hints) noexcept { hints_ = hints; }
+    void set_controls(const CtrControlMap& map) noexcept { controls_ = map; }
+    const CtrControlMap& controls() const noexcept { return controls_; }
+    bool consume_remapped_button(CtrButton& out) noexcept {
+        if (!has_remapped_btn_) return false;
+        out = remapped_btn_;
+        has_remapped_btn_ = false;
+        return true;
+    }
     void set_scripted_input(bool enabled, rd::u32 held_buttons = 0, rd::u32 down_buttons = 0,
                             rd::i16 cpad_x = 0, rd::i16 cpad_y = 0) noexcept {
         scripted_enabled_ = enabled;
@@ -83,6 +96,9 @@ class CtrInput final : public rd::hal::IInputSource {
     void sync_key(rd::u8 code, bool down);
 
     CtrUiHints hints_{};
+    CtrControlMap controls_{};
+    bool has_remapped_btn_ = false;
+    CtrButton remapped_btn_ = CtrButton::a;
     bool scripted_enabled_ = false;
     rd::u32 scripted_held_ = 0;
     rd::u32 scripted_down_ = 0;

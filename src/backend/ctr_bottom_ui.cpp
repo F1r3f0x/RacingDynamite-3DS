@@ -21,13 +21,24 @@ struct Rect {
 
 // 2 rows x 3 columns of finger-friendly 96x40 buttons on the 320x240 bottom screen.
 constexpr std::array<Rect, 6> kButtons = {{
-    {8.0f, 142.0f, 96.0f, 40.0f},   // 0: Aspect (4:3 / Full)
-    {112.0f, 142.0f, 96.0f, 40.0f}, // 1: Filter (Linear / Nearest)
+    {8.0f, 142.0f, 96.0f, 40.0f},   // 0: Render (PICA 3D / Software)
+    {112.0f, 142.0f, 96.0f, 40.0f}, // 1: Aspect (Hor+ Full / 4:3)
     {216.0f, 142.0f, 96.0f, 40.0f}, // 2: Music (On / Muted)
     {8.0f, 190.0f, 96.0f, 40.0f},   // 3: View (Controls / Telemetry)
     {112.0f, 190.0f, 96.0f, 40.0f}, // 4: Pause / Back
     {216.0f, 190.0f, 96.0f, 40.0f}, // 5: Exit (two-tap confirm)
 }};
+
+// Interactive 2x3 action remap tiles + RESET button inside the main info card (y = 32..136).
+constexpr std::array<Rect, 6> kRemapTiles = {{
+    {14.0f, 37.0f, 142.0f, 21.0f},  // 0: Accelerate
+    {164.0f, 37.0f, 142.0f, 21.0f}, // 1: Brake
+    {14.0f, 62.0f, 142.0f, 21.0f},  // 2: Turbo
+    {164.0f, 62.0f, 142.0f, 21.0f}, // 3: Look Back
+    {14.0f, 87.0f, 142.0f, 21.0f},  // 4: Shift Up
+    {164.0f, 87.0f, 142.0f, 21.0f}, // 5: Shift Down
+}};
+constexpr Rect kResetBtn{236.0f, 113.0f, 70.0f, 19.0f};
 
 constexpr rd::u64 kExitConfirmWindowMs = 2500;
 
@@ -43,8 +54,11 @@ struct CtrBottomUi::Impl {
     C2D_TextBuf text_buf = nullptr;
 
     BottomUiTelemetry telemetry{};
+    CtrControlMap controls{};
     bool show_controls = false;
+    int remapping_action = -1; // -1 = none, 0..5 = CtrAction
     int pressed_btn = -1;
+    int pressed_tile = -1; // 0..5 = remap tile, 6 = reset button
     bool exit_armed = false;
     rd::u64 exit_arm_ms = 0;
     rd::u64 last_refresh_ms = 0;
@@ -63,6 +77,10 @@ struct CtrBottomUi::Impl {
 
     std::array<C2D_Text, 6> btn_title{};
     std::array<C2D_Text, 6> btn_sub{};
+    std::array<C2D_Text, 6> remap_labels{};
+    std::array<C2D_Text, 6> remap_values{};
+    C2D_Text remap_hint{};
+    C2D_Text remap_reset{};
 
     void parse_text(C2D_Text& out, const char* str) {
         C2D_TextParse(&out, text_buf, str ? str : "");
@@ -95,13 +113,21 @@ struct CtrBottomUi::Impl {
         };
 
         if (show_controls) {
-            push_line("CPad / DPad : Steer / Menu", col_white);
-            push_line("A / R       : Gas / Confirm", col_white);
-            push_line("B / L       : Brake / Back", col_white);
-            push_line("Y / X       : Turbo / Rear View", col_white);
-            push_line("START       : Pause / Skip / Esc", col_white);
-            push_line("SEL + L / R : Aspect / Filter", col_cyan);
-            push_line("L+R+ST+SL   : Exit to Homebrew", col_amber);
+            for (std::size_t i = 0; i < 6; ++i) {
+                const auto action = static_cast<CtrAction>(i);
+                parse_text(remap_labels[i], ctr_action_name(action));
+                if (remapping_action == static_cast<int>(i)) {
+                    parse_text(remap_values[i], "PRESS...");
+                } else {
+                    parse_text(remap_values[i], ctr_button_name(controls.button_for(action)));
+                }
+            }
+            if (remapping_action >= 0) {
+                parse_text(remap_hint, "Press A/B/X/Y/L/R/ZL/ZR");
+            } else {
+                parse_text(remap_hint, "Tap action to remap | SEL+L/R");
+            }
+            parse_text(remap_reset, "RESET");
         } else if (telemetry.in_race) {
             const int kmh = static_cast<int>(std::round(std::abs(telemetry.speed_metric) * 3.6));
             const int pos = std::max<int>(1, telemetry.rank + 1);
@@ -258,6 +284,36 @@ void CtrBottomUi::shutdown() {
     impl_->initialized = false;
 }
 
+void CtrBottomUi::set_controls(const CtrControlMap& map) noexcept {
+    if (!impl_) return;
+    if (impl_->controls != map) {
+        impl_->controls = map;
+        impl_->dirty = true;
+        impl_->redraw_frames = 2;
+    }
+}
+
+bool CtrBottomUi::is_remapping() const noexcept {
+    return impl_ && impl_->initialized && impl_->show_controls && impl_->remapping_action >= 0;
+}
+
+CtrAction CtrBottomUi::remapping_action() const noexcept {
+    if (!impl_ || impl_->remapping_action < 0 ||
+        impl_->remapping_action >= static_cast<int>(CtrAction::count)) {
+        return CtrAction::accelerate;
+    }
+    return static_cast<CtrAction>(impl_->remapping_action);
+}
+
+void CtrBottomUi::finish_remap() noexcept {
+    if (!impl_) return;
+    if (impl_->remapping_action >= 0) {
+        impl_->remapping_action = -1;
+        impl_->dirty = true;
+        impl_->redraw_frames = 2;
+    }
+}
+
 void CtrBottomUi::mark_dirty() noexcept {
     if (impl_) {
         impl_->dirty = true;
@@ -289,6 +345,7 @@ BottomUiActions CtrBottomUi::handle_touch(bool down, bool held, rd::u16 x, rd::u
     }
 
     int hit = -1;
+    int tile_hit = -1;
     if (held || down) {
         for (int i = 0; i < static_cast<int>(kButtons.size()); ++i) {
             if (kButtons[static_cast<std::size_t>(i)].contains(x, y)) {
@@ -296,10 +353,37 @@ BottomUiActions CtrBottomUi::handle_touch(bool down, bool held, rd::u16 x, rd::u
                 break;
             }
         }
+        if (hit < 0 && impl_->show_controls) {
+            for (int i = 0; i < static_cast<int>(kRemapTiles.size()); ++i) {
+                if (kRemapTiles[static_cast<std::size_t>(i)].contains(x, y)) {
+                    tile_hit = i;
+                    break;
+                }
+            }
+            if (tile_hit < 0 && kResetBtn.contains(x, y)) {
+                tile_hit = 6;
+            }
+        }
     }
 
-    if (impl_->pressed_btn != hit) {
+    if (impl_->pressed_btn != hit || impl_->pressed_tile != tile_hit) {
         impl_->pressed_btn = hit;
+        impl_->pressed_tile = tile_hit;
+        impl_->redraw_frames = 2;
+        actions.ui_dirty = true;
+    }
+
+    if (down && tile_hit >= 0) {
+        if (impl_->exit_armed) impl_->exit_armed = false;
+        if (tile_hit < 6) {
+            // Tapping the active action cancels; tapping another action starts listening for it.
+            impl_->remapping_action = (impl_->remapping_action == tile_hit) ? -1 : tile_hit;
+        } else if (tile_hit == 6) {
+            impl_->remapping_action = -1;
+            impl_->controls.reset_defaults();
+            actions.reset_controls = true;
+        }
+        impl_->dirty = true;
         impl_->redraw_frames = 2;
         actions.ui_dirty = true;
     }
@@ -308,6 +392,10 @@ BottomUiActions CtrBottomUi::handle_touch(bool down, bool held, rd::u16 x, rd::u
         // Any non-Exit tap disarms Exit confirmation.
         if (hit != 5 && impl_->exit_armed) {
             impl_->exit_armed = false;
+        }
+        // Any bottom button tap cancels an active remap prompt.
+        if (impl_->remapping_action >= 0) {
+            impl_->remapping_action = -1;
         }
         switch (hit) {
             case 0:
@@ -391,13 +479,52 @@ void CtrBottomUi::draw() const {
     draw_framed_box(8.0f, 32.0f, 304.0f, 104.0f, C2D_Color32(24, 33, 48, 255),
                     C2D_Color32(48, 64, 90, 255));
 
-    const float line_y0 = impl_->show_controls ? 36.0f : 38.0f;
-    const float line_step = impl_->show_controls ? 13.5f : 16.0f;
-    const float scale = impl_->show_controls ? 0.40f : 0.41f;
-    for (std::size_t i = 0; i < impl_->card_line_count; ++i) {
-        C2D_DrawText(&impl_->card_lines[i], C2D_WithColor, 15.0f,
-                     line_y0 + static_cast<float>(i) * line_step, 0.5f, scale, scale,
-                     impl_->card_colors[i]);
+    if (impl_->show_controls) {
+        for (std::size_t i = 0; i < kRemapTiles.size(); ++i) {
+            const auto& r = kRemapTiles[i];
+            const bool active = (impl_->remapping_action == static_cast<int>(i));
+            const bool pressed = (impl_->pressed_tile == static_cast<int>(i));
+            ::u32 bg = C2D_Color32(30, 42, 62, 255);
+            ::u32 border = C2D_Color32(62, 84, 118, 255);
+            ::u32 lbl_col = C2D_Color32(210, 222, 240, 255);
+            ::u32 val_col = C2D_Color32(252, 186, 68, 255);
+            if (active || pressed) {
+                bg = C2D_Color32(204, 82, 8, 255);
+                border = C2D_Color32(255, 206, 138, 255);
+                lbl_col = C2D_Color32(255, 255, 255, 255);
+                val_col = C2D_Color32(255, 246, 210, 255);
+            }
+            draw_framed_box(r.x, r.y, r.w, r.h, bg, border);
+            C2D_DrawText(&impl_->remap_labels[i], C2D_WithColor, r.x + 6.0f, r.y + 4.0f, 0.5f,
+                         0.40f, 0.40f, lbl_col);
+            C2D_DrawText(&impl_->remap_values[i], C2D_WithColor | C2D_AlignRight,
+                         r.x + r.w - 6.0f, r.y + 4.0f, 0.5f, 0.42f, 0.42f, val_col);
+        }
+
+        const ::u32 hint_col = (impl_->remapping_action >= 0)
+                                   ? C2D_Color32(252, 186, 68, 255)
+                                   : C2D_Color32(94, 212, 245, 255);
+        C2D_DrawText(&impl_->remap_hint, C2D_WithColor, 14.0f, 117.0f, 0.5f, 0.38f, 0.38f,
+                     hint_col);
+
+        const bool reset_pressed = (impl_->pressed_tile == 6);
+        draw_framed_box(kResetBtn.x, kResetBtn.y, kResetBtn.w, kResetBtn.h,
+                        reset_pressed ? C2D_Color32(204, 82, 8, 255)
+                                      : C2D_Color32(52, 36, 44, 255),
+                        reset_pressed ? C2D_Color32(255, 206, 138, 255)
+                                      : C2D_Color32(138, 78, 86, 255));
+        C2D_DrawText(&impl_->remap_reset, C2D_WithColor | C2D_AlignCenter,
+                     kResetBtn.x + kResetBtn.w * 0.5f, kResetBtn.y + 3.5f, 0.5f, 0.39f, 0.39f,
+                     C2D_Color32(248, 232, 234, 255));
+    } else {
+        const float line_y0 = 38.0f;
+        const float line_step = 16.0f;
+        const float scale = 0.41f;
+        for (std::size_t i = 0; i < impl_->card_line_count; ++i) {
+            C2D_DrawText(&impl_->card_lines[i], C2D_WithColor, 15.0f,
+                         line_y0 + static_cast<float>(i) * line_step, 0.5f, scale, scale,
+                         impl_->card_colors[i]);
+        }
     }
 
     // Turbo bar at the bottom of the info card while racing (in Telemetry view).

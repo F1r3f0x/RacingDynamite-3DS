@@ -68,7 +68,7 @@ RacingDynamite-3DS/
 - **Top Screen (`400×240`, Stereoscopic 3D)**: Game output from `rd::Engine`. Default fresh 3DS profiles to `resolution_mode = 0` (`320×200`) to match the screen and keep software rasterization fast (`640×480` remains supported via `citro3d` downscaling). Both LCD screens use native `GSP_RGB565_OES` with `GPU_RB_RGB565` + `GPU_RB_DEPTH16` render targets, plus a `192 KiB` right-eye `RGB565` target sharing `top_target`'s `DEPTH16` buffer for hardware Stereoscopic 3D driven by `osGet3DSliderState()` via an exact off-axis stereo shift in `race3d.v.pica` (zero second-eye CPU scene prep).
 - **Bottom Screen (`320×240`)**:
   - **Phase 3 (Active)**: GPU-rendered `citro2d` touch companion panel (`CtrBottomUi`) sharing the same `C3D_FrameBegin`/`C3D_FrameEnd(0)` pass as the top screen — live race dashboard (Position, Lap, Gear, Speed, Turbo bar), split `Sim / Rnd(Lisa) / GPU(Conv+Sync) / Aud` telemetry, Controls view toggle, 6 touch buttons (Aspect, Filter, Music Mute, View, Pause/Back, two-tap Exit), plus native `swkbd` applet for driver name entry. `consoleInit(GFX_BOTTOM, ...)` is used only for fatal startup/missing-data errors.
-- **PICA200 Hardware 3D Race Renderer + 60 FPS Interpolation (Phase 3C — Active)**: Reuses unmodified `rd::enhanced::{EnhancedClock, InterpolationState, TrackSeamStitcher, fit_lut_blend_table}` from `upstream/port/enhanced/src/` alongside `CtrRaceRendererPica` (`src/backend/ctr_race_pica.*` + `src/shaders/race3d.v.pica`). Sets `ctx->services.skip_software_race_render = true` (upstream `48a09f29`) to skip software background/3D/HUD/wipe/corner/divider pixel work during races while keeping all HUD/RNG state updates bit-exact, coalesces immovable track chunks (unrotated and static rotated props, including seam stitches and static translucent `op == 19,20,23` geometry) into `2500×2500` spatial `WorldCell`s sharing one `world_mvp` uniform, guards mutable core meshes (`skids`, `scenery_particles`, `weather.objects`) from baking, transforms instanced cars/props (including baked `op == 19,20,23` translucents) on the GPU via `mvp[4]` + `zBias`, routes `op == 13` rain streaks through a float fast path bypassing the 1024-bucket sort, uploads race/translucent/HUD textures to VRAM (512 KiB reserve, linear FCRAM fallback), renders the authentic `.PAN`-blended race HUD, 60 FPS feathered elliptical wipe, and rounded corners natively on PICA200 (zero software HUD swizzle), throttles bottom-screen redraws to dirty frames, and adapts `InterpolationState` snapshots by FPS on Old 3DS. Live-toggleable back to Original Software (`lisa3d`) from the bottom touch screen.
+- **PICA200 Hardware 3D Race Renderer + 60 FPS Interpolation (Phase 3C — Active)**: Reuses unmodified `rd::enhanced::{EnhancedClock, InterpolationState, TrackSeamStitcher, fit_lut_blend_table}` from `upstream/port/enhanced/src/` alongside `CtrRaceRendererPica` (`src/backend/ctr_race_pica.*` + `src/shaders/race3d.v.pica`). Sets `ctx->services.skip_software_race_render = true` (upstream `48a09f29` + `6a236ec0`) to skip software background/3D/HUD/wipe/corner/divider pixel work during races, Pause, and Results screens while keeping all HUD/RNG state updates bit-exact, coalesces immovable track chunks (unrotated and static rotated props, including seam stitches and static translucent `op == 19,20,23` geometry) into `2500×2500` spatial `WorldCell`s sharing one `world_mvp` uniform and bitmask-cached `frame_world_ibo[2]`, guards mutable core meshes (`skids`, `scenery_particles`, `weather.objects`) from baking, transforms instanced cars/props (including baked `op == 19,20,23` translucents) on the GPU via `mvp[4]` + `zBias`, routes `op == 13` rain streaks and 1-vertex `op == 1,2,7` scenery particles through dedicated float fast paths, uploads race/translucent/HUD textures to VRAM (512 KiB reserve, linear FCRAM fallback), renders the authentic `.PAN`-blended race HUD, 60 FPS feathered elliptical wipe, and rounded corners natively on PICA200 (zero software HUD swizzle), composites Pause and Results `.PAN` overlays onto both Left & Right eyes over the 60 FPS Hor+ 3D scene, throttles bottom-screen redraws to dirty frames, and adapts `InterpolationState` snapshots by FPS on Old 3DS. Live-toggleable back to Original Software (`lisa3d`) from the bottom touch screen.
 
 ---
 
@@ -76,16 +76,20 @@ RacingDynamite-3DS/
 
 Mirror the `GamepadUiHints` state machine from `upstream/port/backends/sdl3/sdl_backend.cpp` so confirmation prompts (`Y`/`N` localized per language: EN=`21`, DE/SE=`36`, ES/IT=`31`, FR=`24`) and Championship results advancement (`Enter`=`28`) work cleanly with zero core changes. Fresh profiles default to **Joystick Mode 1**.
 
-| 3DS Input | Racing | Menus / Pause / Results |
+| 3DS Input | Racing (Default — Remappable on Bottom Screen) | Menus / Pause / Results |
 | :--- | :--- | :--- |
 | **Circle Pad** | Analog steering (15% deadzone) | Navigate menus |
 | **D-Pad** | Digital steering | Navigate menus |
-| **`A` / `R`** | Accelerate | Confirm / localized `Yes` (`A`) |
-| **`B` / `L`** | Brake / Reverse | Back / `No` (`B`) |
-| **`Y`** | Turbo boost & horn | — |
-| **`X`** | Rear view | — |
+| **`A`** | Accelerate | Confirm / localized `Yes` (`A`) |
+| **`B`** | Brake / Reverse | Back / `No` (`B`) |
+| **`R`** | Turbo boost & horn | — |
+| **`L`** | Look back (rear view) | — |
+| **`Y`** | Shift Up (manual gearbox) | — |
+| **`X`** | Shift Down (manual gearbox) | — |
 | **`START`** | Pause / Resume | Skip intro / Cancel / Back (`Esc`=`1`) |
 | **`SELECT`** | Cycle camera / toggle debug overlay | Cycle results camera (`Tab`=`15`) / debug overlay |
+
+All 6 racing actions can be remapped live via **VIEW → Controls** on the bottom touch screen (auto-swapping duplicates, saved to `sdmc:/3ds/RacingDynamite/profile/controls.cfg`) or by editing the 6 default fields at the top of `src/backend/ctr_controls.hpp`.
 
 ---
 

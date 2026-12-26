@@ -1,6 +1,8 @@
 #ifndef RD_CTR_BOTTOM_UI_HPP
 #define RD_CTR_BOTTOM_UI_HPP
 
+#include "backend/ctr_controls.hpp"
+
 #include <rd/core/types.hpp>
 
 #include <memory>
@@ -62,6 +64,7 @@ struct BottomUiActions {
     bool toggle_music_mute = false;
     bool toggle_pause = false;
     bool request_exit = false;
+    bool reset_controls = false;
     bool ui_dirty = false;
 };
 
@@ -79,6 +82,10 @@ class CtrBottomUi {
     BottomUiActions handle_touch(bool down, bool held, rd::u16 x, rd::u16 y, rd::u64 now_ms,
                                  bool in_race);
     void update_telemetry(const BottomUiTelemetry& t, rd::u64 now_ms);
+    void set_controls(const CtrControlMap& map) noexcept;
+    bool is_remapping() const noexcept;
+    CtrAction remapping_action() const noexcept;
+    void finish_remap() noexcept;
     void mark_dirty() noexcept;
     bool needs_redraw() const noexcept;
     void consume_redraw() noexcept;

@@ -191,6 +191,65 @@ void morton_swizzle_rect(const rd::u8* src, rd::u32 src_w, rd::u32 src_h, rd::u3
     }
 }
 
+// Fast dirty-tile 8x8 Morton swizzle for 320x200 indexed layers into 512x256 textures.
+// Padding tiles (tx >= 40 or ty >= 25) remain permanently cleared from ensure_ready().
+template <typename PixelT>
+void morton_swizzle_320x200_dirty(const rd::u8* src, rd::u8* prev_buf, bool& prev_valid,
+                                  const PixelT* lut, PixelT* dst) noexcept {
+    constexpr std::size_t kSrcPitch = 320u;
+    constexpr std::size_t kTilesXAct = 40u;  // 320 / 8
+    constexpr std::size_t kTilesYAct = 25u;  // 200 / 8
+    constexpr std::size_t kTilesXTex = 64u;  // 512 / 8
+
+    std::size_t dirty_ty_min = kTilesYAct;
+    std::size_t dirty_ty_max = 0u;
+
+    for (std::size_t ty = 0; ty < kTilesYAct; ++ty) {
+        PixelT* tile_row = dst + ty * kTilesXTex * 64u;
+        const std::size_t sy_base = ty * 8u;
+        bool row_dirty = false;
+        for (std::size_t tx = 0; tx < kTilesXAct; ++tx) {
+            const std::size_t sx_base = tx * 8u;
+            if (prev_valid) {
+                uint32_t diff = 0u;
+                for (std::size_t ly = 0; ly < 8u; ++ly) {
+                    const std::size_t off = (sy_base + ly) * kSrcPitch + sx_base;
+                    uint32_t a0 = 0, a1 = 0, b0 = 0, b1 = 0;
+                    std::memcpy(&a0, src + off, 4);
+                    std::memcpy(&a1, src + off + 4, 4);
+                    std::memcpy(&b0, prev_buf + off, 4);
+                    std::memcpy(&b1, prev_buf + off + 4, 4);
+                    diff |= (a0 ^ b0) | (a1 ^ b1);
+                }
+                if (diff == 0u) continue;
+            }
+            PixelT* tile = tile_row + tx * 64u;
+            for (std::size_t ly = 0; ly < 8u; ++ly) {
+                const std::size_t off = (sy_base + ly) * kSrcPitch + sx_base;
+                const rd::u8* srow = src + off;
+                std::memcpy(prev_buf + off, srow, 8u);
+                const rd::u8* mrow = kMortonLut.data() + ly * 8u;
+                for (std::size_t lx = 0; lx < 8u; ++lx) {
+                    tile[mrow[lx]] = lut[srow[lx]];
+                }
+            }
+            row_dirty = true;
+        }
+        if (row_dirty) {
+            if (ty < dirty_ty_min) dirty_ty_min = ty;
+            dirty_ty_max = ty;
+        }
+    }
+    prev_valid = true;
+
+    if (dirty_ty_min <= dirty_ty_max) {
+        PixelT* flush_ptr = dst + dirty_ty_min * kTilesXTex * 64u;
+        const std::size_t flush_bytes =
+            (dirty_ty_max - dirty_ty_min + 1u) * kTilesXTex * 64u * sizeof(PixelT);
+        GSPGPU_FlushDataCache(flush_ptr, static_cast<::u32>(flush_bytes));
+    }
+}
+
 bool upload_tex_2d(C3D_Tex& tex, uint16_t tw, uint16_t th, GPU_TEXCOLOR fmt,
                    const void* morton_src, std::size_t bytes,
                    GPU_TEXTURE_WRAP_PARAM wrap, GPU_TEXTURE_FILTER_PARAM filter,
@@ -259,6 +318,14 @@ struct MenuBatch {
     C3D_Tex* tex = nullptr;
     rd::i32 mvp_idx = -1; // -1 = identity
     int pass = 0;         // 0=backdrop, 1=panel, 2=overlay, 3=3d_cars, 4=wipe
+};
+
+struct CarTri {
+    MenuDrawState state = MenuDrawState::solid_opaque_3d;
+    C3D_Tex* tex = nullptr;
+    PicaVert v0{};
+    PicaVert v1{};
+    PicaVert v2{};
 };
 
 struct CachedPage {
@@ -431,6 +498,10 @@ struct CtrMenuRendererPica::Impl {
     bool overlay_hash_valid = false;
     bool panel_upload_pending = false;
     bool overlay_upload_pending = false;
+    std::vector<rd::u8> prev_panel_pixels;
+    bool prev_panel_valid = false;
+    std::vector<rd::u8> prev_overlay_pixels;
+    bool prev_overlay_valid = false;
 
     std::deque<CachedPage> pages;
     C3D_Tex* bd_page_lut[64][3]{};
@@ -464,6 +535,8 @@ struct CtrMenuRendererPica::Impl {
     std::vector<ObjectMvp> car_mvps;
     std::vector<float> car_focus_w;
     std::vector<std::array<float, 3>> car_verts_scratch;
+    std::vector<CarTri> car_opaque_tris;
+    std::vector<CarTri> car_blend_tris;
     ::u32 vp_px = 0, vp_py = 0, vp_pw = 240, vp_ph = 320;
     bool vp_scissor = false;
     PicaMenuStats stats{};
@@ -510,12 +583,20 @@ struct CtrMenuRendererPica::Impl {
         overlay_hash_valid = false;
         panel_upload_pending = false;
         overlay_upload_pending = false;
+        prev_panel_pixels.clear();
+        prev_panel_pixels.shrink_to_fit();
+        prev_panel_valid = false;
+        prev_overlay_pixels.clear();
+        prev_overlay_pixels.shrink_to_fit();
+        prev_overlay_valid = false;
         tables_valid = false;
         car_trans_valid = false;
         resources_ready = false;
         batches.clear();
         car_mvps.clear();
         car_focus_w.clear();
+        car_opaque_tris.clear();
+        car_blend_tris.clear();
     }
 
     void update_filter_all(bool linear) {
@@ -587,6 +668,8 @@ struct CtrMenuRendererPica::Impl {
         tables_valid = true;
         panel_hash_valid = false;
         overlay_hash_valid = false;
+        prev_panel_valid = false;
+        prev_overlay_valid = false;
     }
 
     C3D_Tex* get_or_upload_page(const rd::gfx::LisaTextures& textures, rd::u8 group,
@@ -835,6 +918,11 @@ bool CtrMenuRendererPica::ensure_ready(const rd::EngineContext& ctx, bool linear
     C3D_TexSetFilter(&impl_->overlay_tex, f, f);
     std::fill_n(static_cast<uint32_t*>(impl_->overlay_tex.data), 512u * 256u, uint32_t{0x000000FFu});
     GSPGPU_FlushDataCache(impl_->overlay_tex.data, 512u * 256u * sizeof(uint32_t));
+
+    impl_->prev_panel_pixels.assign(320u * 200u, 0u);
+    impl_->prev_panel_valid = false;
+    impl_->prev_overlay_pixels.assign(320u * 200u, 0u);
+    impl_->prev_overlay_valid = false;
 
     // Pre-upload backdrop & car model textures into VRAM (with FCRAM fallback).
     void* staging = linearAlloc(kStagingBytes);
@@ -1089,6 +1177,8 @@ bool CtrMenuRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                 verts[vi] = {static_cast<float>(vx), static_cast<float>(vy), static_cast<float>(vz)};
             }
             const rd::u16 sheet_idx = static_cast<rd::u16>(obj.binding.texture_sheet);
+            impl_->car_opaque_tris.clear();
+            impl_->car_blend_tris.clear();
             for (rd::u32 fi = 0; fi < pcount; ++fi) {
                 rd::u32 header = 0;
                 if (!read_u32_ptr(cur, end, header)) break;
@@ -1116,16 +1206,18 @@ bool CtrMenuRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                     const auto& p2 = verts[vi[2]];
                     if (op == 20) {
                         const auto& e = impl_->car_trans_u8[cidx];
-                        impl_->emit_tri(vbo_dst, vert_count, 3, MenuDrawState::solid_blend_3d, nullptr, mvp_idx,
-                                        PicaVert{p0[0], p0[1], p0[2], 1, 0, 0, e[0], e[1], e[2], e[3]},
-                                        PicaVert{p1[0], p1[1], p1[2], 1, 0, 0, e[0], e[1], e[2], e[3]},
-                                        PicaVert{p2[0], p2[1], p2[2], 1, 0, 0, e[0], e[1], e[2], e[3]});
+                        impl_->car_blend_tris.push_back(CarTri{
+                            MenuDrawState::solid_blend_3d, nullptr,
+                            PicaVert{p0[0], p0[1], p0[2], 1, 0, 0, e[0], e[1], e[2], e[3]},
+                            PicaVert{p1[0], p1[1], p1[2], 1, 0, 0, e[0], e[1], e[2], e[3]},
+                            PicaVert{p2[0], p2[1], p2[2], 1, 0, 0, e[0], e[1], e[2], e[3]}});
                     } else {
                         const auto col = pal[cidx];
-                        impl_->emit_tri(vbo_dst, vert_count, 3, MenuDrawState::solid_opaque_3d, nullptr, mvp_idx,
-                                        PicaVert{p0[0], p0[1], p0[2], 1, 0, 0, col.r, col.g, col.b, 255},
-                                        PicaVert{p1[0], p1[1], p1[2], 1, 0, 0, col.r, col.g, col.b, 255},
-                                        PicaVert{p2[0], p2[1], p2[2], 1, 0, 0, col.r, col.g, col.b, 255});
+                        impl_->car_opaque_tris.push_back(CarTri{
+                            MenuDrawState::solid_opaque_3d, nullptr,
+                            PicaVert{p0[0], p0[1], p0[2], 1, 0, 0, col.r, col.g, col.b, 255},
+                            PicaVert{p1[0], p1[1], p1[2], 1, 0, 0, col.r, col.g, col.b, 255},
+                            PicaVert{p2[0], p2[1], p2[2], 1, 0, 0, col.r, col.g, col.b, 255}});
                     }
                 } else {
                     rd::i32 uv[6]{};
@@ -1146,11 +1238,31 @@ bool CtrMenuRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                     const auto& p0 = verts[vi[0]];
                     const auto& p1 = verts[vi[1]];
                     const auto& p2 = verts[vi[2]];
-                    impl_->emit_tri(vbo_dst, vert_count, 3, st, tex, mvp_idx,
-                                    PicaVert{p0[0], p0[1], p0[2], 1, pack_uv_fp16_s16(uv[0]), pack_uv_fp16_s16(65536 - uv[1]), 255, 255, 255, 255},
-                                    PicaVert{p1[0], p1[1], p1[2], 1, pack_uv_fp16_s16(uv[2]), pack_uv_fp16_s16(65536 - uv[3]), 255, 255, 255, 255},
-                                    PicaVert{p2[0], p2[1], p2[2], 1, pack_uv_fp16_s16(uv[4]), pack_uv_fp16_s16(65536 - uv[5]), 255, 255, 255, 255});
+                    CarTri tri{
+                        st, tex,
+                        PicaVert{p0[0], p0[1], p0[2], 1, pack_uv_fp16_s16(uv[0]), pack_uv_fp16_s16(65536 - uv[1]), 255, 255, 255, 255},
+                        PicaVert{p1[0], p1[1], p1[2], 1, pack_uv_fp16_s16(uv[2]), pack_uv_fp16_s16(65536 - uv[3]), 255, 255, 255, 255},
+                        PicaVert{p2[0], p2[1], p2[2], 1, pack_uv_fp16_s16(uv[4]), pack_uv_fp16_s16(65536 - uv[5]), 255, 255, 255, 255},
+                    };
+                    if (opaque || cutout) {
+                        impl_->car_opaque_tris.push_back(tri);
+                    } else {
+                        impl_->car_blend_tris.push_back(tri);
+                    }
                 }
+            }
+            // DepthTest is enabled for Pass 3: sort opaque/cutout car triangles by (state, tex)
+            // to collapse ~300 alternating mesh batches down to ~10-15 draw calls per car.
+            std::stable_sort(impl_->car_opaque_tris.begin(), impl_->car_opaque_tris.end(),
+                             [](const CarTri& a, const CarTri& b) {
+                                 if (a.state != b.state) return static_cast<rd::u8>(a.state) < static_cast<rd::u8>(b.state);
+                                 return a.tex < b.tex;
+                             });
+            for (const auto& t : impl_->car_opaque_tris) {
+                impl_->emit_tri(vbo_dst, vert_count, 3, t.state, t.tex, mvp_idx, t.v0, t.v1, t.v2);
+            }
+            for (const auto& t : impl_->car_blend_tris) {
+                impl_->emit_tri(vbo_dst, vert_count, 3, t.state, t.tex, mvp_idx, t.v0, t.v1, t.v2);
             }
         }
     }
@@ -1193,18 +1305,20 @@ void CtrMenuRendererPica::commit_gpu_uploads(const rd::EngineContext& ctx, bool 
     if (!need_panel && !need_overlay) return;
 
     const ::u64 t0 = svcGetSystemTick();
-    if (need_panel) {
-        morton_swizzle_rect(ctx.menu_graphics.panel_layer.data(), 320u, 200u, 320u,
-                            impl_->panel_lut_rgba4.data(),
-                            static_cast<uint16_t*>(impl_->panel_tex.data), 512u, 256u);
-        GSPGPU_FlushDataCache(impl_->panel_tex.data, 512u * 256u * sizeof(uint16_t));
+    if (need_panel && impl_->prev_panel_pixels.size() == 320u * 200u) {
+        morton_swizzle_320x200_dirty(ctx.menu_graphics.panel_layer.data(),
+                                     impl_->prev_panel_pixels.data(),
+                                     impl_->prev_panel_valid,
+                                     impl_->panel_lut_rgba4.data(),
+                                     static_cast<uint16_t*>(impl_->panel_tex.data));
         impl_->panel_upload_pending = false;
     }
-    if (need_overlay) {
-        morton_swizzle_rect(ctx.primary_surface.pixels.data(), 320u, 200u, 320u,
-                            impl_->menu_shade_lut_rgba8.data(),
-                            static_cast<uint32_t*>(impl_->overlay_tex.data), 512u, 256u);
-        GSPGPU_FlushDataCache(impl_->overlay_tex.data, 512u * 256u * sizeof(uint32_t));
+    if (need_overlay && impl_->prev_overlay_pixels.size() == 320u * 200u) {
+        morton_swizzle_320x200_dirty(ctx.primary_surface.pixels.data(),
+                                     impl_->prev_overlay_pixels.data(),
+                                     impl_->prev_overlay_valid,
+                                     impl_->menu_shade_lut_rgba8.data(),
+                                     static_cast<uint32_t*>(impl_->overlay_tex.data));
         impl_->overlay_upload_pending = false;
     }
     impl_->stats.cpu_build_ms +=
@@ -1234,91 +1348,90 @@ void CtrMenuRendererPica::draw_prepared(float eye_slider, bool flip_vbo) {
         C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
     }
 
-    auto apply_state = [](MenuDrawState st) {
-        C3D_TexEnv* env = C3D_GetTexEnv(0);
-        C3D_TexEnvInit(env);
+    int cur_texenv = -1; // 0 = primary_color, 1 = texture0 * primary_color
+    int cur_depth = -1;  // 0 = off, 1 = greater/write_all, 2 = greater/write_color
+    int cur_atest = -1;  // 0 = off, 1 = greater 0
+    int cur_blend = -1;  // 0 = opaque, 1 = panel/shade (ONE, SRC_ALPHA), 2 = alpha (SRC_ALPHA, 1-SRC_ALPHA)
+    int cur_cull = -1;   // 0 = none, 1 = back_ccw
+
+    auto apply_state = [&](MenuDrawState st) {
+        int want_texenv = 0, want_depth = 0, want_atest = 0, want_blend = 0, want_cull = 0;
         switch (st) {
             case MenuDrawState::solid_opaque_2d:
-                C3D_TexEnvSrc(env, C3D_Both, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
-                C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
-                C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
-                C3D_AlphaTest(false, GPU_ALWAYS, 0);
-                C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
-                C3D_CullFace(GPU_CULL_NONE);
+                want_texenv = 0; want_depth = 0; want_atest = 0; want_blend = 0; want_cull = 0;
                 break;
             case MenuDrawState::solid_blend_2d:
-                C3D_TexEnvSrc(env, C3D_Both, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
-                C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
-                C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
-                C3D_AlphaTest(false, GPU_ALWAYS, 0);
-                C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_SRC_ALPHA, GPU_ZERO, GPU_ONE);
-                C3D_CullFace(GPU_CULL_NONE);
+                want_texenv = 0; want_depth = 0; want_atest = 0; want_blend = 1; want_cull = 0;
                 break;
             case MenuDrawState::tex_opaque_2d:
-                C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
-                C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
-                C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
-                C3D_AlphaTest(false, GPU_ALWAYS, 0);
-                C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
-                C3D_CullFace(GPU_CULL_NONE);
+                want_texenv = 1; want_depth = 0; want_atest = 0; want_blend = 0; want_cull = 0;
                 break;
             case MenuDrawState::tex_blend_2d:
-                C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
-                C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
-                C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
-                C3D_AlphaTest(false, GPU_ALWAYS, 0);
-                C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_SRC_ALPHA, GPU_ZERO, GPU_ONE);
-                C3D_CullFace(GPU_CULL_NONE);
+                want_texenv = 1; want_depth = 0; want_atest = 0; want_blend = 1; want_cull = 0;
                 break;
             case MenuDrawState::tex_cutout_2d:
-                C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
-                C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
-                C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
-                C3D_AlphaTest(true, GPU_GREATER, 0);
-                C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA,
-                               GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
-                C3D_CullFace(GPU_CULL_NONE);
+                want_texenv = 1; want_depth = 0; want_atest = 1; want_blend = 2; want_cull = 0;
                 break;
             case MenuDrawState::solid_opaque_3d:
-                C3D_TexEnvSrc(env, C3D_Both, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
-                C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
-                C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
-                C3D_AlphaTest(false, GPU_ALWAYS, 0);
-                C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
-                C3D_CullFace(GPU_CULL_BACK_CCW);
+                want_texenv = 0; want_depth = 1; want_atest = 0; want_blend = 0; want_cull = 1;
                 break;
             case MenuDrawState::solid_blend_3d:
-                C3D_TexEnvSrc(env, C3D_Both, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
-                C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
-                C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_COLOR);
-                C3D_AlphaTest(false, GPU_ALWAYS, 0);
-                C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_SRC_ALPHA, GPU_ZERO, GPU_ONE);
-                C3D_CullFace(GPU_CULL_BACK_CCW);
+                want_texenv = 0; want_depth = 2; want_atest = 0; want_blend = 1; want_cull = 1;
                 break;
             case MenuDrawState::tex_opaque_3d:
-                C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
-                C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
-                C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
-                C3D_AlphaTest(false, GPU_ALWAYS, 0);
-                C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
-                C3D_CullFace(GPU_CULL_BACK_CCW);
+                want_texenv = 1; want_depth = 1; want_atest = 0; want_blend = 0; want_cull = 1;
                 break;
             case MenuDrawState::tex_cutout_3d:
-                C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
-                C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
-                C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
-                C3D_AlphaTest(true, GPU_GREATER, 0);
-                C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
-                C3D_CullFace(GPU_CULL_BACK_CCW);
+                want_texenv = 1; want_depth = 1; want_atest = 1; want_blend = 0; want_cull = 1;
                 break;
             case MenuDrawState::tex_blend_3d:
+                want_texenv = 1; want_depth = 2; want_atest = 0; want_blend = 1; want_cull = 1;
+                break;
+        }
+        if (want_texenv != cur_texenv) {
+            C3D_TexEnv* env = C3D_GetTexEnv(0);
+            C3D_TexEnvInit(env);
+            if (want_texenv == 0) {
+                C3D_TexEnvSrc(env, C3D_Both, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+                C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+            } else {
                 C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
                 C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
+            }
+            cur_texenv = want_texenv;
+        }
+        if (want_depth != cur_depth) {
+            if (want_depth == 0) {
+                C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+            } else if (want_depth == 1) {
+                C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
+            } else {
                 C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_COLOR);
+            }
+            cur_depth = want_depth;
+        }
+        if (want_atest != cur_atest) {
+            if (want_atest == 0) {
                 C3D_AlphaTest(false, GPU_ALWAYS, 0);
+            } else {
+                C3D_AlphaTest(true, GPU_GREATER, 0);
+            }
+            cur_atest = want_atest;
+        }
+        if (want_blend != cur_blend) {
+            if (want_blend == 0) {
+                C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+            } else if (want_blend == 1) {
                 C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_SRC_ALPHA, GPU_ZERO, GPU_ONE);
-                C3D_CullFace(GPU_CULL_BACK_CCW);
-                break;
+            } else {
+                C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA,
+                               GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
+            }
+            cur_blend = want_blend;
+        }
+        if (want_cull != cur_cull) {
+            C3D_CullFace(want_cull == 0 ? GPU_CULL_NONE : GPU_CULL_BACK_CCW);
+            cur_cull = want_cull;
         }
     };
 
@@ -1326,7 +1439,6 @@ void CtrMenuRendererPica::draw_prepared(float eye_slider, bool flip_vbo) {
     MenuDrawState cur_state = MenuDrawState::solid_opaque_2d;
     C3D_Tex* cur_tex = nullptr;
     rd::i32 cur_mvp = -2;
-    int prev_pass = 0;
     float cur_st_x = 0.0f;
     float cur_st_y = 0.0f;
     auto set_stereo = [&](float sx, float sy) {
@@ -1340,10 +1452,6 @@ void CtrMenuRendererPica::draw_prepared(float eye_slider, bool flip_vbo) {
     for (std::size_t bi = 0; bi < impl_->batches.size(); ++bi) {
         const auto& b = impl_->batches[bi];
         if (b.count == 0) continue;
-        if (b.pass != prev_pass) {
-            C3D_FrameSplit(0);
-            prev_pass = b.pass;
-        }
         if (b.pass == 0) {
             // Keep Pass 0 solid background clear unshifted; recess animated track backdrop behind UI.
             const bool is_bg_clear = (bi == 0 && b.state == MenuDrawState::solid_opaque_2d && b.count == 6);

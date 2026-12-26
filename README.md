@@ -1,6 +1,6 @@
 # Racing Dynamite 3DS
 
-Nintendo 3DS port of *Ignition* (1997), built on top of the unmodified OS-free C++20 `rd_core` engine from [F1r3f0x/RacingDynamite](https://github.com/F1r3f0x/RacingDynamite) via the `upstream/` Git submodule. Targets both **Old 3DS / 2DS** and **New 3DS / New 2DS XL** (automatic 804 MHz + L2 speedup on New 3DS).
+Nintendo 3DS port of *Ignition* (1997) with PICA200 hardware 3D rendering, Hor+ `400×240` widescreen, hardware Stereoscopic 3D (menus, races, pause, and results), and dual-channel `ndsp` audio, built on top of the unmodified OS-free C++20 `rd_core` engine from [F1r3f0x/RacingDynamite](https://github.com/F1r3f0x/RacingDynamite) via the `upstream/` Git submodule. Targets both **Old 3DS / 2DS** and **New 3DS / New 2DS XL** (automatic 804 MHz + L2 speedup on New 3DS).
 
 Original retail game assets are required and are not included in this repository.
 
@@ -66,18 +66,20 @@ sdmc:/3ds/RacingDynamite/
 
 Default profile uses Ignition's analog **Joystick Mode 1** so menus, triggers, and driving work out of the box:
 
-| 3DS Input | Racing | Menus / Pause / Results |
+| 3DS Input | Racing (Default — Remappable) | Menus / Pause / Results |
 | :--- | :--- | :--- |
 | **Circle Pad** | Analog steering (15% deadzone) | Navigate menus |
 | **D-Pad** | Digital steering | Navigate menus |
-| **`A` / `R`** | Accelerate | Confirm / localized `Yes` (`A`) |
-| **`B` / `L`** | Brake / Reverse | Back / `No` (`B`) |
-| **`Y`** | Turbo boost & horn | — |
-| **`X`** | Rear view | — |
+| **`A`** | Accelerate | Confirm / localized `Yes` (`A`) |
+| **`B`** | Brake / Reverse | Back / `No` (`B`) |
+| **`R`** | Turbo boost & horn | — |
+| **`L`** | Look back (rear view) | — |
+| **`Y`** | Shift Up (manual gearbox) | — |
+| **`X`** | Shift Down (manual gearbox) | — |
 | **`START`** | Pause / Resume | Skip intro / Cancel / Back (`Esc`) |
 | **`SELECT`** | Cycle camera / toggle debug overlay | Cycle results camera (`Tab`) / debug overlay |
 | **`SELECT + L / R`** | Toggle Hor+ Full / 4:3 aspect and Linear / Nearest filter | Same |
-| **Touch Screen** | Companion dashboard (Race HUD / Telemetry / Controls) + Render (`PICA 3D`/`Software`), Aspect (`Hor+ Full`/`4:3`), Music Mute, Pause, two-tap Exit | Same + native 3DS keyboard (`swkbd`) when editing driver names |
+| **Touch Screen** | Companion dashboard (Telemetry / live Controls Remapper saved to `profile/controls.cfg`) + Render (`PICA 3D`/`Software`), Aspect (`Hor+ Full`/`4:3`), Music Mute, Pause, two-tap Exit | Same + native 3DS keyboard (`swkbd`) when editing driver names |
 | **3D Depth Slider** | Live hardware Stereoscopic 3D (`GFX_LEFT` + `GFX_RIGHT`) | Stereoscopic 3D backdrop & spinning 3D cars |
 | **`L + R + START + SELECT`** | Exit to Homebrew Launcher | Exit to Homebrew Launcher |
 

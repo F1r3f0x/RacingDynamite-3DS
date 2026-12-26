@@ -27,6 +27,7 @@ if(NINTENDO_3DS)
         src/backend/ctr_backend.cpp
         src/backend/ctr_bottom_ui.cpp
         src/backend/ctr_cd_audio.cpp
+        src/backend/ctr_controls.cpp
         src/backend/ctr_log.cpp
         src/backend/ctr_menu_pica.cpp
         src/backend/ctr_profile.cpp

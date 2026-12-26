@@ -109,6 +109,19 @@ void CtrInput::poll() {
     if (select_held && (down & KEY_R)) filter_toggle_ = true;
     if (select_held && (down & KEY_X)) screenshot_requested_ = true;
 
+    if (hints_.remap_capture) {
+        CtrButton pressed = CtrButton::a;
+        if (ctr_first_pressed_button(down, pressed)) {
+            has_remapped_btn_ = true;
+            remapped_btn_ = pressed;
+        }
+        // Keep game keys released while capturing a remap button press.
+        for (unsigned code = 1; code < held_keys_.size(); ++code) {
+            if (held_keys_[code]) sync_key(static_cast<rd::u8>(code), false);
+        }
+        return;
+    }
+
     const bool driving = hints_.in_race && !hints_.confirm_prompt && !hints_.results_advance;
 
     std::array<bool, 256> next{};
@@ -126,6 +139,34 @@ void CtrInput::poll() {
         }
         if ((held & KEY_B) != 0) {
             next[hints_.confirm_prompt ? kScanN : kScanEsc] = true;
+        }
+    } else {
+        const ::u32 drive_held = select_held ? (held & ~(KEY_L | KEY_R | KEY_X)) : held;
+        // Manual gearbox shift up/down (works in both Analog Joystick Mode 1 and Keyboard mode).
+        if (hints_.p1_keys[4] && (drive_held & ctr_button_mask(controls_.shift_up)) != 0u) {
+            next[hints_.p1_keys[4]] = true;
+        }
+        if (hints_.p1_keys[5] && (drive_held & ctr_button_mask(controls_.shift_down)) != 0u) {
+            next[hints_.p1_keys[5]] = true;
+        }
+        if (hints_.keyboard_mode) {
+            const float steer = rescale_cpad(cpad_x_);
+            const bool steer_l = ((held & KEY_DLEFT) != 0) || (steer < -0.25f);
+            const bool steer_r = ((held & KEY_DRIGHT) != 0) || (steer > 0.25f);
+            if (hints_.p1_keys[0] && steer_l) next[hints_.p1_keys[0]] = true;
+            if (hints_.p1_keys[1] && steer_r) next[hints_.p1_keys[1]] = true;
+            if (hints_.p1_keys[2] && (drive_held & ctr_button_mask(controls_.accelerate)) != 0u) {
+                next[hints_.p1_keys[2]] = true;
+            }
+            if (hints_.p1_keys[3] && (drive_held & ctr_button_mask(controls_.brake)) != 0u) {
+                next[hints_.p1_keys[3]] = true;
+            }
+            if (hints_.p1_keys[6] && (drive_held & ctr_button_mask(controls_.turbo)) != 0u) {
+                next[hints_.p1_keys[6]] = true;
+            }
+            if (hints_.p1_keys[7] && (drive_held & ctr_button_mask(controls_.rear_view)) != 0u) {
+                next[hints_.p1_keys[7]] = true;
+            }
         }
     }
 
@@ -151,15 +192,18 @@ rd::hal::AnalogAxes CtrInput::axes(rd::u32 device_index) const noexcept {
     const bool dpad_r = (held_buttons_ & KEY_DRIGHT) != 0;
     if (dpad_l != dpad_r) steer = dpad_l ? -1.0f : 1.0f;
 
-    const bool driving = hints_.in_race && !hints_.confirm_prompt && !hints_.results_advance;
+    const bool driving = !hints_.remap_capture && hints_.in_race && !hints_.confirm_prompt &&
+                         !hints_.results_advance;
     if (!driving) {
         return rd::hal::AnalogAxes{steer, 0.0f, 0.0f, 0u, true};
     }
 
-    const bool gas = (held_buttons_ & (KEY_A | KEY_R | KEY_ZR)) != 0;
-    const bool brake = (held_buttons_ & (KEY_B | KEY_L | KEY_ZL)) != 0;
-    const rd::u32 turbo = (held_buttons_ & KEY_Y) ? 1u : 0u;
-    const rd::u32 rear = (held_buttons_ & KEY_X) ? 2u : 0u;
+    const ::u32 drive_held =
+        (held_buttons_ & KEY_SELECT) ? (held_buttons_ & ~(KEY_L | KEY_R | KEY_X)) : held_buttons_;
+    const bool gas = (drive_held & ctr_button_mask(controls_.accelerate)) != 0u;
+    const bool brake = (drive_held & ctr_button_mask(controls_.brake)) != 0u;
+    const rd::u32 turbo = (drive_held & ctr_button_mask(controls_.turbo)) ? 1u : 0u;
+    const rd::u32 rear = (drive_held & ctr_button_mask(controls_.rear_view)) ? 2u : 0u;
 
     return rd::hal::AnalogAxes{steer, gas ? 1.0f : 0.0f, brake ? 1.0f : 0.0f, turbo | rear, true};
 }

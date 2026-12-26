@@ -127,7 +127,7 @@ void CtrAutoTest::before_tick(const rd::EngineContext& ctx, CtrInput& input) {
         switch (stage_) {
             case Stage::race_drive:
                 if (ctx.game.in_race && !ctx.platform.race_paused) {
-                    held = KEY_A | KEY_R;
+                    held = KEY_A;
                 }
                 break;
             default:
@@ -340,7 +340,7 @@ void CtrAutoTest::after_tick(rd::Engine& engine, const CtrVideoC3d& video, const
             if (ctx.platform.race_paused != 0) {
                 pause_reached_ = true;
                 if (stage_ticks_ >= 5) {
-                    capture_frame(video, "05_pause.ppm");
+                    capture_frame(video, "05_pause.ppm", pica_enabled);
                     if (profile.save_count() == 0) {
                         profile.store(engine);
                     }

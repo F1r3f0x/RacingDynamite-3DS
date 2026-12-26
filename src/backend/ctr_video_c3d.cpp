@@ -560,18 +560,21 @@ void CtrVideoC3d::present_pica_race(
         C3D_FrameSplit(0);
         C2D_Prepare();
         if (need_legacy_hud) {
+            const bool exact_1to1 = (impl_->hud_w == 320u && impl_->hud_h == 200u);
+            const GPU_TEXTURE_FILTER_PARAM hud_filt =
+                exact_1to1 ? GPU_NEAREST : (impl_->linear_filter ? GPU_LINEAR : GPU_NEAREST);
+            C3D_TexSetFilter(&impl_->hud_tex, hud_filt, hud_filt);
             auto draw_legacy_on = [&](C3D_RenderTarget* tgt) {
                 C2D_SceneBegin(tgt);
                 C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
                 C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_SRC_ALPHA, GPU_ZERO, GPU_ONE);
-                // Composite Results overlay aspect-correct 4:3 centered over full Hor+ 3D track.
+                // Composite 320x200 Pause/Results overlay at crisp 1:1 native pixels centered on 400x240.
                 const float x = 40.0f;
-                const float dest_w = 320.0f;
-                const float dest_h = 240.0f;
+                const float y = exact_1to1 ? 20.0f : 0.0f;
+                const float scale_x = exact_1to1 ? 1.0f : (320.0f / static_cast<float>(impl_->hud_w));
+                const float scale_y = exact_1to1 ? 1.0f : (240.0f / static_cast<float>(impl_->hud_h));
                 const C2D_Image hud_img{&impl_->hud_tex, &impl_->hud_subtex};
-                C2D_DrawImageAt(hud_img, x, 0.0f, 0.5f, nullptr,
-                                dest_w / static_cast<float>(impl_->hud_w),
-                                dest_h / static_cast<float>(impl_->hud_h));
+                C2D_DrawImageAt(hud_img, x, y, 0.5f, nullptr, scale_x, scale_y);
                 C2D_Flush();
             };
             draw_legacy_on(impl_->top_target);

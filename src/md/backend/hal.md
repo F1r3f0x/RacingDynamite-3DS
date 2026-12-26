@@ -11,14 +11,15 @@ Covers the non-video HAL implementations in `src/backend/`.
 - Keep reads rooted at `sdmc:/3ds/RacingDynamite/data/` and writes rooted at `sdmc:/3ds/RacingDynamite/profile/`.
 - Cache directory listings in memory during loads. Repeated SD card `stat()` calls slow track loading noticeably on real hardware.
 
-## Input (`IInputSource`) & Native Keyboard (`src/backend/ctr_swkbd.*`)
+## Input (`IInputSource`) & Remappable Controls (`src/backend/ctr_controls.*`, `src/backend/ctr_swkbd.*`)
 - Poll via `hidScanInput()`, `hidCircleRead()`, and `hidTouchRead()`. Apply a 15% Circle Pad deadzone (`24 / 156`) to match Linux.
 - Expose touch state (`touch_down`, `touch_held`, `touch_x`, `touch_y`, suppressed during scripted autotest), `inject_key_tap(pc_scancode)` (used by the bottom-screen Pause button and `swkbd` commit/cancel), and `request_quit()`.
+- `CtrControlMap` (`src/backend/ctr_controls.*`, keeping `<3ds.h>` out of `.hpp`) is the single source of truth for the 6 remappable racing actions (`accelerate`, `brake`, `turbo`, `rear_view`, `shift_up`, `shift_down`) across bindable buttons (`A`, `B`, `X`, `Y`, `L`, `R`, `ZL`, `ZR`), with auto-swapping on collision and human-readable persistence in `sdmc:/3ds/RacingDynamite/profile/controls.cfg`.
 - `show_name_keyboard()` (`src/backend/ctr_swkbd.*`) invokes libctru's native `SWKBD_TYPE_WESTERN` applet (max 14 chars, `SWKBD_NOTEMPTY_NOTBLANK`), sanitizes input to Ignition's uppercase ASCII charset, and lets `main.cpp` commit into `MenuState` via `draft_name` + synthetic `Enter` (`28`) without touching `upstream/`.
-- Separate active driving (`in_race && !paused && results_page == 0`) from menus/prompts so `A`/`B` and `D-Pad` do not double-trigger:
-  - **Driving**: `A`/`R`/`ZR` = gas, `B`/`L`/`ZL` = brake/reverse, `Y` = turbo/horn (button bit 0), `X` = rear view (button bit 1), `START` = Esc (`1`), `SELECT` = Tab (`15`).
+- Separate active driving (`in_race && !paused && results_page == 0`) from menus/prompts and remap capture (`remap_capture`, which intercepts the next physical button press for the bottom-screen remapper without forwarding it to the game):
+  - **Driving (default layout, editable in `ctr_controls.hpp` or live on the bottom screen)**: `A` = Accelerate, `B` = Brake, `R` = Turbo/Horn (button bit 0), `L` = Look Back / Rear View (button bit 1), `Y` = Shift Up (`p1_keys[4]`), `X` = Shift Down (`p1_keys[5]`), `START` = Esc (`1`), `SELECT` = Tab (`15`). Manual Shift Up/Down emits Player 1's DirectInput scancodes even in Analog Joystick Mode 1 (which `rd_core`'s `driving.cpp` honors when Manual Gearbox is enabled), and `keyboard_mode` mirrors all 6 actions + steering onto `p1_keys[0..7]`.
   - **Menus / Prompts / Results**: emit DirectInput scancodes (`Up=200`, `Down=208`, `Left=203`, `Right=205`, `Enter=28`, `Esc=1`, `N=49`, localized `confirm_yes_scan`) mirroring Linux `GamepadUiHints`, while zeroing analog throttle/brake/buttons.
-- Hotkeys: `SELECT + L` toggles 4:3/Full aspect, `SELECT + R` toggles Linear/Nearest filter, `L + R + START + SELECT` exits cleanly to Homebrew Launcher.
+- Hotkeys: `SELECT + L` toggles 4:3/Hor+ Full aspect, `SELECT + R` toggles Linear/Nearest filter, `SELECT + X` captures screenshots, `L + R + START + SELECT` exits cleanly to Homebrew Launcher (`SELECT`-chorded `L`/`R`/`X` are suppressed from driving actions).
 
 ## Audio (`IAudioOutput` — `src/backend/ctr_audio.*`)
 - Uses `rd_core`'s bit-exact software SFX mixer (`engine.mix_audio()`) streaming onto **`ndsp` Channel `0`** (`NDSP_FORMAT_STEREO_PCM16`, `NDSP_INTERP_POLYPHASE`, `NDSP_CLIP_SOFT`, `0.75f` mix gain for headroom alongside Music Channel `1` at `0.55f`; PIMPL wrapper keeps `<3ds.h>` out of `ctr_audio.hpp`).

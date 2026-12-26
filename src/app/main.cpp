@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <span>
 #include <string>
 #include <sys/stat.h>
 
@@ -52,6 +53,42 @@ void wait_for_start_exit(const char* title, const char* line1, const char* line2
         gfxSwapBuffers();
         gspWaitForVBlank();
     }
+}
+
+void enforce_pica_graphics_options(rd::EngineContext& ctx, bool pica_enabled) noexcept {
+    constexpr rd::u32 kPicaLockedGraphicsMask = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3);
+    ctx.menu.locked_graphics_mask = pica_enabled ? kPicaLockedGraphicsMask : 0u;
+    if (!pica_enabled) return;
+    ctx.menu.values[10][0] = 0; // Resolution: 320x200
+    ctx.menu.values[10][1] = 3; // Screen Size: Full (screen_size = 3 - values[10][1])
+    ctx.menu.values[10][2] = 0; // Mipmap: Off (PICA200 always uploads mip 0)
+    ctx.menu.values[10][3] = 1; // Persp. Correction: On (always hardware perspective-correct)
+    ctx.world.settings.resolution_mode = 0;
+    ctx.world.settings.screen_size = 0;
+    ctx.world.settings.mipmapping_enabled = 0;
+    ctx.world.settings.perspective_detail = 1;
+    if (ctx.menu.active_page == 10 && ctx.menu.selected_item < 4) {
+        ctx.menu.selected_item = ctx.menu.previous_selection = ctx.menu.selections[10] = 4;
+        ctx.menu.motion.redraw = 1;
+    }
+}
+
+uint32_t fnv1a_pixels_hash(std::span<const rd::u8> pixels) noexcept {
+    uint32_t h = 2166136261u;
+    const std::size_t words = pixels.size() >> 2;
+    const rd::u8* p = pixels.data();
+    for (std::size_t i = 0; i < words; ++i, p += 4) {
+        uint32_t w = 0;
+        std::memcpy(&w, p, 4);
+        h ^= w;
+        h *= 16777619u;
+    }
+    const std::size_t tail = pixels.size() & 3u;
+    for (std::size_t i = 0; i < tail; ++i) {
+        h ^= static_cast<uint32_t>(p[i]);
+        h *= 16777619u;
+    }
+    return h;
 }
 
 const char* describe_state(const rd::EngineContext& ctx) noexcept {
@@ -209,11 +246,26 @@ int main(int, char**) {
     rd::ctr::CtrProfile profile(profile_dir);
     const bool loaded_profile = profile.load(engine);
     if (!loaded_profile) {
-        // Default fresh 3DS profile to Joystick Mode 1 and 320x200.
+        // Default fresh 3DS profile to Joystick Mode 1.
         ctx->menu.values[12][2] = 1;
-        ctx->menu.values[10][0] = 0;
-        ctx->world.settings.resolution_mode = 0;
     }
+    // Always lock software-only Graphics options while PICA200 3D is active.
+    enforce_pica_graphics_options(*ctx, pica_enabled);
+
+    const std::string controls_path = std::string(profile_dir) + "/controls.cfg";
+    rd::ctr::CtrControlMap control_map = rd::ctr::CtrControlMap::defaults();
+    const bool loaded_controls = rd::ctr::load_control_map(controls_path, control_map);
+    input.set_controls(control_map);
+    bottom_ui.set_controls(control_map);
+    rd::ctr::log_printf("INIT",
+                        "controls=%s (gas=%s brk=%s trb=%s bak=%s up=%s dn=%s)",
+                        loaded_controls ? "cfg" : "default",
+                        rd::ctr::ctr_button_name(control_map.accelerate),
+                        rd::ctr::ctr_button_name(control_map.brake),
+                        rd::ctr::ctr_button_name(control_map.turbo),
+                        rd::ctr::ctr_button_name(control_map.rear_view),
+                        rd::ctr::ctr_button_name(control_map.shift_up),
+                        rd::ctr::ctr_button_name(control_map.shift_down));
     {
         const auto m = rd::ctr::query_mem_stats();
         rd::ctr::log_printf("INIT",
@@ -256,7 +308,9 @@ int main(int, char**) {
     double last_aud_ms = 0.0;
     rd::u32 last_draw_cmds = 0;
     bool was_pica_race = false;
-    bool was_results_overlay = false;
+    bool was_race_overlay = false;
+    uint32_t last_overlay_hash = 0;
+    bool was_paused_pica = false;
     bool prev_editing_name = false;
     bool save_after_name_commit = false;
     bool error_exit = false;
@@ -289,7 +343,16 @@ int main(int, char**) {
         hints.confirm_prompt = in_race && (w.pause.prompt != 0 || play_again);
         hints.results_advance = in_race && !paused && !hints.confirm_prompt &&
                                 page > 0 && page < 7 && w.settings.game_mode == 0;
+        hints.remap_capture = !autotest.active() && bottom_ui.is_remapping();
         hints.confirm_yes_scan = yes_scans[std::min<rd::u32>(5u, w.settings.language_id)];
+        if (!w.players.empty()) {
+            hints.keyboard_mode = (w.players[0].input_device == 0);
+            hints.p1_keys = w.players[0].key_bindings;
+        } else {
+            const auto& saved = ctx->menu.saved_settings();
+            hints.keyboard_mode = (saved.player_control_device[0] == 0);
+            hints.p1_keys = saved.key_bindings[0];
+        }
         input.set_ui_hints(hints);
 
         if (autotest.active()) {
@@ -297,6 +360,20 @@ int main(int, char**) {
         }
 
         input.poll();
+        if (!autotest.active() && bottom_ui.is_remapping()) {
+            rd::ctr::CtrButton new_btn = rd::ctr::CtrButton::a;
+            if (input.consume_remapped_button(new_btn)) {
+                const rd::ctr::CtrAction act = bottom_ui.remapping_action();
+                control_map.set_button(act, new_btn);
+                input.set_controls(control_map);
+                bottom_ui.set_controls(control_map);
+                bottom_ui.finish_remap();
+                rd::ctr::save_control_map(controls_path, control_map);
+                rd::ctr::log_printf("UI", "remapped %s -> %s",
+                                    rd::ctr::ctr_action_key(act),
+                                    rd::ctr::ctr_button_name(new_btn));
+            }
+        }
         if (input.consume_aspect_toggle()) {
             video.toggle_aspect();
             bottom_ui.mark_dirty();
@@ -313,6 +390,10 @@ int main(int, char**) {
         if (ui_actions.toggle_renderer && pica_ready) {
             pica_enabled = !pica_enabled;
             interp.reset();
+            enforce_pica_graphics_options(*ctx, pica_enabled);
+            if (!in_race && ctx->menu.active_page == 10) {
+                ctx->menu.motion.redraw = 1;
+            }
             if (!pica_enabled) {
                 ctx->services.skip_software_race_render = false;
                 video.set_suppress_present(false);
@@ -333,6 +414,13 @@ int main(int, char**) {
             rd::ctr::log_printf("UI", "toggle_music_mute -> %d", cd_audio.user_muted() ? 1 : 0);
         }
         if (ui_actions.toggle_pause) input.inject_key_tap(1); // Esc / START
+        if (ui_actions.reset_controls) {
+            control_map.reset_defaults();
+            input.set_controls(control_map);
+            bottom_ui.set_controls(control_map);
+            rd::ctr::save_control_map(controls_path, control_map);
+            rd::ctr::log_printf("UI", "reset controls to defaults");
+        }
         if (ui_actions.request_exit) {
             rd::ctr::log_printf("UI", "exit requested via bottom button");
             input.request_quit();
@@ -371,7 +459,7 @@ int main(int, char**) {
         audio.advance_clock(engine);
 
         const bool pica_race_active = pica_enabled && pica_ready && in_race &&
-                                      ctx->world.timing.active && !paused &&
+                                      ctx->world.timing.active &&
                                       !ctx->world.racers.empty() && !ctx->world.cameras.empty();
 
         bool ok = true;
@@ -391,14 +479,26 @@ int main(int, char**) {
                 enh_clock.enter_race_mode();
                 interp.reset();
                 prev_pica_stats = {};
+                was_paused_pica = false;
             }
             was_pica_race = true;
 
-            int steps = autotest.active() ? 1 : enh_clock.accumulate_race_ns(dt_ns);
-            const int max_steps = is_new_3ds ? 2 : 1;
-            if (!autotest.active() && steps > max_steps) {
-                steps = max_steps;
-                enh_clock.reset_accumulator();
+            if (was_paused_pica && !paused) {
+                enh_clock.enter_race_mode();
+                interp.reset();
+            }
+
+            int steps = 0;
+            if (paused) {
+                steps = 1;
+                enh_clock.advance_realtime_ns(std::min<rd::u64>(dt_ns, 50'000'000ull));
+            } else {
+                steps = autotest.active() ? 1 : enh_clock.accumulate_race_ns(dt_ns);
+                const int max_steps = is_new_3ds ? 2 : 1;
+                if (!autotest.active() && steps > max_steps) {
+                    steps = max_steps;
+                    enh_clock.reset_accumulator();
+                }
             }
             const rd::u64 frame_t0 = real_clock.monotonic_ns();
             double sum_sim_step = 0.0;
@@ -409,8 +509,10 @@ int main(int, char**) {
             ctx->services.skip_software_race_render = true;
 
             for (int s = 0; s < steps; ++s) {
-                if (interp_active) interp.capture_before_tick(*ctx);
-                enh_clock.advance_one_race_step();
+                if (!paused) {
+                    if (interp_active) interp.capture_before_tick(*ctx);
+                    enh_clock.advance_one_race_step();
+                }
 
                 render_start_ns = 0;
                 viewport_done_ns = 0;
@@ -419,7 +521,8 @@ int main(int, char**) {
                 const rd::u64 st1 = real_clock.monotonic_ns();
                 if (!ok) break;
 
-                if (interp_active && ctx->game.in_race != 0 && ctx->world.timing.active) {
+                if (!paused && interp_active && ctx->game.in_race != 0 &&
+                    ctx->world.timing.active && ctx->platform.race_paused == 0) {
                     interp.capture_after_tick(*ctx);
                 }
 
@@ -446,20 +549,30 @@ int main(int, char**) {
 
             video.set_suppress_present(false);
 
-            if (ok && ctx->game.in_race != 0 && ctx->platform.race_paused != 0) {
-                // Pause triggered during this tick: flag display_dirty so the next
-                // paused tick renders a clean software backdrop + pause overlay.
-                ctx->services.skip_software_race_render = false;
-                ctx->world.raster.display_dirty = true;
-            } else if (ok && ctx->game.in_race != 0) {
+            if (ok && ctx->game.in_race != 0) {
+                const bool paused_now = (ctx->platform.race_paused != 0);
+                if (was_paused_pica && !paused_now) {
+                    enh_clock.enter_race_mode();
+                    interp.reset();
+                }
+                was_paused_pica = paused_now;
+
+                const bool use_interp_now = interp_active && !paused_now;
                 const double alpha =
-                    (autotest.active() || !interp_active)
+                    (autotest.active() || !use_interp_now)
                         ? 1.0
                         : enh_clock.interpolation_alpha(true);
                 const bool show_results_overlay =
                     (ctx->world.results.page != 0 && !ctx->world.results_fading());
-                const bool upload_results =
-                    show_results_overlay && (steps > 0 || !was_results_overlay);
+                const bool show_race_overlay = show_results_overlay || paused_now;
+                bool upload_overlay = false;
+                if (show_race_overlay) {
+                    const uint32_t h = fnv1a_pixels_hash(ctx->primary_surface.pixels);
+                    if (!was_race_overlay || h != last_overlay_hash) {
+                        upload_overlay = true;
+                        last_overlay_hash = h;
+                    }
+                }
                 // Release menu GPU resources before baking track pages/VBOs so VRAM never collides.
                 pica_menu.release_resources();
                 // Bake static track/car VBOs and upload textures to VRAM BEFORE C3D_FrameBegin.
@@ -469,26 +582,26 @@ int main(int, char**) {
                 video.present_pica_race(
                     [&] {
                         pica_race.prepare_frame(*ctx, video.is_wide(), video.is_linear(),
-                                                interp_active ? &interp : nullptr, alpha, true,
+                                                use_interp_now ? &interp : nullptr, alpha, true,
                                                 stereo_now);
                     },
                     [&] {
                         pica_race.commit_gpu_uploads(video.is_linear());
-                        if (upload_results) {
+                        if (upload_overlay) {
                             const auto& surf = ctx->primary_surface;
                             video.update_hud_overlay(
                                 {rd::u32(surf.width), rd::u32(surf.height), rd::u32(surf.width),
                                  surf.pixels, &surf.palette},
                                 ctx->world.raster.panel_lookup);
-                        } else if (!show_results_overlay && was_results_overlay) {
+                        } else if (!show_race_overlay && was_race_overlay) {
                             video.clear_hud_overlay();
                         }
                     },
                     [&](float eye_slider, bool flip_vbo) {
                         pica_race.draw_prepared(eye_slider, flip_vbo);
                     },
-                    show_results_overlay, redraw_bottom, !video.is_wide());
-                was_results_overlay = show_results_overlay;
+                    show_race_overlay, redraw_bottom, !video.is_wide());
+                was_race_overlay = show_race_overlay;
                 if (redraw_bottom) bottom_ui.consume_redraw();
                 if (video.gpu_hung()) {
                     rd::ctr::log_printf(
@@ -527,15 +640,20 @@ int main(int, char**) {
             draw_cmds = pica_race.last_stats().triangles;
         } else {
             was_pica_race = false;
+            was_paused_pica = false;
             ctx->services.skip_software_race_render = false;
             video.set_suppress_present(false);
             if (!in_race) {
-                was_results_overlay = false;
+                was_race_overlay = false;
+                last_overlay_hash = 0;
                 interp.reset();
                 pica_race.release_track_textures();
                 video.clear_hud_overlay();
             }
 
+            if (pica_enabled && !in_race) {
+                enforce_pica_graphics_options(*ctx, true);
+            }
             ctx->services.skip_software_menu_3d =
                 pica_enabled && pica_menu_ready && !in_race && ctx->game.race_load_stage == 0;
             enh_clock.advance_realtime_ns(std::min<rd::u64>(dt_ns, 50'000'000ull));
