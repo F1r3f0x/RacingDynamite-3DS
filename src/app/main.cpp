@@ -389,6 +389,7 @@ int main(int, char**) {
 
     while (aptMainLoop()) {
         bool force_ui_present = false;
+        bool force_pause_step = false;
         if (apt_state.just_resumed) {
             apt_state.just_resumed = false;
             if (apt_state.log_suspend) {
@@ -458,6 +459,7 @@ int main(int, char**) {
             if (in_race && !paused && page == 0 && ctx->world.timing.active &&
                 ctx->world.pause.prompt == 0 && !input.is_key_held(1)) {
                 input.inject_key_tap(1);
+                force_pause_step = true;
                 rd::ctr::log_printf("APT", "auto-paused active race on resume");
             }
         }
@@ -515,7 +517,10 @@ int main(int, char**) {
             cd_audio.set_user_muted(!cd_audio.user_muted());
             rd::ctr::log_printf("UI", "toggle_music_mute -> %d", cd_audio.user_muted() ? 1 : 0);
         }
-        if (ui_actions.toggle_pause) input.inject_key_tap(1); // Esc / START
+        if (ui_actions.toggle_pause) {
+            input.inject_key_tap(1); // Esc / START
+            force_pause_step = true;
+        }
         if (ui_actions.reset_controls) {
             control_map.reset_defaults();
             input.set_controls(control_map);
@@ -670,6 +675,8 @@ int main(int, char**) {
                     static_cast<rd::u64>(d_vb) * k3dsVblankNs, max_paced_ns);
                 steps = enh_clock.accumulate_race_ns(paced_dt_ns);
             }
+            const bool pause_only_step = (!paused && force_pause_step && steps == 0);
+            if (pause_only_step) steps = 1;
             const rd::u64 frame_t0 = real_clock.monotonic_ns();
             double sum_sim_step = 0.0;
             double sum_rnd_step = 0.0;
@@ -679,7 +686,7 @@ int main(int, char**) {
             ctx->services.skip_software_race_render = true;
 
             for (int s = 0; s < steps; ++s) {
-                if (!paused) {
+                if (!paused && !pause_only_step) {
                     if (interp_active) interp.capture_before_tick(*ctx);
                     enh_clock.advance_one_race_step();
                 }
@@ -691,7 +698,7 @@ int main(int, char**) {
                 const rd::u64 st1 = real_clock.monotonic_ns();
                 if (!ok) break;
 
-                if (!paused && interp_active && ctx->game.in_race != 0 &&
+                if (!paused && !pause_only_step && interp_active && ctx->game.in_race != 0 &&
                     ctx->world.timing.active && ctx->platform.race_paused == 0) {
                     interp.capture_after_tick(*ctx);
                 }

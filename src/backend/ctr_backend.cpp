@@ -64,8 +64,11 @@ void CtrInput::sync_key(rd::u8 code, bool down) {
 
 void CtrInput::inject_key_tap(rd::u8 pc_scancode) {
     if (!pc_scancode) return;
-    events_.push_back(rd::hal::KeyEvent{pc_scancode, true});
-    events_.push_back(rd::hal::KeyEvent{pc_scancode, false});
+    if (!held_keys_[pc_scancode] && injected_tap_state_[pc_scancode] == 0) {
+        held_keys_[pc_scancode] = true;
+        injected_tap_state_[pc_scancode] = 1;
+        events_.push_back(rd::hal::KeyEvent{pc_scancode, true});
+    }
 }
 
 void CtrInput::poll() {
@@ -116,6 +119,7 @@ void CtrInput::poll() {
             remapped_btn_ = pressed;
         }
         // Keep game keys released while capturing a remap button press.
+        injected_tap_state_.fill(0);
         for (unsigned code = 1; code < held_keys_.size(); ++code) {
             if (held_keys_[code]) sync_key(static_cast<rd::u8>(code), false);
         }
@@ -171,6 +175,16 @@ void CtrInput::poll() {
     }
 
     for (unsigned code = 1; code < next.size(); ++code) {
+        if (injected_tap_state_[code] == 1) {
+            // Keep injected press held across steps==0 frames until Engine consumes it.
+            next[code] = true;
+        } else if (injected_tap_state_[code] == 2) {
+            // Engine already consumed the press on the previous tick; allow normal release now.
+            injected_tap_state_[code] = 0;
+        }
+    }
+
+    for (unsigned code = 1; code < next.size(); ++code) {
         if (held_keys_[code] != next[code]) {
             sync_key(static_cast<rd::u8>(code), next[code]);
         }
@@ -181,6 +195,9 @@ bool CtrInput::pop_key_event(rd::hal::KeyEvent& out) {
     if (events_.empty()) return false;
     out = events_.front();
     events_.pop_front();
+    if (out.pressed && injected_tap_state_[out.pc_scancode] == 1) {
+        injected_tap_state_[out.pc_scancode] = 2;
+    }
     return true;
 }
 

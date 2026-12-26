@@ -116,6 +116,7 @@ class CtrInput final : public rd::hal::IInputSource {
     bool filter_toggle_ = false;
     bool screenshot_requested_ = false;
     std::array<bool, 256> held_keys_{};
+    std::array<rd::u8, 256> injected_tap_state_{}; // 0=none, 1=press queued, 2=consumed (release next poll)
     std::deque<rd::hal::KeyEvent> events_;
 };
 
