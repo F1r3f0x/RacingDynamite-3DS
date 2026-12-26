@@ -18,6 +18,8 @@ This document defines how **Racing Dynamite 3DS** mirrors the Linux port (`upstr
 
 ```text
 RacingDynamite-3DS/
+├── .github/workflows/
+│   └── release.yml                 # CI host tests, 3DS .3dsx build, and tagged GitHub Releases
 ├── upstream/                       # Unmodified F1r3f0x/RacingDynamite submodule
 ├── CMakeLists.txt                  # add_subdirectory(upstream/port) + 3DS targets (.elf/.smdh/.3dsx) + tex3ds assets
 ├── dev                             # Podman devkitARM build, host test, send, update-upstream

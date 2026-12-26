@@ -1,0 +1,107 @@
+name: Build & Release 3DS
+
+on:
+  push:
+    branches:
+      - master
+    tags:
+      - "version-*"
+      - "v*"
+  pull_request:
+    branches:
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test-host:
+    name: Host Core Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install host build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build pkg-config libsndfile1-dev nlohmann-json3-dev
+
+      - name: Build & run asset-free CTest suites
+        run: |
+          cmake -S upstream/port -B build/host -G Ninja \
+            -DRD_SOFT_EXT80=ON \
+            -DRD_FORCE_PORTABLE_U128=1
+          cmake --build build/host -j"$(nproc)"
+          ctest --test-dir build/host --output-on-failure -E '^(rd_phase5_tests|rd_camera_tests)$'
+
+  build-3ds:
+    name: Build 3DS (.3dsx / .smdh)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Cross-compile RacingDynamite.3dsx
+        run: |
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}:/workspace" \
+            -w /workspace \
+            docker.io/devkitpro/devkitarm:20260610 \
+            bash -lc '
+              export PATH="/opt/devkitpro/devkitARM/bin:/opt/devkitpro/tools/bin:$PATH"
+              cmake -S . -B build/3ds -G Ninja \
+                -DCMAKE_TOOLCHAIN_FILE=/opt/devkitpro/cmake/3DS.cmake \
+                -DRD_SOFT_EXT80=OFF
+              cmake --build build/3ds --target RacingDynamite_3dsx -j"$(nproc)"
+            '
+          ls -lh build/3ds/RacingDynamite.3dsx build/3ds/RacingDynamite.smdh
+
+      - name: Upload 3DS build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: RacingDynamite-3DS
+          path: |
+            build/3ds/RacingDynamite.3dsx
+            build/3ds/RacingDynamite.smdh
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [test-host, build-3ds]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download 3DS build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: RacingDynamite-3DS
+          path: dist
+
+      - name: Package SD-card release archive
+        run: |
+          mkdir -p staging/3ds/RacingDynamite
+          cp dist/RacingDynamite.3dsx staging/3ds/RacingDynamite/RacingDynamite.3dsx
+          cp README.md LICENSE staging/
+          (cd staging && zip -r "../RacingDynamite-3DS-${GITHUB_REF_NAME}.zip" 3ds README.md LICENSE)
+          cp dist/RacingDynamite.3dsx RacingDynamite.3dsx
+          ls -lh RacingDynamite.3dsx "RacingDynamite-3DS-${GITHUB_REF_NAME}.zip"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "Racing Dynamite 3DS (${{ github.ref_name }})"
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, 'alpha') || contains(github.ref_name, 'beta') || contains(github.ref_name, 'rc') }}
+          files: |
+            RacingDynamite.3dsx
+            RacingDynamite-3DS-${{ github.ref_name }}.zip

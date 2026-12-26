@@ -148,6 +148,19 @@ struct CtrBottomUi::Impl {
     bool dirty = true;
     int redraw_frames = 2;
 
+    // Cached Telemetry display snapshot so unchanged frames skip rebuild_text() + redraw.
+    bool has_tel_snapshot = false;
+    int last_tel_kmh = -1;
+    int last_tel_rpm_val = -1;
+    int last_tel_rpm_seg = -1;
+    rd::i32 last_tel_gear = -99;
+    rd::i32 last_tel_pos = -1;
+    rd::i32 last_tel_lap = -1;
+    int last_tel_lap_cs = -1;
+    int last_tel_best_cs = -1;
+    int last_tel_total_cs = -1;
+    int last_tel_turbo_pct = -1;
+
     // Rail micro-labels.
     std::array<C2D_Text, 4> rail_labels{};
 
@@ -504,6 +517,20 @@ BottomUiTab CtrBottomUi::active_tab() const noexcept {
     return impl_ ? impl_->active_tab : BottomUiTab::telemetry;
 }
 
+const char* CtrBottomUi::active_tab_name() const noexcept {
+    switch (active_tab()) {
+        case BottomUiTab::swap_ui:
+            return "SwapUI";
+        case BottomUiTab::telemetry:
+            return "Telemetry";
+        case BottomUiTab::debug:
+            return "Debug";
+        case BottomUiTab::credits:
+            return "Credits";
+    }
+    return "Telemetry";
+}
+
 bool CtrBottomUi::swap_ui_active() const noexcept {
     return impl_ && impl_->active_tab == BottomUiTab::swap_ui;
 }
@@ -577,8 +604,10 @@ BottomUiActions CtrBottomUi::handle_touch(bool down, bool held, rd::u16 x, rd::u
         if (next_tab != BottomUiTab::debug) impl_->show_controls = false;
         if (impl_->active_tab != next_tab) {
             impl_->active_tab = next_tab;
+            impl_->has_tel_snapshot = false;
             impl_->dirty = true;
             impl_->redraw_frames = 2;
+            actions.tab_changed = true;
             actions.ui_dirty = true;
         }
     }
@@ -634,17 +663,68 @@ void CtrBottomUi::update_telemetry(const BottomUiTelemetry& t, rd::u64 now_ms) {
 
     impl_->telemetry = t;
 
+    if (!t.in_race || impl_->active_tab != BottomUiTab::telemetry) {
+        impl_->has_tel_snapshot = false;
+    }
+
+    // In active Swap UI racing, the left rail text never changes; only rebuild on dirty/state change.
+    if (impl_->active_tab == BottomUiTab::swap_ui && t.in_race && !t.paused && !t.splitscreen) {
+        if (impl_->dirty || state_changed) {
+            impl_->last_refresh_ms = now_ms;
+            impl_->rebuild_text();
+        }
+        return;
+    }
+
     rd::u64 refresh_ms = 500u;
     if (impl_->active_tab == BottomUiTab::telemetry) {
-        refresh_ms = (t.in_race && !t.paused) ? 66u : 500u;
+        refresh_ms = (t.in_race && !t.paused) ? 125u : 500u;
     } else if (impl_->active_tab == BottomUiTab::debug) {
         refresh_ms = (t.in_race && !t.paused) ? 500u : 250u;
     } else {
-        // Swap UI and Credits have static text unless state changes.
+        // Swap UI idle and Credits have static text unless state changes.
         refresh_ms = 2000u;
     }
 
     if (impl_->dirty || state_changed || (now_ms - impl_->last_refresh_ms) >= refresh_ms) {
+        if (impl_->active_tab == BottomUiTab::telemetry && t.in_race) {
+            auto to_cs = [](double sec) -> int {
+                return (sec > 0.0 && std::isfinite(sec))
+                           ? static_cast<int>(std::floor(sec * 100.0 + 0.5))
+                           : -1;
+            };
+            const int kmh = static_cast<int>(std::lround(std::abs(t.speed_phys) * 3.6));
+            const double rpm_pct = std::clamp(t.rpm, 0.0, 100.0);
+            const int rpm_val = static_cast<int>(std::lround(rpm_pct * 80.0));
+            const int rpm_seg = static_cast<int>(std::ceil((rpm_pct / 100.0) * 20.0));
+            const rd::i32 pos = std::max<rd::i32>(1, t.rank + 1);
+            const rd::i32 lap = std::max<rd::i32>(1, t.lap + 1);
+            const int lap_cs = to_cs(t.lap_elapsed);
+            const int best_cs = to_cs(t.lap_best);
+            const int total_cs = to_cs(t.race_elapsed);
+            const int turbo_pct = static_cast<int>(std::lround(std::clamp(t.turbo_charge, 0.0, 100.0)));
+
+            if (!impl_->dirty && !state_changed && impl_->has_tel_snapshot &&
+                kmh == impl_->last_tel_kmh && rpm_val == impl_->last_tel_rpm_val &&
+                rpm_seg == impl_->last_tel_rpm_seg && t.gear == impl_->last_tel_gear &&
+                pos == impl_->last_tel_pos && lap == impl_->last_tel_lap &&
+                lap_cs == impl_->last_tel_lap_cs && best_cs == impl_->last_tel_best_cs &&
+                total_cs == impl_->last_tel_total_cs && turbo_pct == impl_->last_tel_turbo_pct) {
+                impl_->last_refresh_ms = now_ms;
+                return;
+            }
+            impl_->has_tel_snapshot = true;
+            impl_->last_tel_kmh = kmh;
+            impl_->last_tel_rpm_val = rpm_val;
+            impl_->last_tel_rpm_seg = rpm_seg;
+            impl_->last_tel_gear = t.gear;
+            impl_->last_tel_pos = pos;
+            impl_->last_tel_lap = lap;
+            impl_->last_tel_lap_cs = lap_cs;
+            impl_->last_tel_best_cs = best_cs;
+            impl_->last_tel_total_cs = total_cs;
+            impl_->last_tel_turbo_pct = turbo_pct;
+        }
         impl_->last_refresh_ms = now_ms;
         impl_->rebuild_text();
     }
@@ -820,7 +900,7 @@ void CtrBottomUi::draw() const {
                              0.36f, C2D_Color32(94, 212, 245, 255));
                 const float tbx = 114.0f, tby = 213.0f, tbw = 192.0f, tbh = 10.0f;
                 const float tfrac =
-                    std::clamp(static_cast<float>(impl_->telemetry.turbo_charge), 0.0f, 1.0f);
+                    std::clamp(static_cast<float>(impl_->telemetry.turbo_charge * 0.01), 0.0f, 1.0f);
                 C2D_DrawRectSolid(tbx, tby, 0.2f, tbw, tbh, C2D_Color32(12, 16, 24, 255));
                 if (tfrac > 0.01f) {
                     const ::u32 tcol = tfrac > 0.75f ? C2D_Color32(244, 114, 22, 255)

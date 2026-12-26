@@ -2,11 +2,24 @@
   <img src="docs/logo.png" alt="Racing Dynamite 3DS" width="260" />
 </p>
 
+<p align="center">
+  <a href="https://github.com/F1r3f0x/RacingDynamite-3DS/actions/workflows/release.yml">
+    <img src="https://github.com/F1r3f0x/RacingDynamite-3DS/actions/workflows/release.yml/badge.svg" alt="Build &amp; Release 3DS" />
+  </a>
+  <a href="https://github.com/F1r3f0x/RacingDynamite-3DS/releases">
+    <img src="https://img.shields.io/github/v/release/F1r3f0x/RacingDynamite-3DS?include_prereleases" alt="Latest Release" />
+  </a>
+  <img src="https://img.shields.io/badge/platform-Nintendo%203DS-ce181e" alt="Platform: Nintendo 3DS" />
+  <a href="LICENSE">
+    <img src="https://img.shields.io/github/license/F1r3f0x/RacingDynamite-3DS" alt="License" />
+  </a>
+</p>
+
 # Racing Dynamite 3DS
 
 Nintendo 3DS port of *Ignition* (1997) with PICA200 hardware 3D rendering, Hor+ `400×240` widescreen, hardware Stereoscopic 3D (menus, races, pause, and results), and dual-channel `ndsp` audio, built on top of the unmodified OS-free C++20 `rd_core` engine from [F1r3f0x/RacingDynamite](https://github.com/F1r3f0x/RacingDynamite) via the `upstream/` Git submodule. Targets both **Old 3DS / 2DS** and **New 3DS / New 2DS XL** (automatic 804 MHz + L2 speedup on New 3DS).
 
-Original retail game assets are required and are not included in this repository.
+Original retail game assets are required and are not included in this repository. Prebuilt `.3dsx` binaries and SD-card release archives are published automatically via GitHub Actions on tagged [Releases](https://github.com/F1r3f0x/RacingDynamite-3DS/releases).
 
 See [docs/roadmap.md](docs/roadmap.md) for current phase status and exit criteria, and [docs/architecture.md](docs/architecture.md) for the full design, HAL mapping, and dual-screen plan.
 

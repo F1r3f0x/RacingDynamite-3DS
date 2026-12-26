@@ -55,6 +55,7 @@ class CtrVideoC3d final : public rd::hal::IVideoOutput {
     double last_conv_ms() const noexcept;
     double last_sync_ms() const noexcept;
     rd::u32 vblank_counter() const noexcept;
+    rd::u64 last_submit_ns() const noexcept;
     float last_gpu_draw_ms() const noexcept;
     rd::u32 consume_tear_guards() noexcept;
 

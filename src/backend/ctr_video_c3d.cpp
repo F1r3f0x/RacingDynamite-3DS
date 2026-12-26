@@ -67,6 +67,12 @@ inline void wait_gpu_idle() noexcept {
     }
 }
 
+inline rd::u64 ticks_to_ns(::u64 ticks) noexcept {
+    const rd::u64 secs = ticks / SYSCLOCK_ARM11;
+    const rd::u64 rem = ticks % SYSCLOCK_ARM11;
+    return secs * 1'000'000'000ull + (rem * 1'000'000'000ull) / SYSCLOCK_ARM11;
+}
+
 } // namespace
 
 struct CtrVideoC3d::Impl {
@@ -104,6 +110,7 @@ struct CtrVideoC3d::Impl {
     bool gpu_hung = false;
     bool prev_pica_submitted = false;
     ::u32 prev_vb_at_submit = 0;
+    rd::u64 last_submit_ns = 0;
     float last_gpu_draw_ms = 0.0f;
     rd::u32 tear_guard_count = 0;
 
@@ -638,8 +645,6 @@ void CtrVideoC3d::present_pica_race(
             impl_->bottom_drawer();
             if (draw_bottom_hud_fn) {
                 C2D_Flush();
-                C3D_FrameSplit(0);
-                C3D_FrameDrawOn(impl_->bottom_target);
                 draw_bottom_hud_fn();
             }
         }
@@ -649,6 +654,7 @@ void CtrVideoC3d::present_pica_race(
     C3D_FrameEnd(0);
     impl_->prev_pica_submitted = true;
     const ::u64 t_draw1 = svcGetSystemTick();
+    impl_->last_submit_ns = ticks_to_ns(t_draw1);
 
     // Return immediately while PICA200 rasterizes Frame N; run post_submit_fn (audio fill,
     // bottom UI telemetry rebuild) in parallel with PICA200 (excluded from GPU sync_ticks).
@@ -819,6 +825,7 @@ void CtrVideoC3d::present(const rd::hal::FrameView& frame) {
     C3D_FrameEnd(0);
 
     const ::u64 t1 = svcGetSystemTick();
+    impl_->last_submit_ns = ticks_to_ns(t1);
     constexpr double kMsPerTick = 1000.0 / static_cast<double>(SYSCLOCK_ARM11);
     impl_->last_conv_ms = static_cast<double>(t_conv - t0) * kMsPerTick;
     impl_->last_sync_ms = static_cast<double>(t1 - t_conv) * kMsPerTick;
@@ -855,6 +862,7 @@ double CtrVideoC3d::last_present_ms() const noexcept { return impl_->last_presen
 double CtrVideoC3d::last_conv_ms() const noexcept { return impl_->last_conv_ms; }
 double CtrVideoC3d::last_sync_ms() const noexcept { return impl_->last_sync_ms; }
 rd::u32 CtrVideoC3d::vblank_counter() const noexcept { return C3D_FrameCounter(0); }
+rd::u64 CtrVideoC3d::last_submit_ns() const noexcept { return impl_->last_submit_ns; }
 float CtrVideoC3d::last_gpu_draw_ms() const noexcept { return impl_->last_gpu_draw_ms; }
 rd::u32 CtrVideoC3d::consume_tear_guards() noexcept {
     const rd::u32 c = impl_->tear_guard_count;
@@ -1015,6 +1023,12 @@ inline void wait_gpu_idle() noexcept {
     if (C3D_FrameBegin(0)) {
         C3D_FrameEnd(0);
     }
+}
+
+inline rd::u64 ticks_to_ns(::u64 ticks) noexcept {
+    const rd::u64 secs = ticks / SYSCLOCK_ARM11;
+    const rd::u64 rem = ticks % SYSCLOCK_ARM11;
+    return secs * 1'000'000'000ull + (rem * 1'000'000'000ull) / SYSCLOCK_ARM11;
 }
 
 } // namespace rd::ctr

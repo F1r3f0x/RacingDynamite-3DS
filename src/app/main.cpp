@@ -364,6 +364,8 @@ int main(int, char**) {
     double last_gpu_sync_ms = 0.0;
     double last_aud_ms = 0.0;
     rd::u64 last_ui_push_ms = 0;
+    rd::ctr::MemStats cached_debug_mem{};
+    rd::u64 last_debug_mem_ms = 0;
     rd::u32 last_draw_cmds = 0;
     bool was_pica_race = false;
     bool was_race_overlay = false;
@@ -490,6 +492,9 @@ int main(int, char**) {
         const auto ui_actions = bottom_ui.handle_touch(
             input.touch_down(), input.touch_held(), input.touch_x(), input.touch_y(),
             touch_now_ms, in_race);
+        if (ui_actions.tab_changed) {
+            rd::ctr::log_printf("UI", "tab -> %s", bottom_ui.active_tab_name());
+        }
         if (ui_actions.toggle_aspect) {
             video.toggle_aspect();
             rd::ctr::log_printf("UI", "toggle_aspect -> %s", video.is_wide() ? "Hor+" : "4:3");
@@ -576,11 +581,14 @@ int main(int, char**) {
             telem.mode_w = video.mode_width();
             telem.mode_h = video.mode_height();
             if (bottom_ui.active_tab() == rd::ctr::BottomUiTab::debug) {
-                const auto mem = rd::ctr::query_mem_stats();
-                telem.linram_free_kib = mem.linear_free_kib;
-                telem.heap_used_kib = mem.heap_used_kib;
-                telem.heap_total_kib = mem.heap_total_kib;
-                telem.vram_free_kib = mem.vram_free_kib;
+                if (last_debug_mem_ms == 0 || (ui_now_ms - last_debug_mem_ms) >= 1000u) {
+                    cached_debug_mem = rd::ctr::query_mem_stats();
+                    last_debug_mem_ms = ui_now_ms;
+                }
+                telem.linram_free_kib = cached_debug_mem.linear_free_kib;
+                telem.heap_used_kib = cached_debug_mem.heap_used_kib;
+                telem.heap_total_kib = cached_debug_mem.heap_total_kib;
+                telem.vram_free_kib = cached_debug_mem.vram_free_kib;
             } else {
                 telem.linram_free_kib = linearSpaceFree() / 1024;
             }
@@ -749,7 +757,10 @@ int main(int, char**) {
                 const bool hud_on_bottom =
                     bottom_ui.swap_ui_active() && !paused_now && ctx->world.results.page == 0 &&
                     ctx->world.settings.game_splitscreen == 0;
-                const bool redraw_bottom = hud_on_bottom || bottom_ui.needs_redraw();
+                const bool allow_bottom_redraw =
+                    hud_on_bottom || paused_now || ui_actions.ui_dirty || steps == 0;
+                const bool redraw_bottom =
+                    hud_on_bottom || (allow_bottom_redraw && bottom_ui.needs_redraw());
                 const bool stereo_now = (osGet3DSliderState() > 0.01f);
                 video.present_pica_race(
                     [&] {
@@ -788,7 +799,7 @@ int main(int, char**) {
                         audio_filled = true;
                         const rd::u64 ui_now_ms = real_clock.real_ms();
                         const rd::u64 push_period =
-                            (bottom_ui.active_tab() == rd::ctr::BottomUiTab::telemetry) ? 150u
+                            (bottom_ui.active_tab() == rd::ctr::BottomUiTab::telemetry) ? 250u
                                                                                         : 1000u;
                         if (steps == 0 || paused_now || (ui_now_ms - last_ui_push_ms) >= push_period) {
                             run_bottom_ui_update(ui_now_ms);
@@ -908,7 +919,8 @@ int main(int, char**) {
         }
 
         if (presented) {
-            const rd::u64 pres_now_ns = real_clock.monotonic_ns();
+            const rd::u64 pres_now_ns =
+                video.last_submit_ns() ? video.last_submit_ns() : real_clock.monotonic_ns();
             last_tick_ms = tick_ms;
             last_gpu_conv_ms = gpu_conv_ms;
             last_gpu_sync_ms = gpu_sync_ms;

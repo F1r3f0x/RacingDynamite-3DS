@@ -73,13 +73,14 @@ struct BottomUiTelemetry {
     double lap_elapsed = 0.0;  // seconds
     double lap_best = 0.0;     // seconds (0 = none)
     double race_elapsed = 0.0; // seconds
-    double turbo_charge = 0.0; // 0..1
+    double turbo_charge = 0.0; // 0..100
 };
 
 struct BottomUiActions {
     bool toggle_aspect = false;
     bool toggle_filter = false;
     bool reset_controls = false;
+    bool tab_changed = false;
     bool ui_dirty = false;
 };
 
@@ -103,6 +104,7 @@ class CtrBottomUi {
     void finish_remap() noexcept;
 
     BottomUiTab active_tab() const noexcept;
+    const char* active_tab_name() const noexcept;
     bool swap_ui_active() const noexcept;
 
     void mark_dirty() noexcept;
