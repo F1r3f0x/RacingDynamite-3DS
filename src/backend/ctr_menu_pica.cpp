@@ -61,19 +61,49 @@ inline bool read_i32_ptr(const rd::u8*& cur, const rd::u8* end, rd::i32& out) no
 }
 
 inline uint32_t fnv1a_hash_u32(const rd::u8* data, std::size_t size) noexcept {
-    uint32_t h = 2166136261u;
-    const std::size_t words = size >> 2;
+    uint32_t h0 = 2166136261u;
+    uint32_t h1 = 2166136261u ^ 0x9E3779B9u;
+    const std::size_t pairs = size >> 3;
     const rd::u8* p = data;
-    for (std::size_t i = 0; i < words; ++i, p += 4) {
+    for (std::size_t i = 0; i < pairs; ++i, p += 8) {
+        uint32_t w0 = 0, w1 = 0;
+        std::memcpy(&w0, p, 4);
+        std::memcpy(&w1, p + 4, 4);
+        h0 ^= w0;
+        h0 *= 16777619u;
+        h1 ^= w1;
+        h1 *= 16777619u;
+    }
+    const std::size_t rem = size & 7u;
+    if (rem >= 4u) {
         uint32_t w = 0;
         std::memcpy(&w, p, 4);
-        h ^= w;
-        h *= 16777619u;
+        h0 ^= w;
+        h0 *= 16777619u;
+        p += 4;
     }
-    const std::size_t tail = size & 3u;
+    const std::size_t tail = rem & 3u;
     for (std::size_t i = 0; i < tail; ++i) {
-        h ^= static_cast<uint32_t>(p[i]);
-        h *= 16777619u;
+        h1 ^= static_cast<uint32_t>(p[i]);
+        h1 *= 16777619u;
+    }
+    return h0 ^ (h1 * 16777619u);
+}
+
+inline uint64_t hash_backdrop_packets(std::span<const rd::gfx::LisaRasterCommand> packets) noexcept {
+    uint64_t h = 14695981039346656037ull;
+    auto mix = [&](uint32_t v) noexcept {
+        h ^= v;
+        h *= 1099511628211ull;
+    };
+    mix(static_cast<uint32_t>(packets.size()));
+    for (const auto& cmd : packets) {
+        mix(static_cast<uint32_t>(cmd.opcode) | (static_cast<uint32_t>(cmd.sheet) << 8) |
+            (static_cast<uint32_t>(cmd.lookup) << 24));
+        mix(cmd.payload ^ cmd.page_offset);
+        mix(static_cast<uint32_t>(cmd.vertices[0].x) ^ (static_cast<uint32_t>(cmd.vertices[0].y) << 16));
+        mix(static_cast<uint32_t>(cmd.vertices[1].x) ^ (static_cast<uint32_t>(cmd.vertices[1].y) << 16));
+        mix(static_cast<uint32_t>(cmd.vertices[2].x) ^ (static_cast<uint32_t>(cmd.vertices[2].y) << 16));
     }
     return h;
 }
@@ -300,11 +330,15 @@ enum class MenuDrawState : rd::u8 {
     tex_opaque_2d = 2,
     tex_blend_2d = 3,
     tex_cutout_2d = 4,
-    solid_opaque_3d = 5,
-    solid_blend_3d = 6,
-    tex_opaque_3d = 7,
-    tex_cutout_3d = 8,
-    tex_blend_3d = 9,
+    solid_opaque_2d_z = 5,
+    solid_blend_2d_z = 6,
+    tex_opaque_2d_z = 7,
+    tex_blend_2d_z = 8,
+    solid_opaque_3d = 9,
+    solid_blend_3d = 10,
+    tex_opaque_3d = 11,
+    tex_cutout_3d = 12,
+    tex_blend_3d = 13,
 };
 
 struct ObjectMvp {
@@ -320,12 +354,35 @@ struct MenuBatch {
     int pass = 0;         // 0=backdrop, 1=panel, 2=overlay, 3=3d_cars, 4=wipe
 };
 
+struct BdTri {
+    MenuDrawState state = MenuDrawState::solid_opaque_2d_z;
+    C3D_Tex* tex = nullptr;
+    PicaVert v0{};
+    PicaVert v1{};
+    PicaVert v2{};
+};
+
 struct CarTri {
     MenuDrawState state = MenuDrawState::solid_opaque_3d;
     C3D_Tex* tex = nullptr;
     PicaVert v0{};
     PicaVert v1{};
     PicaVert v2{};
+};
+
+struct BakedMenuCarSlice {
+    MenuDrawState state = MenuDrawState::solid_opaque_3d;
+    C3D_Tex* tex = nullptr;
+    rd::u32 first = 0;
+    rd::u32 count = 0;
+};
+
+struct BakedMenuCar {
+    const rd::u8* mesh_ptr = nullptr;
+    std::size_t mesh_size = 0;
+    rd::u16 sheet_idx = 0;
+    std::vector<PicaVert> verts;
+    std::vector<BakedMenuCarSlice> slices;
 };
 
 struct CachedPage {
@@ -339,12 +396,22 @@ struct CachedPage {
 
 inline PicaVert make_2d_vert(float lx, float ly, float u_norm, float v_norm,
                              uint8_t r, uint8_t g, uint8_t b, uint8_t a,
-                             float x_ndc_scale = 1.0f, float y_ndc_scale = 1.0f) noexcept {
+                             float x_ndc_scale = 1.0f, float y_ndc_scale = 1.0f,
+                             float z_ndc = -0.5f) noexcept {
     const float gl_x = ((lx / kMenuLogicalW) * 2.0f - 1.0f) * x_ndc_scale;
     const float gl_y = (1.0f - (ly / kMenuLogicalH) * 2.0f) * y_ndc_scale;
-    return PicaVert{gl_y, -gl_x, -0.5f, 1.0f,
+    return PicaVert{gl_y, -gl_x, z_ndc, 1.0f,
                     pack_uv_s16(u_norm), pack_uv_s16(1.0f - v_norm),
                     r, g, b, a};
+}
+
+inline PicaVert make_2d_vert_uv16(float lx, float ly, int16_t su, int16_t sv,
+                                  uint8_t r, uint8_t g, uint8_t b, uint8_t a,
+                                  float x_ndc_scale = 1.0f, float y_ndc_scale = 1.0f,
+                                  float z_ndc = -0.5f) noexcept {
+    const float gl_x = ((lx / kMenuLogicalW) * 2.0f - 1.0f) * x_ndc_scale;
+    const float gl_y = (1.0f - (ly / kMenuLogicalH) * 2.0f) * y_ndc_scale;
+    return PicaVert{gl_y, -gl_x, z_ndc, 1.0f, su, sv, r, g, b, a};
 }
 
 inline PicaVert make_ndc_vert(float gl_x, float gl_y, float u_norm, float v_norm,
@@ -452,8 +519,10 @@ ObjectMvp build_car_mvp(float cx_scale, float cy_scale, float cx_shift, float cy
                         const float* m, float bx, float by, float bz, float depth_bias) noexcept {
     const float cz_a = static_cast<float>((kMenuFarW + kMenuNearW) / (kMenuFarW - kMenuNearW));
     const float cz_b = static_cast<float>((-2.0 * kMenuFarW * kMenuNearW) / (kMenuFarW - kMenuNearW));
-    const float cz_m = 0.5f * (cz_a - 1.0f);
-    const float cz_off = 0.5f * cz_b;
+    // Map Pass 3 cars into upper depth half z_ndc in [-1.0, -0.5] (depth in [0.5, 1.0])
+    // so Pass 0 Z-ordered backdrop (depth <= 0.482) never clips spinning cars.
+    const float cz_m = -0.5f + 0.25f * (cz_a - 1.0f);
+    const float cz_off = 0.25f * cz_b;
     const float bw = bz + depth_bias;
     // PICA200 sideways framebuffer: outpos.x = gl_y, outpos.y = -gl_x.
     // gl_x = cx_scale * xc + cx_shift * w, gl_y = cy_scale * yc + cy_shift * w.
@@ -494,6 +563,7 @@ struct CtrMenuRendererPica::Impl {
     uint32_t last_panel_hash = 0;
     bool panel_hash_valid = false;
     int last_panel_page = -2;
+    std::array<rd::i32, 4> last_panel_rect{0, 0, 0, 0};
     uint32_t last_overlay_hash = 0;
     bool overlay_hash_valid = false;
     bool panel_upload_pending = false;
@@ -532,6 +602,16 @@ struct CtrMenuRendererPica::Impl {
     bool car_trans_valid = false;
 
     std::vector<MenuBatch> batches;
+    std::vector<BdTri> bd_opaque_tris;
+    std::vector<BdTri> bd_blend_tris;
+    std::vector<PicaVert> cached_bd_verts;
+    std::vector<MenuBatch> cached_bd_batches;
+    uint64_t cached_bd_hash = 0;
+    std::size_t cached_bd_pkt_count = 0;
+    bool cached_bd_wide = false;
+    bool cached_bd_stereo = false;
+    bool cached_bd_valid = false;
+    std::vector<BakedMenuCar> baked_cars;
     std::vector<ObjectMvp> car_mvps;
     std::vector<float> car_focus_w;
     std::vector<std::array<float, 3>> car_verts_scratch;
@@ -579,6 +659,7 @@ struct CtrMenuRendererPica::Impl {
         last_panel_hash = 0;
         panel_hash_valid = false;
         last_panel_page = -2;
+        last_panel_rect = {0, 0, 0, 0};
         last_overlay_hash = 0;
         overlay_hash_valid = false;
         panel_upload_pending = false;
@@ -593,6 +674,14 @@ struct CtrMenuRendererPica::Impl {
         car_trans_valid = false;
         resources_ready = false;
         batches.clear();
+        bd_opaque_tris.clear();
+        bd_blend_tris.clear();
+        cached_bd_verts.clear();
+        cached_bd_batches.clear();
+        cached_bd_hash = 0;
+        cached_bd_pkt_count = 0;
+        cached_bd_valid = false;
+        baked_cars.clear();
         car_mvps.clear();
         car_focus_w.clear();
         car_opaque_tris.clear();
@@ -670,6 +759,8 @@ struct CtrMenuRendererPica::Impl {
         overlay_hash_valid = false;
         prev_panel_valid = false;
         prev_overlay_valid = false;
+        cached_bd_valid = false;
+        baked_cars.clear();
     }
 
     C3D_Tex* get_or_upload_page(const rd::gfx::LisaTextures& textures, rd::u8 group,
@@ -985,81 +1076,170 @@ bool CtrMenuRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
     // Centered 4:3 safe area for menu chrome, panels, overlay, and 3D spinning cars.
     const float ui_x_scale = wide_aspect ? (320.0f / 400.0f) : 1.0f;
 
-    // Pass 0: MenuBackdrop (DepthTest OFF, painter's order).
+    // Pass 0: MenuBackdrop (Z-ordered painter's exact batching + cross-frame cache).
+    // Each packet k gets strictly increasing depth (-z_k in [0.002, 0.482]), so opaque
+    // triangles can be sorted by (state, tex) to collapse ~246-439 batches down to ~15-35
+    // while preserving exact painter's order with Pass 3 cars above depth 0.5.
     const auto& pal = impl_->cached_palette;
     const auto& bd_tex = g.backdrop->textures();
-    for (const auto& cmd : g.backdrop->packets()) {
-        if (cmd.opcode == 0) {
-            const auto c = pal[cmd.payload & 255u];
-            impl_->emit_quad(vbo_dst, vert_count, 0, MenuDrawState::solid_opaque_2d, nullptr,
-                             0.0f, 0.0f, kMenuLogicalW, kMenuLogicalH, 0, 0, 0, 0,
-                             c.r, c.g, c.b, 255);
-        } else if (cmd.opcode == 15 || cmd.opcode == 16) {
-            const auto c = pal[cmd.payload & 255u];
-            const PicaVert v0 = make_2d_vert(cmd.vertices[0].x * kInv256, cmd.vertices[0].y * kInv256, 0, 0, c.r, c.g, c.b, 255, bg_x_scale, bg_y_scale);
-            const PicaVert v1 = make_2d_vert(cmd.vertices[1].x * kInv256, cmd.vertices[1].y * kInv256, 0, 0, c.r, c.g, c.b, 255, bg_x_scale, bg_y_scale);
-            const PicaVert v2 = make_2d_vert(cmd.vertices[2].x * kInv256, cmd.vertices[2].y * kInv256, 0, 0, c.r, c.g, c.b, 255, bg_x_scale, bg_y_scale);
-            impl_->emit_tri(vbo_dst, vert_count, 0, MenuDrawState::solid_opaque_2d, nullptr, -1, v0, v1, v2);
-        } else if (cmd.opcode == 19 || cmd.opcode == 20) {
-            const bool is_trans = (cmd.lookup == rd::gfx::LisaLookup::transparency);
-            const auto& tbl = is_trans ? impl_->backdrop_trans_u8 : impl_->backdrop_shade_u8;
-            const auto& e = tbl[cmd.payload & 255u];
-            const PicaVert v0 = make_2d_vert(cmd.vertices[0].x * kInv256, cmd.vertices[0].y * kInv256, 0, 0, e[0], e[1], e[2], e[3], bg_x_scale, bg_y_scale);
-            const PicaVert v1 = make_2d_vert(cmd.vertices[1].x * kInv256, cmd.vertices[1].y * kInv256, 0, 0, e[0], e[1], e[2], e[3], bg_x_scale, bg_y_scale);
-            const PicaVert v2 = make_2d_vert(cmd.vertices[2].x * kInv256, cmd.vertices[2].y * kInv256, 0, 0, e[0], e[1], e[2], e[3], bg_x_scale, bg_y_scale);
-            impl_->emit_tri(vbo_dst, vert_count, 0, MenuDrawState::solid_blend_2d, nullptr, -1, v0, v1, v2);
-        } else if (cmd.opcode == 17) {
-            C3D_Tex* tex = impl_->get_or_upload_page(bd_tex, 0, static_cast<rd::u16>(cmd.sheet),
-                                                     cmd.page_offset, 0);
-            if (!tex) continue;
-            const PicaVert v0 = make_2d_vert(cmd.vertices[0].x * kInv256, cmd.vertices[0].y * kInv256,
-                                             cmd.uv[0] * kInv65536, cmd.uv[1] * kInv65536, 255, 255, 255, 255, bg_x_scale, bg_y_scale);
-            const PicaVert v1 = make_2d_vert(cmd.vertices[1].x * kInv256, cmd.vertices[1].y * kInv256,
-                                             cmd.uv[2] * kInv65536, cmd.uv[3] * kInv65536, 255, 255, 255, 255, bg_x_scale, bg_y_scale);
-            const PicaVert v2 = make_2d_vert(cmd.vertices[2].x * kInv256, cmd.vertices[2].y * kInv256,
-                                             cmd.uv[4] * kInv65536, cmd.uv[5] * kInv65536, 255, 255, 255, 255, bg_x_scale, bg_y_scale);
-            impl_->emit_tri(vbo_dst, vert_count, 0, MenuDrawState::tex_opaque_2d, tex, -1, v0, v1, v2);
-        } else if (cmd.opcode == 18) {
-            const rd::u8 kind = (cmd.lookup == rd::gfx::LisaLookup::transparency) ? 2u : 1u;
-            C3D_Tex* tex = impl_->get_or_upload_page(bd_tex, 0, static_cast<rd::u16>(cmd.sheet),
-                                                     cmd.page_offset, kind);
-            if (!tex) continue;
-            const PicaVert v0 = make_2d_vert(cmd.vertices[0].x * kInv256, cmd.vertices[0].y * kInv256,
-                                             cmd.uv[0] * kInv65536, cmd.uv[1] * kInv65536, 255, 255, 255, 255, bg_x_scale, bg_y_scale);
-            const PicaVert v1 = make_2d_vert(cmd.vertices[1].x * kInv256, cmd.vertices[1].y * kInv256,
-                                             cmd.uv[2] * kInv65536, cmd.uv[3] * kInv65536, 255, 255, 255, 255, bg_x_scale, bg_y_scale);
-            const PicaVert v2 = make_2d_vert(cmd.vertices[2].x * kInv256, cmd.vertices[2].y * kInv256,
-                                             cmd.uv[4] * kInv65536, cmd.uv[5] * kInv65536, 255, 255, 255, 255, bg_x_scale, bg_y_scale);
-            impl_->emit_tri(vbo_dst, vert_count, 0, MenuDrawState::tex_blend_2d, tex, -1, v0, v1, v2);
-        } else if (cmd.opcode == 7) {
-            const rd::u8 kind = (cmd.lookup == rd::gfx::LisaLookup::transparency) ? 2u : 1u;
-            C3D_Tex* tex = impl_->get_or_upload_page(bd_tex, 0, static_cast<rd::u16>(cmd.sheet),
-                                                     cmd.page_offset, kind);
-            if (!tex) continue;
-            RdQuadCorner pts[6]{};
-            rd_quad_triangles(cmd.vertices[0].x, cmd.vertices[0].y, cmd.half_u, cmd.half_v,
-                              cmd.uv.data(), cmd.width, cmd.u_axis_y, cmd.v_axis_x, cmd.height, pts);
-            for (int ti = 0; ti < 6; ti += 3) {
-                const PicaVert v0 = make_2d_vert(pts[ti + 0].x * kInv256, pts[ti + 0].y * kInv256,
-                                                 pts[ti + 0].u * kInv65536, pts[ti + 0].v * kInv65536, 255, 255, 255, 255, bg_x_scale, bg_y_scale);
-                const PicaVert v1 = make_2d_vert(pts[ti + 1].x * kInv256, pts[ti + 1].y * kInv256,
-                                                 pts[ti + 1].u * kInv65536, pts[ti + 1].v * kInv65536, 255, 255, 255, 255, bg_x_scale, bg_y_scale);
-                const PicaVert v2 = make_2d_vert(pts[ti + 2].x * kInv256, pts[ti + 2].y * kInv256,
-                                                 pts[ti + 2].u * kInv65536, pts[ti + 2].v * kInv65536, 255, 255, 255, 255, bg_x_scale, bg_y_scale);
-                impl_->emit_tri(vbo_dst, vert_count, 0, MenuDrawState::tex_blend_2d, tex, -1, v0, v1, v2);
+    const auto bd_packets = g.backdrop->packets();
+    const uint64_t bd_hash = hash_backdrop_packets(bd_packets);
+    if (!impl_->cached_bd_valid || bd_hash != impl_->cached_bd_hash ||
+        bd_packets.size() != impl_->cached_bd_pkt_count ||
+        wide_aspect != impl_->cached_bd_wide || stereo_active != impl_->cached_bd_stereo) {
+        impl_->cached_bd_verts.clear();
+        impl_->cached_bd_batches.clear();
+        impl_->bd_opaque_tris.clear();
+        impl_->bd_blend_tris.clear();
+
+        auto push_bd_cached = [&](MenuDrawState st, C3D_Tex* tex,
+                                  const PicaVert& a, const PicaVert& b, const PicaVert& c) {
+            const rd::u32 first = static_cast<rd::u32>(impl_->cached_bd_verts.size());
+            if (!impl_->cached_bd_batches.empty() && impl_->cached_bd_batches.back().state == st &&
+                impl_->cached_bd_batches.back().tex == tex) {
+                impl_->cached_bd_batches.back().count += 3;
+            } else {
+                impl_->cached_bd_batches.push_back(MenuBatch{first, 3u, st, tex, -1, 0});
+            }
+            impl_->cached_bd_verts.push_back(a);
+            impl_->cached_bd_verts.push_back(b);
+            impl_->cached_bd_verts.push_back(c);
+        };
+
+        const float z_step = 0.480f / static_cast<float>(bd_packets.size() + 2u);
+        for (std::size_t k = 0; k < bd_packets.size(); ++k) {
+            const auto& cmd = bd_packets[k];
+            const float z_k = -(0.002f + static_cast<float>(k + 1u) * z_step);
+            if (cmd.opcode == 0) {
+                const auto c = pal[cmd.payload & 255u];
+                const float z_clr = (k == 0) ? -0.001f : z_k;
+                const PicaVert q0 = make_2d_vert(0.0f, 0.0f, 0, 0, c.r, c.g, c.b, 255, 1.0f, 1.0f, z_clr);
+                const PicaVert q1 = make_2d_vert(kMenuLogicalW, 0.0f, 0, 0, c.r, c.g, c.b, 255, 1.0f, 1.0f, z_clr);
+                const PicaVert q2 = make_2d_vert(kMenuLogicalW, kMenuLogicalH, 0, 0, c.r, c.g, c.b, 255, 1.0f, 1.0f, z_clr);
+                const PicaVert q3 = make_2d_vert(0.0f, kMenuLogicalH, 0, 0, c.r, c.g, c.b, 255, 1.0f, 1.0f, z_clr);
+                if (k == 0) {
+                    // Keep clear quad at bi == 0 with solid_opaque_2d so draw_prepared leaves it unshifted in 3D.
+                    push_bd_cached(MenuDrawState::solid_opaque_2d, nullptr, q0, q1, q2);
+                    push_bd_cached(MenuDrawState::solid_opaque_2d, nullptr, q0, q2, q3);
+                } else {
+                    impl_->bd_opaque_tris.push_back(BdTri{MenuDrawState::solid_opaque_2d_z, nullptr, q0, q1, q2});
+                    impl_->bd_opaque_tris.push_back(BdTri{MenuDrawState::solid_opaque_2d_z, nullptr, q0, q2, q3});
+                }
+            } else if (cmd.opcode == 15 || cmd.opcode == 16) {
+                const auto c = pal[cmd.payload & 255u];
+                const PicaVert v0 = make_2d_vert(cmd.vertices[0].x * kInv256, cmd.vertices[0].y * kInv256, 0, 0, c.r, c.g, c.b, 255, bg_x_scale, bg_y_scale, z_k);
+                const PicaVert v1 = make_2d_vert(cmd.vertices[1].x * kInv256, cmd.vertices[1].y * kInv256, 0, 0, c.r, c.g, c.b, 255, bg_x_scale, bg_y_scale, z_k);
+                const PicaVert v2 = make_2d_vert(cmd.vertices[2].x * kInv256, cmd.vertices[2].y * kInv256, 0, 0, c.r, c.g, c.b, 255, bg_x_scale, bg_y_scale, z_k);
+                impl_->bd_opaque_tris.push_back(BdTri{MenuDrawState::solid_opaque_2d_z, nullptr, v0, v1, v2});
+            } else if (cmd.opcode == 19 || cmd.opcode == 20) {
+                const bool is_trans = (cmd.lookup == rd::gfx::LisaLookup::transparency);
+                const auto& tbl = is_trans ? impl_->backdrop_trans_u8 : impl_->backdrop_shade_u8;
+                const auto& e = tbl[cmd.payload & 255u];
+                const PicaVert v0 = make_2d_vert(cmd.vertices[0].x * kInv256, cmd.vertices[0].y * kInv256, 0, 0, e[0], e[1], e[2], e[3], bg_x_scale, bg_y_scale, z_k);
+                const PicaVert v1 = make_2d_vert(cmd.vertices[1].x * kInv256, cmd.vertices[1].y * kInv256, 0, 0, e[0], e[1], e[2], e[3], bg_x_scale, bg_y_scale, z_k);
+                const PicaVert v2 = make_2d_vert(cmd.vertices[2].x * kInv256, cmd.vertices[2].y * kInv256, 0, 0, e[0], e[1], e[2], e[3], bg_x_scale, bg_y_scale, z_k);
+                impl_->bd_blend_tris.push_back(BdTri{MenuDrawState::solid_blend_2d_z, nullptr, v0, v1, v2});
+            } else if (cmd.opcode == 17) {
+                C3D_Tex* tex = impl_->get_or_upload_page(bd_tex, 0, static_cast<rd::u16>(cmd.sheet),
+                                                         cmd.page_offset, 0);
+                if (!tex) continue;
+                const PicaVert v0 = make_2d_vert_uv16(cmd.vertices[0].x * kInv256, cmd.vertices[0].y * kInv256,
+                                                      pack_uv_fp16_s16(cmd.uv[0]), pack_uv_fp16_s16(65536 - cmd.uv[1]),
+                                                      255, 255, 255, 255, bg_x_scale, bg_y_scale, z_k);
+                const PicaVert v1 = make_2d_vert_uv16(cmd.vertices[1].x * kInv256, cmd.vertices[1].y * kInv256,
+                                                      pack_uv_fp16_s16(cmd.uv[2]), pack_uv_fp16_s16(65536 - cmd.uv[3]),
+                                                      255, 255, 255, 255, bg_x_scale, bg_y_scale, z_k);
+                const PicaVert v2 = make_2d_vert_uv16(cmd.vertices[2].x * kInv256, cmd.vertices[2].y * kInv256,
+                                                      pack_uv_fp16_s16(cmd.uv[4]), pack_uv_fp16_s16(65536 - cmd.uv[5]),
+                                                      255, 255, 255, 255, bg_x_scale, bg_y_scale, z_k);
+                impl_->bd_opaque_tris.push_back(BdTri{MenuDrawState::tex_opaque_2d_z, tex, v0, v1, v2});
+            } else if (cmd.opcode == 18) {
+                const rd::u8 kind = (cmd.lookup == rd::gfx::LisaLookup::transparency) ? 2u : 1u;
+                C3D_Tex* tex = impl_->get_or_upload_page(bd_tex, 0, static_cast<rd::u16>(cmd.sheet),
+                                                         cmd.page_offset, kind);
+                if (!tex) continue;
+                const PicaVert v0 = make_2d_vert_uv16(cmd.vertices[0].x * kInv256, cmd.vertices[0].y * kInv256,
+                                                      pack_uv_fp16_s16(cmd.uv[0]), pack_uv_fp16_s16(65536 - cmd.uv[1]),
+                                                      255, 255, 255, 255, bg_x_scale, bg_y_scale, z_k);
+                const PicaVert v1 = make_2d_vert_uv16(cmd.vertices[1].x * kInv256, cmd.vertices[1].y * kInv256,
+                                                      pack_uv_fp16_s16(cmd.uv[2]), pack_uv_fp16_s16(65536 - cmd.uv[3]),
+                                                      255, 255, 255, 255, bg_x_scale, bg_y_scale, z_k);
+                const PicaVert v2 = make_2d_vert_uv16(cmd.vertices[2].x * kInv256, cmd.vertices[2].y * kInv256,
+                                                      pack_uv_fp16_s16(cmd.uv[4]), pack_uv_fp16_s16(65536 - cmd.uv[5]),
+                                                      255, 255, 255, 255, bg_x_scale, bg_y_scale, z_k);
+                impl_->bd_blend_tris.push_back(BdTri{MenuDrawState::tex_blend_2d_z, tex, v0, v1, v2});
+            } else if (cmd.opcode == 7) {
+                const rd::u8 kind = (cmd.lookup == rd::gfx::LisaLookup::transparency) ? 2u : 1u;
+                C3D_Tex* tex = impl_->get_or_upload_page(bd_tex, 0, static_cast<rd::u16>(cmd.sheet),
+                                                         cmd.page_offset, kind);
+                if (!tex) continue;
+                RdQuadCorner pts[6]{};
+                rd_quad_triangles(cmd.vertices[0].x, cmd.vertices[0].y, cmd.half_u, cmd.half_v,
+                                  cmd.uv.data(), cmd.width, cmd.u_axis_y, cmd.v_axis_x, cmd.height, pts);
+                for (int ti = 0; ti < 6; ti += 3) {
+                    const PicaVert v0 = make_2d_vert(pts[ti + 0].x * kInv256, pts[ti + 0].y * kInv256,
+                                                     pts[ti + 0].u * kInv65536, pts[ti + 0].v * kInv65536, 255, 255, 255, 255, bg_x_scale, bg_y_scale, z_k);
+                    const PicaVert v1 = make_2d_vert(pts[ti + 1].x * kInv256, pts[ti + 1].y * kInv256,
+                                                     pts[ti + 1].u * kInv65536, pts[ti + 1].v * kInv65536, 255, 255, 255, 255, bg_x_scale, bg_y_scale, z_k);
+                    const PicaVert v2 = make_2d_vert(pts[ti + 2].x * kInv256, pts[ti + 2].y * kInv256,
+                                                     pts[ti + 2].u * kInv65536, pts[ti + 2].v * kInv65536, 255, 255, 255, 255, bg_x_scale, bg_y_scale, z_k);
+                    impl_->bd_blend_tris.push_back(BdTri{MenuDrawState::tex_blend_2d_z, tex, v0, v1, v2});
+                }
             }
         }
+
+        // Opaque backdrop triangles carry exact painter's order in Z, so sort freely by (state, tex).
+        std::sort(impl_->bd_opaque_tris.begin(), impl_->bd_opaque_tris.end(),
+                  [](const BdTri& a, const BdTri& b) {
+                      if (a.state != b.state) return static_cast<rd::u8>(a.state) < static_cast<rd::u8>(b.state);
+                      return a.tex < b.tex;
+                  });
+        for (const auto& t : impl_->bd_opaque_tris) {
+            push_bd_cached(t.state, t.tex, t.v0, t.v1, t.v2);
+        }
+        // Keep blended backdrop triangles in exact packet order (depth-tested, no depth write).
+        for (const auto& t : impl_->bd_blend_tris) {
+            push_bd_cached(t.state, t.tex, t.v0, t.v1, t.v2);
+        }
+        impl_->cached_bd_hash = bd_hash;
+        impl_->cached_bd_pkt_count = bd_packets.size();
+        impl_->cached_bd_wide = wide_aspect;
+        impl_->cached_bd_stereo = stereo_active;
+        impl_->cached_bd_valid = true;
+    }
+
+    if (!impl_->cached_bd_verts.empty() && vert_count < kMaxMenuDynVerts) {
+        const std::size_t avail_verts = kMaxMenuDynVerts - vert_count;
+        const std::size_t copy_verts = std::min(impl_->cached_bd_verts.size(), avail_verts);
+        std::memcpy(vbo_dst + vert_count, impl_->cached_bd_verts.data(), copy_verts * sizeof(PicaVert));
+        const rd::u32 base_v = static_cast<rd::u32>(vert_count);
+        for (const auto& b : impl_->cached_bd_batches) {
+            if (b.first >= copy_verts) break;
+            const rd::u32 cnt = std::min<rd::u32>(b.count, static_cast<rd::u32>(copy_verts - b.first));
+            if (cnt == 0) break;
+            impl_->batches.push_back(MenuBatch{base_v + b.first, cnt, b.state, b.tex, -1, 0});
+        }
+        vert_count += copy_verts;
     }
 
     // Pass 1: panel_layer (hash-cached 512x256 GPU_RGBA4).
     const auto& pr = g.panel_rect;
     if (pr[3] > pr[1] && pr[2] >= pr[0] && g.panel_layer.size() >= 320u * 200u) {
-        const uint32_t ph = fnv1a_hash_u32(g.panel_layer.data(), 320u * 200u);
+        const rd::i32 py0 = std::clamp<rd::i32>(pr[1], 0, 200);
+        const rd::i32 py1 = std::clamp<rd::i32>(pr[3], 0, 200);
+        const std::size_t hash_off = static_cast<std::size_t>(py0) * 320u;
+        const std::size_t hash_len = (py1 > py0) ? (static_cast<std::size_t>(py1 - py0) * 320u) : 0u;
+        const uint32_t ph = fnv1a_hash_u32(g.panel_layer.data() + hash_off, hash_len);
+        const bool rect_changed = (pr[0] != impl_->last_panel_rect[0] ||
+                                   pr[1] != impl_->last_panel_rect[1] ||
+                                   pr[2] != impl_->last_panel_rect[2] ||
+                                   pr[3] != impl_->last_panel_rect[3]);
         if (!impl_->panel_hash_valid || ph != impl_->last_panel_hash ||
-            g.panel_page != impl_->last_panel_page) {
+            g.panel_page != impl_->last_panel_page || rect_changed) {
             impl_->panel_hash_valid = true;
             impl_->last_panel_hash = ph;
             impl_->last_panel_page = g.panel_page;
+            impl_->last_panel_rect = {pr[0], pr[1], pr[2], pr[3]};
             impl_->panel_upload_pending = true;
         }
         const float x0 = static_cast<float>(pr[0]);
@@ -1160,109 +1340,145 @@ bool CtrMenuRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                                                     om.data(), bx, by, bz, depth_bias));
             impl_->car_focus_w.push_back(std::clamp(bz + depth_bias, 200.0f, 4000.0f));
 
-            const rd::u8* cur = obj.binding.mesh.data();
-            const rd::u8* end = cur + obj.binding.mesh.size();
-            rd::u32 vcount = 0, pcount = 0;
-            if (!read_u32_ptr(cur, end, vcount) || !read_u32_ptr(cur, end, pcount) ||
-                vcount > static_cast<rd::u32>(end - cur) / 12u) {
-                continue;
-            }
-            auto& verts = impl_->car_verts_scratch;
-            verts.resize(vcount);
-            for (rd::u32 vi = 0; vi < vcount; ++vi) {
-                rd::i32 vx = 0, vy = 0, vz = 0;
-                read_i32_ptr(cur, end, vx);
-                read_i32_ptr(cur, end, vy);
-                read_i32_ptr(cur, end, vz);
-                verts[vi] = {static_cast<float>(vx), static_cast<float>(vy), static_cast<float>(vz)};
-            }
             const rd::u16 sheet_idx = static_cast<rd::u16>(obj.binding.texture_sheet);
-            impl_->car_opaque_tris.clear();
-            impl_->car_blend_tris.clear();
-            for (rd::u32 fi = 0; fi < pcount; ++fi) {
-                rd::u32 header = 0;
-                if (!read_u32_ptr(cur, end, header)) break;
-                const rd::u8 op = static_cast<rd::u8>(header);
-                const rd::i32 nv = polygon_vertex_count(op);
-                if (nv == 0) break;
-                rd::u32 vi[3]{};
-                bool ok = true;
-                for (rd::i32 j = 0; j < nv; ++j) {
-                    if (!read_u32_ptr(cur, end, vi[j]) || vi[j] >= vcount) ok = false;
-                }
-                if (!ok) break;
-                if (op == 1 || op == 2 || op == 11 || op == 12) {
-                    cur += 4;
-                } else if (op == 13) {
-                    cur += 12;
-                } else if (op == 7 || op == 8) {
-                    cur += 28;
-                } else if (op == 15 || op == 16 || op == 20) {
-                    rd::u32 payload = 0;
-                    if (!read_u32_ptr(cur, end, payload)) break;
-                    const rd::u8 cidx = static_cast<rd::u8>(payload & 255u);
-                    const auto& p0 = verts[vi[0]];
-                    const auto& p1 = verts[vi[1]];
-                    const auto& p2 = verts[vi[2]];
-                    if (op == 20) {
-                        const auto& e = impl_->car_trans_u8[cidx];
-                        impl_->car_blend_tris.push_back(CarTri{
-                            MenuDrawState::solid_blend_3d, nullptr,
-                            PicaVert{p0[0], p0[1], p0[2], 1, 0, 0, e[0], e[1], e[2], e[3]},
-                            PicaVert{p1[0], p1[1], p1[2], 1, 0, 0, e[0], e[1], e[2], e[3]},
-                            PicaVert{p2[0], p2[1], p2[2], 1, 0, 0, e[0], e[1], e[2], e[3]}});
-                    } else {
-                        const auto col = pal[cidx];
-                        impl_->car_opaque_tris.push_back(CarTri{
-                            MenuDrawState::solid_opaque_3d, nullptr,
-                            PicaVert{p0[0], p0[1], p0[2], 1, 0, 0, col.r, col.g, col.b, 255},
-                            PicaVert{p1[0], p1[1], p1[2], 1, 0, 0, col.r, col.g, col.b, 255},
-                            PicaVert{p2[0], p2[1], p2[2], 1, 0, 0, col.r, col.g, col.b, 255}});
-                    }
-                } else {
-                    rd::i32 uv[6]{};
-                    rd::u32 page_offset = 0;
-                    for (int j = 0; j < 6; ++j) {
-                        if (!read_i32_ptr(cur, end, uv[j])) ok = false;
-                    }
-                    if (!ok || !read_u32_ptr(cur, end, page_offset)) break;
-                    const bool opaque = (op == 17 || op == 21);
-                    const bool cutout = (op == 18 || op == 22);
-                    const rd::u8 kind = (opaque || cutout) ? 0u : 2u;
-                    C3D_Tex* tex = impl_->get_or_upload_page(md.scene.textures, 1, sheet_idx,
-                                                             page_offset, kind);
-                    if (!tex) continue;
-                    const MenuDrawState st = opaque ? MenuDrawState::tex_opaque_3d
-                                                    : (cutout ? MenuDrawState::tex_cutout_3d
-                                                              : MenuDrawState::tex_blend_3d);
-                    const auto& p0 = verts[vi[0]];
-                    const auto& p1 = verts[vi[1]];
-                    const auto& p2 = verts[vi[2]];
-                    CarTri tri{
-                        st, tex,
-                        PicaVert{p0[0], p0[1], p0[2], 1, pack_uv_fp16_s16(uv[0]), pack_uv_fp16_s16(65536 - uv[1]), 255, 255, 255, 255},
-                        PicaVert{p1[0], p1[1], p1[2], 1, pack_uv_fp16_s16(uv[2]), pack_uv_fp16_s16(65536 - uv[3]), 255, 255, 255, 255},
-                        PicaVert{p2[0], p2[1], p2[2], 1, pack_uv_fp16_s16(uv[4]), pack_uv_fp16_s16(65536 - uv[5]), 255, 255, 255, 255},
-                    };
-                    if (opaque || cutout) {
-                        impl_->car_opaque_tris.push_back(tri);
-                    } else {
-                        impl_->car_blend_tris.push_back(tri);
-                    }
+            const rd::u8* mesh_ptr = obj.binding.mesh.data();
+            const std::size_t mesh_size = obj.binding.mesh.size();
+            const BakedMenuCar* baked = nullptr;
+            for (const auto& bc : impl_->baked_cars) {
+                if (bc.mesh_ptr == mesh_ptr && bc.mesh_size == mesh_size && bc.sheet_idx == sheet_idx) {
+                    baked = &bc;
+                    break;
                 }
             }
-            // DepthTest is enabled for Pass 3: sort opaque/cutout car triangles by (state, tex)
-            // to collapse ~300 alternating mesh batches down to ~10-15 draw calls per car.
-            std::stable_sort(impl_->car_opaque_tris.begin(), impl_->car_opaque_tris.end(),
-                             [](const CarTri& a, const CarTri& b) {
-                                 if (a.state != b.state) return static_cast<rd::u8>(a.state) < static_cast<rd::u8>(b.state);
-                                 return a.tex < b.tex;
-                             });
-            for (const auto& t : impl_->car_opaque_tris) {
-                impl_->emit_tri(vbo_dst, vert_count, 3, t.state, t.tex, mvp_idx, t.v0, t.v1, t.v2);
+            if (!baked) {
+                const rd::u8* cur = mesh_ptr;
+                const rd::u8* end = cur + mesh_size;
+                rd::u32 vcount = 0, pcount = 0;
+                if (!read_u32_ptr(cur, end, vcount) || !read_u32_ptr(cur, end, pcount) ||
+                    vcount > static_cast<rd::u32>(end - cur) / 12u) {
+                    continue;
+                }
+                auto& verts = impl_->car_verts_scratch;
+                verts.resize(vcount);
+                for (rd::u32 vi = 0; vi < vcount; ++vi) {
+                    rd::i32 vx = 0, vy = 0, vz = 0;
+                    read_i32_ptr(cur, end, vx);
+                    read_i32_ptr(cur, end, vy);
+                    read_i32_ptr(cur, end, vz);
+                    verts[vi] = {static_cast<float>(vx), static_cast<float>(vy), static_cast<float>(vz)};
+                }
+                impl_->car_opaque_tris.clear();
+                impl_->car_blend_tris.clear();
+                for (rd::u32 fi = 0; fi < pcount; ++fi) {
+                    rd::u32 header = 0;
+                    if (!read_u32_ptr(cur, end, header)) break;
+                    const rd::u8 op = static_cast<rd::u8>(header);
+                    const rd::i32 nv = polygon_vertex_count(op);
+                    if (nv == 0) break;
+                    rd::u32 vi[3]{};
+                    bool ok = true;
+                    for (rd::i32 j = 0; j < nv; ++j) {
+                        if (!read_u32_ptr(cur, end, vi[j]) || vi[j] >= vcount) ok = false;
+                    }
+                    if (!ok) break;
+                    if (op == 1 || op == 2 || op == 11 || op == 12) {
+                        cur += 4;
+                    } else if (op == 13) {
+                        cur += 12;
+                    } else if (op == 7 || op == 8) {
+                        cur += 28;
+                    } else if (op == 15 || op == 16 || op == 20) {
+                        rd::u32 payload = 0;
+                        if (!read_u32_ptr(cur, end, payload)) break;
+                        const rd::u8 cidx = static_cast<rd::u8>(payload & 255u);
+                        const auto& p0 = verts[vi[0]];
+                        const auto& p1 = verts[vi[1]];
+                        const auto& p2 = verts[vi[2]];
+                        if (op == 20) {
+                            const auto& e = impl_->car_trans_u8[cidx];
+                            impl_->car_blend_tris.push_back(CarTri{
+                                MenuDrawState::solid_blend_3d, nullptr,
+                                PicaVert{p0[0], p0[1], p0[2], 1, 0, 0, e[0], e[1], e[2], e[3]},
+                                PicaVert{p1[0], p1[1], p1[2], 1, 0, 0, e[0], e[1], e[2], e[3]},
+                                PicaVert{p2[0], p2[1], p2[2], 1, 0, 0, e[0], e[1], e[2], e[3]}});
+                        } else {
+                            const auto col = pal[cidx];
+                            impl_->car_opaque_tris.push_back(CarTri{
+                                MenuDrawState::solid_opaque_3d, nullptr,
+                                PicaVert{p0[0], p0[1], p0[2], 1, 0, 0, col.r, col.g, col.b, 255},
+                                PicaVert{p1[0], p1[1], p1[2], 1, 0, 0, col.r, col.g, col.b, 255},
+                                PicaVert{p2[0], p2[1], p2[2], 1, 0, 0, col.r, col.g, col.b, 255}});
+                        }
+                    } else {
+                        rd::i32 uv[6]{};
+                        rd::u32 page_offset = 0;
+                        for (int j = 0; j < 6; ++j) {
+                            if (!read_i32_ptr(cur, end, uv[j])) ok = false;
+                        }
+                        if (!ok || !read_u32_ptr(cur, end, page_offset)) break;
+                        const bool opaque = (op == 17 || op == 21);
+                        const bool cutout = (op == 18 || op == 22);
+                        const rd::u8 kind = (opaque || cutout) ? 0u : 2u;
+                        C3D_Tex* tex = impl_->get_or_upload_page(md.scene.textures, 1, sheet_idx,
+                                                                 page_offset, kind);
+                        if (!tex) continue;
+                        const MenuDrawState st = opaque ? MenuDrawState::tex_opaque_3d
+                                                        : (cutout ? MenuDrawState::tex_cutout_3d
+                                                                  : MenuDrawState::tex_blend_3d);
+                        const auto& p0 = verts[vi[0]];
+                        const auto& p1 = verts[vi[1]];
+                        const auto& p2 = verts[vi[2]];
+                        CarTri tri{
+                            st, tex,
+                            PicaVert{p0[0], p0[1], p0[2], 1, pack_uv_fp16_s16(uv[0]), pack_uv_fp16_s16(65536 - uv[1]), 255, 255, 255, 255},
+                            PicaVert{p1[0], p1[1], p1[2], 1, pack_uv_fp16_s16(uv[2]), pack_uv_fp16_s16(65536 - uv[3]), 255, 255, 255, 255},
+                            PicaVert{p2[0], p2[1], p2[2], 1, pack_uv_fp16_s16(uv[4]), pack_uv_fp16_s16(65536 - uv[5]), 255, 255, 255, 255},
+                        };
+                        if (opaque || cutout) {
+                            impl_->car_opaque_tris.push_back(tri);
+                        } else {
+                            impl_->car_blend_tris.push_back(tri);
+                        }
+                    }
+                }
+                // DepthTest is enabled for Pass 3: sort opaque/cutout car triangles once by (state, tex)
+                // to collapse ~300 alternating mesh batches down to ~10-15 draw calls per car.
+                std::stable_sort(impl_->car_opaque_tris.begin(), impl_->car_opaque_tris.end(),
+                                 [](const CarTri& a, const CarTri& b) {
+                                     if (a.state != b.state) return static_cast<rd::u8>(a.state) < static_cast<rd::u8>(b.state);
+                                     return a.tex < b.tex;
+                                 });
+                BakedMenuCar entry{};
+                entry.mesh_ptr = mesh_ptr;
+                entry.mesh_size = mesh_size;
+                entry.sheet_idx = sheet_idx;
+                entry.verts.reserve((impl_->car_opaque_tris.size() + impl_->car_blend_tris.size()) * 3u);
+                auto append_car_tri = [&](const CarTri& t) {
+                    const rd::u32 first = static_cast<rd::u32>(entry.verts.size());
+                    if (!entry.slices.empty() && entry.slices.back().state == t.state &&
+                        entry.slices.back().tex == t.tex) {
+                        entry.slices.back().count += 3;
+                    } else {
+                        entry.slices.push_back(BakedMenuCarSlice{t.state, t.tex, first, 3u});
+                    }
+                    entry.verts.push_back(t.v0);
+                    entry.verts.push_back(t.v1);
+                    entry.verts.push_back(t.v2);
+                };
+                for (const auto& t : impl_->car_opaque_tris) append_car_tri(t);
+                for (const auto& t : impl_->car_blend_tris) append_car_tri(t);
+                impl_->baked_cars.push_back(std::move(entry));
+                baked = &impl_->baked_cars.back();
             }
-            for (const auto& t : impl_->car_blend_tris) {
-                impl_->emit_tri(vbo_dst, vert_count, 3, t.state, t.tex, mvp_idx, t.v0, t.v1, t.v2);
+            if (!baked->verts.empty() && vert_count + baked->verts.size() <= kMaxMenuDynVerts) {
+                std::memcpy(vbo_dst + vert_count, baked->verts.data(),
+                            baked->verts.size() * sizeof(PicaVert));
+                const rd::u32 base_v = static_cast<rd::u32>(vert_count);
+                for (const auto& sl : baked->slices) {
+                    impl_->batches.push_back(
+                        MenuBatch{base_v + sl.first, sl.count, sl.state, sl.tex, mvp_idx, 3});
+                }
+                vert_count += baked->verts.size();
             }
         }
     }
@@ -1371,6 +1587,18 @@ void CtrMenuRendererPica::draw_prepared(float eye_slider, bool flip_vbo) {
                 break;
             case MenuDrawState::tex_cutout_2d:
                 want_texenv = 1; want_depth = 0; want_atest = 1; want_blend = 2; want_cull = 0;
+                break;
+            case MenuDrawState::solid_opaque_2d_z:
+                want_texenv = 0; want_depth = 1; want_atest = 0; want_blend = 0; want_cull = 0;
+                break;
+            case MenuDrawState::solid_blend_2d_z:
+                want_texenv = 0; want_depth = 2; want_atest = 0; want_blend = 1; want_cull = 0;
+                break;
+            case MenuDrawState::tex_opaque_2d_z:
+                want_texenv = 1; want_depth = 1; want_atest = 0; want_blend = 0; want_cull = 0;
+                break;
+            case MenuDrawState::tex_blend_2d_z:
+                want_texenv = 1; want_depth = 2; want_atest = 0; want_blend = 1; want_cull = 0;
                 break;
             case MenuDrawState::solid_opaque_3d:
                 want_texenv = 0; want_depth = 1; want_atest = 0; want_blend = 0; want_cull = 1;
