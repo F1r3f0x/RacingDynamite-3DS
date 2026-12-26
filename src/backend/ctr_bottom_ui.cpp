@@ -449,7 +449,8 @@ void CtrBottomUi::update_telemetry(const BottomUiTelemetry& t, rd::u64 now_ms) {
 
     impl_->telemetry = t;
 
-    if (impl_->dirty || state_changed || (now_ms - impl_->last_refresh_ms) >= 200) {
+    const rd::u64 refresh_ms = (t.in_race && !t.paused) ? 500u : 200u;
+    if (impl_->dirty || state_changed || (now_ms - impl_->last_refresh_ms) >= refresh_ms) {
         impl_->last_refresh_ms = now_ms;
         impl_->rebuild_text();
     }

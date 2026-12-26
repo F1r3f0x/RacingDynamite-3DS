@@ -32,7 +32,8 @@ class CtrVideoC3d final : public rd::hal::IVideoOutput {
     void present_pica_race(const std::function<void()>& prepare_async_fn,
                            const std::function<void()>& commit_sync_fn,
                            const std::function<void(float eye_slider, bool flip_vbo)>& draw_3d_fn,
-                           bool draw_hud, bool redraw_bottom = true, bool clear_color = true);
+                           bool draw_hud, bool redraw_bottom = true, bool clear_color = true,
+                           const std::function<void()>& post_submit_fn = {});
     void present_ui_only();
 
     void toggle_aspect() noexcept;
@@ -51,6 +52,9 @@ class CtrVideoC3d final : public rd::hal::IVideoOutput {
     double last_present_ms() const noexcept;
     double last_conv_ms() const noexcept;
     double last_sync_ms() const noexcept;
+    rd::u32 vblank_counter() const noexcept;
+    float last_gpu_draw_ms() const noexcept;
+    rd::u32 consume_tear_guards() noexcept;
 
   private:
     struct Impl;

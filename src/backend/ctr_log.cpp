@@ -186,7 +186,8 @@ void write_line_unlocked(const char* tag, const char* msg) noexcept {
     const std::size_t len = (static_cast<std::size_t>(n) < sizeof(line))
                                 ? static_cast<std::size_t>(n)
                                 : (sizeof(line) - 1u);
-    if (g_log.fp) {
+    const bool is_stat = (tag && std::strcmp(tag, "STAT") == 0);
+    if (g_log.fp && !is_stat) {
         std::fwrite(line, 1, len, g_log.fp);
         std::fflush(g_log.fp);
     }

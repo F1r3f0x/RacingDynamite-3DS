@@ -294,8 +294,18 @@ int main(int, char**) {
     };
 
     rd::u64 prev_loop_ns = real_clock.monotonic_ns();
+    constexpr rd::u64 k3dsVblankNs = 16'713'600ull; // 59.8315 Hz 3DS LCD VBlank
+    rd::u32 prev_race_vb = 0;
+    bool has_race_vb = false;
+    rd::u64 prev_present_ns = 0;
+    double ft_min_ms = 1e9;
+    double ft_max_ms = 0.0;
+    rd::u32 ft_over19 = 0;
+    rd::u32 ft_over25 = 0;
+    rd::u32 ft_count = 0;
     rd::u64 last_fps_ms = real_clock.real_ms();
     rd::u64 last_log_ms = last_fps_ms;
+    rd::u64 last_shot_poll_ms = last_fps_ms;
     rd::u64 last_presents = 0;
     double fps = 0.0;
     double last_tick_ms = 0.0;
@@ -390,6 +400,7 @@ int main(int, char**) {
         if (ui_actions.toggle_renderer && pica_ready) {
             pica_enabled = !pica_enabled;
             interp.reset();
+            has_race_vb = false;
             enforce_pica_graphics_options(*ctx, pica_enabled);
             if (!in_race && ctx->menu.active_page == 10) {
                 ctx->menu.motion.redraw = 1;
@@ -429,8 +440,12 @@ int main(int, char**) {
         if (input.quit_requested()) break;
 
         if (!autotest.active()) {
-            const bool want_shot =
-                input.consume_screenshot_request() || rd::ctr::log_poll_screenshot_request();
+            bool net_shot_req = false;
+            if (rd::ctr::log_net_connected() && (touch_now_ms - last_shot_poll_ms >= 200)) {
+                last_shot_poll_ms = touch_now_ms;
+                net_shot_req = rd::ctr::log_poll_screenshot_request();
+            }
+            const bool want_shot = input.consume_screenshot_request() || net_shot_req;
             if (want_shot) {
                 enh_clock.set_frozen(true);
                 char tag[64];
@@ -453,6 +468,8 @@ int main(int, char**) {
                 enh_clock.set_frozen(false);
                 audio.reset_clock();
                 prev_loop_ns = real_clock.monotonic_ns();
+                has_race_vb = false;
+                prev_present_ns = 0;
             }
         }
 
@@ -464,6 +481,55 @@ int main(int, char**) {
 
         bool ok = true;
         bool presented = false;
+        bool audio_filled = false;
+        bool bottom_ui_updated = false;
+        double aud_ms = 0.0;
+        auto run_bottom_ui_update = [&](rd::u64 ui_now_ms) {
+            const auto ui_pstats = pica_race.last_stats();
+            rd::ctr::BottomUiTelemetry telem{};
+            telem.is_new_3ds = is_new_3ds;
+            telem.in_race = in_race;
+            telem.paused = paused;
+            telem.state_label = describe_state(*ctx);
+            telem.menu_page = ctx->menu.active_page;
+            telem.fps = fps;
+            telem.tick_ms = last_tick_ms;
+            telem.sim_ms = last_sim_ms;
+            telem.rnd_ms = last_rnd_ms;
+            telem.lisa_ms = last_lisa_ms;
+            telem.hud_ms = last_hud_ms;
+            telem.gpu_conv_ms = last_gpu_conv_ms;
+            telem.gpu_sync_ms = last_gpu_sync_ms;
+            telem.aud_ms = audio_filled ? aud_ms : last_aud_ms;
+            telem.draw_cmds = last_draw_cmds;
+            telem.mode_w = video.mode_width();
+            telem.mode_h = video.mode_height();
+            telem.linram_free_kib = linearSpaceFree() / 1024;
+            telem.wide_aspect = video.is_wide();
+            telem.linear_filter = video.is_linear();
+            telem.pica_enabled = pica_enabled && pica_ready;
+            telem.pica_build_ms = ui_pstats.cpu_build_ms;
+            telem.pica_tris = ui_pstats.triangles;
+            telem.pica_batches = ui_pstats.batches;
+            telem.audio_available = audio.available();
+            telem.audio_rate = audio.sample_rate();
+            telem.music_tracks = cd_audio.audio_track_count();
+            telem.music_track = cd_audio.current_track();
+            telem.music_playing = cd_audio.is_playing();
+            telem.music_hw = cd_audio.hw_streaming();
+            telem.music_core = cd_audio.hw_thread_core();
+            telem.music_muted = cd_audio.user_muted();
+            telem.profile_saves = profile.save_count();
+            if (in_race && !ctx->world.racers.empty()) {
+                const auto& r0 = ctx->world.racers[0];
+                telem.speed_metric = r0.speed_metric;
+                telem.gear = r0.gear;
+                telem.lap = r0.completed_laps;
+                telem.rank = r0.current_standing_rank;
+                telem.turbo_charge = r0.turbo_charge;
+            }
+            bottom_ui.update_telemetry(telem, ui_now_ms);
+        };
         double tick_ms = 0.0;
         double sim_ms = 0.0;
         double rnd_ms = 0.0;
@@ -478,6 +544,7 @@ int main(int, char**) {
             if (!was_pica_race) {
                 enh_clock.enter_race_mode();
                 interp.reset();
+                has_race_vb = false;
                 prev_pica_stats = {};
                 was_paused_pica = false;
             }
@@ -486,19 +553,30 @@ int main(int, char**) {
             if (was_paused_pica && !paused) {
                 enh_clock.enter_race_mode();
                 interp.reset();
+                has_race_vb = false;
             }
 
             int steps = 0;
             if (paused) {
                 steps = 1;
                 enh_clock.advance_realtime_ns(std::min<rd::u64>(dt_ns, 50'000'000ull));
+            } else if (autotest.active()) {
+                steps = 1;
             } else {
-                steps = autotest.active() ? 1 : enh_clock.accumulate_race_ns(dt_ns);
-                const int max_steps = is_new_3ds ? 2 : 1;
-                if (!autotest.active() && steps > max_steps) {
-                    steps = max_steps;
-                    enh_clock.reset_accumulator();
+                const rd::u32 vb_now = video.vblank_counter();
+                rd::u32 d_vb = 1u;
+                if (has_race_vb) {
+                    const rd::u32 diff = vb_now - prev_race_vb;
+                    d_vb = std::clamp<rd::u32>(diff, 1u, 3u);
                 }
+                prev_race_vb = vb_now;
+                has_race_vb = true;
+                // Cap paced_dt_ns strictly below (max_steps + 1) * 28 ms so accumulator never
+                // triggers a catch-up clamp or alpha rewind on Old 3DS when 1 VBlank is missed.
+                const rd::u64 max_paced_ns = is_new_3ds ? 55'999'999ull : 27'999'999ull;
+                const rd::u64 paced_dt_ns = std::min<rd::u64>(
+                    static_cast<rd::u64>(d_vb) * k3dsVblankNs, max_paced_ns);
+                steps = enh_clock.accumulate_race_ns(paced_dt_ns);
             }
             const rd::u64 frame_t0 = real_clock.monotonic_ns();
             double sum_sim_step = 0.0;
@@ -554,6 +632,7 @@ int main(int, char**) {
                 if (was_paused_pica && !paused_now) {
                     enh_clock.enter_race_mode();
                     interp.reset();
+                    has_race_vb = false;
                 }
                 was_paused_pica = paused_now;
 
@@ -600,7 +679,15 @@ int main(int, char**) {
                     [&](float eye_slider, bool flip_vbo) {
                         pica_race.draw_prepared(eye_slider, flip_vbo);
                     },
-                    show_race_overlay, redraw_bottom, !video.is_wide());
+                    show_race_overlay, redraw_bottom, !video.is_wide(),
+                    [&] {
+                        const rd::u64 aud_t0 = real_clock.monotonic_ns();
+                        audio.fill_audio(engine);
+                        aud_ms = static_cast<double>(real_clock.monotonic_ns() - aud_t0) / 1'000'000.0;
+                        audio_filled = true;
+                        run_bottom_ui_update(real_clock.real_ms());
+                        bottom_ui_updated = true;
+                    });
                 was_race_overlay = show_race_overlay;
                 if (redraw_bottom) bottom_ui.consume_redraw();
                 if (video.gpu_hung()) {
@@ -679,7 +766,15 @@ int main(int, char**) {
                     [&](float eye_slider, bool flip_vbo) {
                         pica_menu.draw_prepared(eye_slider, flip_vbo);
                     },
-                    false, redraw_bottom);
+                    false, redraw_bottom, true,
+                    [&] {
+                        const rd::u64 aud_t0 = real_clock.monotonic_ns();
+                        audio.fill_audio(engine);
+                        aud_ms = static_cast<double>(real_clock.monotonic_ns() - aud_t0) / 1'000'000.0;
+                        audio_filled = true;
+                        run_bottom_ui_update(real_clock.real_ms());
+                        bottom_ui_updated = true;
+                    });
                 if (redraw_bottom) bottom_ui.consume_redraw();
                 presented = true;
                 tick_ms = static_cast<double>(real_clock.monotonic_ns() - t0) / 1'000'000.0;
@@ -704,6 +799,7 @@ int main(int, char**) {
         }
 
         if (presented) {
+            const rd::u64 pres_now_ns = real_clock.monotonic_ns();
             last_tick_ms = tick_ms;
             last_gpu_conv_ms = gpu_conv_ms;
             last_gpu_sync_ms = gpu_sync_ms;
@@ -712,6 +808,15 @@ int main(int, char**) {
             last_hud_ms = hud_ms;
             last_sim_ms = sim_ms;
             last_draw_cmds = draw_cmds;
+            if (prev_present_ns > 0 && pres_now_ns >= prev_present_ns) {
+                const double dt_ms = static_cast<double>(pres_now_ns - prev_present_ns) / 1'000'000.0;
+                if (dt_ms < ft_min_ms) ft_min_ms = dt_ms;
+                if (dt_ms > ft_max_ms) ft_max_ms = dt_ms;
+                if (dt_ms > 19.0) ++ft_over19;
+                if (dt_ms > 25.0) ++ft_over25;
+                ++ft_count;
+            }
+            prev_present_ns = pres_now_ns;
         }
 
         if (!ok) {
@@ -750,6 +855,8 @@ int main(int, char**) {
             enh_clock.set_frozen(false);
             audio.reset_clock();
             prev_loop_ns = real_clock.monotonic_ns();
+            has_race_vb = false;
+            prev_present_ns = 0;
         }
         if (save_after_name_commit && !ctx->menu.editing_name) {
             save_after_name_commit = false;
@@ -760,9 +867,11 @@ int main(int, char**) {
         if (ctx->menu.callback == 4 || ctx->menu.callback == 5) {
             profile.store(engine, ctx->menu.callback == 5);
         }
-        const rd::u64 aud_t0 = real_clock.monotonic_ns();
-        audio.fill_audio(engine);
-        const double aud_ms = static_cast<double>(real_clock.monotonic_ns() - aud_t0) / 1'000'000.0;
+        if (!audio_filled) {
+            const rd::u64 aud_t0 = real_clock.monotonic_ns();
+            audio.fill_audio(engine);
+            aud_ms = static_cast<double>(real_clock.monotonic_ns() - aud_t0) / 1'000'000.0;
+        }
         if (presented) {
             last_aud_ms = aud_ms;
         }
@@ -833,88 +942,64 @@ int main(int, char**) {
 
         if (now_ms - last_log_ms >= 2000) {
             last_log_ms = now_ms;
-            const auto m = rd::ctr::query_mem_stats();
-            const bool log_menu_pica = !cur_in_race && pica_enabled && pica_menu_ready &&
-                                       ctx->menu_graphics.gpu_menu_active;
-            const auto mstats = pica_menu.last_stats();
-            const double log_p_ms = log_menu_pica ? mstats.cpu_build_ms : pstats.cpu_build_ms;
-            const rd::u32 log_p_t = log_menu_pica ? mstats.triangles : pstats.triangles;
-            const rd::u32 log_p_b = log_menu_pica ? mstats.batches : pstats.batches;
-            const rd::u32 log_p_p = log_menu_pica ? mstats.cached_pages : pstats.cached_pages;
-            const rd::u32 log_p_vp = log_menu_pica ? mstats.vram_pages : pstats.vram_pages;
-            rd::ctr::log_printf(
-                "STAT",
-                "%s(p%ld) fps=%.1f tick=%.1fms S=%.1f R=%.1f(L=%.1f H=%.1f) G=%.1f(C=%.1f S=%.1f) "
-                "A=%.1f | pica=%.1fms/%lut/%lub/%lup(v%lu) bv=%lu c=%lu db=%lu lb=%lu op=0x%lx "
-                "interp=%d | mus=t%ld/%d(u=%lu,d=%.1fms,drop=%lu) | "
-                "heap=%lu/%lu lin=%lu/%lu vram=%lu KiB",
-                cur_state_label, static_cast<long>(cur_menu_page), fps, last_tick_ms, last_sim_ms,
-                last_rnd_ms, last_lisa_ms, last_hud_ms, last_gpu_conv_ms + last_gpu_sync_ms,
-                last_gpu_conv_ms, last_gpu_sync_ms, last_aud_ms, log_p_ms,
-                static_cast<unsigned long>(log_p_t),
-                static_cast<unsigned long>(log_p_b),
-                static_cast<unsigned long>(log_p_p),
-                static_cast<unsigned long>(log_p_vp),
-                static_cast<unsigned long>(pstats.baked_verts),
-                static_cast<unsigned long>(pstats.candidates),
-                static_cast<unsigned long>(pstats.dyn_blend_tris),
-                static_cast<unsigned long>(pstats.line_blend_tris),
-                static_cast<unsigned long>(pstats.op_mask),
-                interp_active ? 1 : 0,
-                static_cast<long>(cd_audio.current_track()), cd_audio.is_playing() ? 1 : 0,
-                static_cast<unsigned long>(cd_audio.hw_underruns()),
-                cd_audio.hw_decode_ms(),
-                static_cast<unsigned long>(audio.dropped_frames()),
-                static_cast<unsigned long>(m.heap_used_kib),
-                static_cast<unsigned long>(m.heap_total_kib),
-                static_cast<unsigned long>(m.linear_free_kib),
-                static_cast<unsigned long>(m.linear_total_kib),
-                static_cast<unsigned long>(m.vram_free_kib));
+            if (rd::ctr::log_net_connected()) {
+                const auto m = rd::ctr::query_mem_stats();
+                const bool log_menu_pica = !cur_in_race && pica_enabled && pica_menu_ready &&
+                                           ctx->menu_graphics.gpu_menu_active;
+                const auto mstats = pica_menu.last_stats();
+                const double log_p_ms = log_menu_pica ? mstats.cpu_build_ms : pstats.cpu_build_ms;
+                const rd::u32 log_p_t = log_menu_pica ? mstats.triangles : pstats.triangles;
+                const rd::u32 log_p_b = log_menu_pica ? mstats.batches : pstats.batches;
+                const rd::u32 log_p_p = log_menu_pica ? mstats.cached_pages : pstats.cached_pages;
+                const rd::u32 log_p_vp = log_menu_pica ? mstats.vram_pages : pstats.vram_pages;
+                const double log_ft_min = (ft_count > 0) ? ft_min_ms : 0.0;
+                const double log_ft_max = (ft_count > 0) ? ft_max_ms : 0.0;
+                const rd::u32 tg = video.consume_tear_guards();
+                rd::ctr::log_net_printf(
+                    "STAT",
+                    "%s(p%ld) fps=%.1f tick=%.1fms ft=%.1f..%.1fms(>19:%lu,>25:%lu) S=%.1f R=%.1f(L=%.1f H=%.1f) G=%.1f(C=%.1f S=%.1f gd=%.1f tg=%lu) "
+                    "A=%.1f | pica=%.1fms/%lut/%lub/%lup(v%lu) bv=%lu c=%lu db=%lu lb=%lu op=0x%lx "
+                    "interp=%d | mus=t%ld/%d(u=%lu,d=%.1fms,drop=%lu) | "
+                    "heap=%lu/%lu lin=%lu/%lu vram=%lu KiB",
+                    cur_state_label, static_cast<long>(cur_menu_page), fps, last_tick_ms,
+                    log_ft_min, log_ft_max,
+                    static_cast<unsigned long>(ft_over19), static_cast<unsigned long>(ft_over25),
+                    last_sim_ms,
+                    last_rnd_ms, last_lisa_ms, last_hud_ms, last_gpu_conv_ms + last_gpu_sync_ms,
+                    last_gpu_conv_ms, last_gpu_sync_ms,
+                    static_cast<double>(video.last_gpu_draw_ms()),
+                    static_cast<unsigned long>(tg),
+                    last_aud_ms, log_p_ms,
+                    static_cast<unsigned long>(log_p_t),
+                    static_cast<unsigned long>(log_p_b),
+                    static_cast<unsigned long>(log_p_p),
+                    static_cast<unsigned long>(log_p_vp),
+                    static_cast<unsigned long>(pstats.baked_verts),
+                    static_cast<unsigned long>(pstats.candidates),
+                    static_cast<unsigned long>(pstats.dyn_blend_tris),
+                    static_cast<unsigned long>(pstats.line_blend_tris),
+                    static_cast<unsigned long>(pstats.op_mask),
+                    interp_active ? 1 : 0,
+                    static_cast<long>(cd_audio.current_track()), cd_audio.is_playing() ? 1 : 0,
+                    static_cast<unsigned long>(cd_audio.hw_underruns()),
+                    cd_audio.hw_decode_ms(),
+                    static_cast<unsigned long>(audio.dropped_frames()),
+                    static_cast<unsigned long>(m.heap_used_kib),
+                    static_cast<unsigned long>(m.heap_total_kib),
+                    static_cast<unsigned long>(m.linear_free_kib),
+                    static_cast<unsigned long>(m.linear_total_kib),
+                    static_cast<unsigned long>(m.vram_free_kib));
+            }
+            ft_min_ms = 1e9;
+            ft_max_ms = 0.0;
+            ft_over19 = 0;
+            ft_over25 = 0;
+            ft_count = 0;
         }
 
-        rd::ctr::BottomUiTelemetry telem{};
-        telem.is_new_3ds = is_new_3ds;
-        telem.in_race = in_race;
-        telem.paused = paused;
-        telem.state_label = describe_state(*ctx);
-        telem.menu_page = ctx->menu.active_page;
-        telem.fps = fps;
-        telem.tick_ms = last_tick_ms;
-        telem.sim_ms = last_sim_ms;
-        telem.rnd_ms = last_rnd_ms;
-        telem.lisa_ms = last_lisa_ms;
-        telem.hud_ms = last_hud_ms;
-        telem.gpu_conv_ms = last_gpu_conv_ms;
-        telem.gpu_sync_ms = last_gpu_sync_ms;
-        telem.aud_ms = last_aud_ms;
-        telem.draw_cmds = last_draw_cmds;
-        telem.mode_w = video.mode_width();
-        telem.mode_h = video.mode_height();
-        telem.linram_free_kib = linearSpaceFree() / 1024;
-        telem.wide_aspect = video.is_wide();
-        telem.linear_filter = video.is_linear();
-        telem.pica_enabled = pica_enabled && pica_ready;
-        telem.pica_build_ms = pstats.cpu_build_ms;
-        telem.pica_tris = pstats.triangles;
-        telem.pica_batches = pstats.batches;
-        telem.audio_available = audio.available();
-        telem.audio_rate = audio.sample_rate();
-        telem.music_tracks = cd_audio.audio_track_count();
-        telem.music_track = cd_audio.current_track();
-        telem.music_playing = cd_audio.is_playing();
-        telem.music_hw = cd_audio.hw_streaming();
-        telem.music_core = cd_audio.hw_thread_core();
-        telem.music_muted = cd_audio.user_muted();
-        telem.profile_saves = profile.save_count();
-        if (in_race && !ctx->world.racers.empty()) {
-            const auto& r0 = ctx->world.racers[0];
-            telem.speed_metric = r0.speed_metric;
-            telem.gear = r0.gear;
-            telem.lap = r0.completed_laps;
-            telem.rank = r0.current_standing_rank;
-            telem.turbo_charge = r0.turbo_charge;
+        if (!bottom_ui_updated) {
+            run_bottom_ui_update(now_ms);
         }
-        bottom_ui.update_telemetry(telem, now_ms);
 
         if (ui_actions.ui_dirty && !presented) {
             video.present_ui_only();

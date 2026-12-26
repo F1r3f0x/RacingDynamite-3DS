@@ -23,6 +23,12 @@ extern gxCmdQueue_s __C3D_Context;
 namespace rd::ctr {
 namespace {
 
+inline void wait_top_vblank0(::u32 vb_before) noexcept {
+    while (C3D_FrameCounter(0) == vb_before) {
+        gspWaitForAnyEvent();
+    }
+}
+
 uint16_t next_pow2(rd::u32 v) noexcept {
     rd::u32 p = 64;
     while (p < v && p < 1024) p <<= 1;
@@ -96,6 +102,10 @@ struct CtrVideoC3d::Impl {
 
     bool suppress_present = false;
     bool gpu_hung = false;
+    bool prev_pica_submitted = false;
+    ::u32 prev_vb_at_submit = 0;
+    float last_gpu_draw_ms = 0.0f;
+    rd::u32 tear_guard_count = 0;
 
     std::array<rd::hal::RgbColor, 256> last_palette{};
     std::array<uint16_t, 256> pal565{};
@@ -328,6 +338,7 @@ void CtrVideoC3d::close() {
     impl_->top_target = nullptr;
     impl_->top_target_right = nullptr;
     impl_->bottom_target = nullptr;
+    impl_->prev_pica_submitted = false;
     impl_->initialized = false;
 }
 
@@ -475,7 +486,7 @@ void CtrVideoC3d::present_pica_race(
     const std::function<void()>& prepare_async_fn,
     const std::function<void()>& commit_sync_fn,
     const std::function<void(float eye_slider, bool flip_vbo)>& draw_3d_fn, bool draw_hud,
-    bool redraw_bottom, bool clear_color) {
+    bool redraw_bottom, bool clear_color, const std::function<void()>& post_submit_fn) {
     if (!impl_->initialized || impl_->gpu_hung) return;
 
     const float slider = std::clamp(osGet3DSliderState(), 0.0f, 1.0f);
@@ -487,37 +498,59 @@ void CtrVideoC3d::present_pica_race(
 
     const ::u64 t_wait0 = svcGetSystemTick();
 
-    // Event-driven wait with 3 s watchdog (replaces 500 us sleep-polling loop).
-    bool began = C3D_FrameBegin(C3D_FRAME_NONBLOCK);
-    if (!began) {
-        if (gxCmdQueueWait(&__C3D_Context, 3'000'000'000LL)) {
-            began = C3D_FrameBegin(C3D_FRAME_NONBLOCK);
-        }
-        if (!began) {
-            impl_->gpu_hung = true;
-            const gxCmdQueue_s& q = __C3D_Context;
-            log_printf("GPU_HANG",
-                       "PICA200 did not finish previous frame within 3000ms (presents=%llu) | "
-                       "gxq num=%u cur=%u last=%u cmdbuf=%.1f%%",
-                       static_cast<unsigned long long>(impl_->present_count),
-                       static_cast<unsigned>(q.numEntries),
-                       static_cast<unsigned>(q.curEntry),
-                       static_cast<unsigned>(q.lastEntry),
-                       static_cast<double>(C3D_GetCmdBufUsage()) * 100.0);
-            if (q.entries) {
-                const unsigned n = std::min<unsigned>(q.numEntries, 32u);
-                for (unsigned i = 0; i < n; ++i) {
-                    const auto& e = q.entries[i];
-                    log_printf("GPU_HANG",
-                               "  gx[%u] type=%u a0=0x%08lx a1=0x%08lx a2=0x%08lx",
-                               i, static_cast<unsigned>(e.type),
-                               static_cast<unsigned long>(e.args[0]),
-                               static_cast<unsigned long>(e.args[1]),
-                               static_cast<unsigned long>(e.args[2]));
-                }
+    auto report_gpu_hang = [&] {
+        impl_->gpu_hung = true;
+        const gxCmdQueue_s& q = __C3D_Context;
+        log_printf("GPU_HANG",
+                   "PICA200 did not finish previous frame within 3000ms (presents=%llu) | "
+                   "gxq num=%u cur=%u last=%u cmdbuf=%.1f%%",
+                   static_cast<unsigned long long>(impl_->present_count),
+                   static_cast<unsigned>(q.numEntries),
+                   static_cast<unsigned>(q.curEntry),
+                   static_cast<unsigned>(q.lastEntry),
+                   static_cast<double>(C3D_GetCmdBufUsage()) * 100.0);
+        if (q.entries) {
+            const unsigned n = std::min<unsigned>(q.numEntries, 32u);
+            for (unsigned i = 0; i < n; ++i) {
+                const auto& e = q.entries[i];
+                log_printf("GPU_HANG",
+                           "  gx[%u] type=%u a0=0x%08lx a1=0x%08lx a2=0x%08lx",
+                           i, static_cast<unsigned>(e.type),
+                           static_cast<unsigned long>(e.args[0]),
+                           static_cast<unsigned long>(e.args[1]),
+                           static_cast<unsigned long>(e.args[2]));
             }
+        }
+    };
+
+    // 2. Wait for top-screen VBlank0 so Frame N-1 swaps cleanly onto the LCD and FB[back] is free.
+    bool vb_already_passed = false;
+    if (impl_->prev_pica_submitted) {
+        vb_already_passed = (C3D_FrameCounter(0) != impl_->prev_vb_at_submit);
+        wait_top_vblank0(impl_->prev_vb_at_submit);
+    }
+
+    // 3. Ensure Frame N-1's GPU queue completed (normally 0 ms wait since GPU started at t ~ 1 ms).
+    //    If PICA200 was still busy at/after VBlank0 (or took > 14.5 ms when CPU arrived late),
+    //    wait one more VBlank0 so GX_DisplayTransfer never overwrites the live scanning front buffer.
+    const bool gpu_done_now = gxCmdQueueWait(&__C3D_Context, 0);
+    if (!gpu_done_now) {
+        if (!gxCmdQueueWait(&__C3D_Context, 3'000'000'000LL)) {
+            report_gpu_hang();
             return;
         }
+    }
+    if (impl_->prev_pica_submitted) {
+        const float gpu_ms = C3D_GetDrawingTime();
+        impl_->last_gpu_draw_ms = gpu_ms;
+        if (!gpu_done_now || (vb_already_passed && gpu_ms > 14.5f)) {
+            wait_top_vblank0(C3D_FrameCounter(0));
+            ++impl_->tear_guard_count;
+        }
+    }
+    if (!C3D_FrameBegin(C3D_FRAME_NONBLOCK)) {
+        report_gpu_hang();
+        return;
     }
 
     const ::u64 t_wait1 = svcGetSystemTick();
@@ -596,13 +629,15 @@ void CtrVideoC3d::present_pica_race(
         }
     }
 
+    impl_->prev_vb_at_submit = C3D_FrameCounter(0);
     C3D_FrameEnd(0);
-
-    // Adaptive VSync: returns immediately if a VBlank already elapsed while CPU/GPU worked,
-    // otherwise sleeps cleanly until the end of the current VBlank while PICA200 finishes frame N.
-    gspWaitForEvent(GSPGPU_EVENT_VBlank0, false);
-
+    impl_->prev_pica_submitted = true;
     const ::u64 t_draw1 = svcGetSystemTick();
+
+    // Return immediately while PICA200 rasterizes Frame N; run post_submit_fn (audio fill,
+    // bottom UI telemetry rebuild) in parallel with PICA200 (excluded from GPU sync_ticks).
+    if (post_submit_fn) post_submit_fn();
+
     const ::u64 sync_ticks = (t_wait1 - t_wait0) + (t_draw1 - t_draw0);
     const double sync_ms =
         static_cast<double>(sync_ticks) * 1000.0 / static_cast<double>(SYSCLOCK_ARM11);
@@ -742,6 +777,7 @@ void CtrVideoC3d::present(const rd::hal::FrameView& frame) {
     const ::u64 t_conv = svcGetSystemTick();
 
     // Synchronize with previous GPU frame before overwriting VRAM texture.
+    impl_->prev_pica_submitted = false;
     if (impl_->stereo_enabled) {
         wait_gpu_idle();
         gfxSet3D(false);
@@ -778,6 +814,7 @@ void CtrVideoC3d::present(const rd::hal::FrameView& frame) {
 
 void CtrVideoC3d::present_ui_only() {
     if (!impl_->initialized) return;
+    impl_->prev_pica_submitted = false;
     C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
     impl_->draw_top_and_bottom();
     C3D_FrameEnd(0);
@@ -801,6 +838,13 @@ rd::u64 CtrVideoC3d::present_count() const noexcept { return impl_->present_coun
 double CtrVideoC3d::last_present_ms() const noexcept { return impl_->last_present_ms; }
 double CtrVideoC3d::last_conv_ms() const noexcept { return impl_->last_conv_ms; }
 double CtrVideoC3d::last_sync_ms() const noexcept { return impl_->last_sync_ms; }
+rd::u32 CtrVideoC3d::vblank_counter() const noexcept { return C3D_FrameCounter(0); }
+float CtrVideoC3d::last_gpu_draw_ms() const noexcept { return impl_->last_gpu_draw_ms; }
+rd::u32 CtrVideoC3d::consume_tear_guards() noexcept {
+    const rd::u32 c = impl_->tear_guard_count;
+    impl_->tear_guard_count = 0;
+    return c;
+}
 
 bool CtrVideoC3d::save_last_frame_ppm(const char* path) const {
     if (!path || !impl_->tex_valid || impl_->present_count == 0) return false;

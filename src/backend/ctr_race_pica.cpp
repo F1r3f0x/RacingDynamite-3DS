@@ -1157,6 +1157,7 @@ struct CtrRaceRendererPica::Impl {
     rd::i32 weather_tex_pid = -1;
     std::vector<std::vector<TriVerts>> opaque_bins;
     std::vector<std::vector<TriVerts>> cutout_bins;
+    std::vector<std::vector<TriVerts>> particle_blend_bins;
     std::array<rd::i32, kNumBlendBuckets> blend_heads{};
     rd::i32 min_blend_b = kNumBlendBuckets;
     rd::i32 max_blend_b = -1;
@@ -1258,6 +1259,7 @@ struct CtrRaceRendererPica::Impl {
         weather_rel_verts.clear();
         opaque_bins.clear();
         cutout_bins.clear();
+        particle_blend_bins.clear();
         last_page_sheet = 0xFFFFu;
         last_page_offset = 0xFFFFFFFFu;
         last_page_kind = 0xFFu;
@@ -1400,6 +1402,8 @@ struct CtrRaceRendererPica::Impl {
         opaque_bins.back().reserve(64);
         cutout_bins.emplace_back();
         cutout_bins.back().reserve(32);
+        particle_blend_bins.emplace_back();
+        particle_blend_bins.back().reserve(32);
         last_page_sheet = sheet_idx;
         last_page_offset = page_offset;
         last_page_kind = kind;
@@ -3258,12 +3262,12 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
         impl_->weather_tex_pid = -1;
         for (auto& bin : impl_->opaque_bins) bin.clear();
         for (auto& bin : impl_->cutout_bins) bin.clear();
+        for (auto& bin : impl_->particle_blend_bins) bin.clear();
         impl_->min_blend_b = kNumBlendBuckets;
         impl_->max_blend_b = -1;
         impl_->blend_items.clear();
         frame_candidates += static_cast<rd::u32>(impl_->candidates.size());
 
-        constexpr float kPtHalf = 0.5f;
         constexpr float kLineHalf = 0.65f;
         const rd::u8* cached_weather_mesh = nullptr;
         rd::u32 cached_weather_vcount = 0;
@@ -3408,27 +3412,33 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                         const float wv = f_depth_bias + zc;
                         const float dl = std::max(f_min_depth, f_min_depth + 4.0f * zc);
                         if (dl > 200.0f && wv > f_near_w) {
-                            const float inv_w = 1.0f / std::max(1.0f, wv);
+                            const float inv_w = 1.0f / wv;
                             const float sx = pp.half_vp_w + pp.scale_x * xc * inv_w;
                             const float sy = pp.half_vp_h + pp.scale_y * yc * inv_w;
-                            if (sx >= -4.0f && sx <= vp_w + 4.0f && sy >= -4.0f && sy <= vp_h + 4.0f) {
+                            if (sx >= 0.5f && sx <= vp_w - 0.5f && sy >= 0.5f && sy <= vp_h - 0.5f) {
                                 const float pz = pica_z_from_inv_w(pp, inv_w, 0.0003f);
-                                const float w_s = std::max(f_near_w, wv);
+                                const float dx_w = pp.inv_vp_w * wv;
+                                const float dy_w = pp.inv_vp_h * wv;
+                                const float gx_c = -(sx * pp.inv_vp_w * 2.0f - 1.0f) * wv;
+                                const float gy_c = (1.0f - sy * pp.inv_vp_h * 2.0f) * wv;
+                                const float gx0 = gx_c + dx_w, gx1 = gx_c - dx_w;
+                                const float gy0 = gy_c + dy_w, gy1 = gy_c - dy_w;
+                                const float pzw = pz * wv;
                                 const rd::u8 cidx = static_cast<rd::u8>(color & 255u);
                                 if (op0 == 1u) {
                                     const auto c = pal[cidx];
-                                    const PicaDynVert q0 = make_screen_vert_notex(pp, sx - kPtHalf, sy - kPtHalf, pz, c.r, c.g, c.b, 255, w_s);
-                                    const PicaDynVert q1 = make_screen_vert_notex(pp, sx + kPtHalf, sy - kPtHalf, pz, c.r, c.g, c.b, 255, w_s);
-                                    const PicaDynVert q2 = make_screen_vert_notex(pp, sx + kPtHalf, sy + kPtHalf, pz, c.r, c.g, c.b, 255, w_s);
-                                    const PicaDynVert q3 = make_screen_vert_notex(pp, sx - kPtHalf, sy + kPtHalf, pz, c.r, c.g, c.b, 255, w_s);
+                                    const PicaDynVert q0{gy0, gx0, pzw, wv, 0, 1024, c.r, c.g, c.b, 255};
+                                    const PicaDynVert q1{gy0, gx1, pzw, wv, 0, 1024, c.r, c.g, c.b, 255};
+                                    const PicaDynVert q2{gy1, gx1, pzw, wv, 0, 1024, c.r, c.g, c.b, 255};
+                                    const PicaDynVert q3{gy1, gx0, pzw, wv, 0, 1024, c.r, c.g, c.b, 255};
                                     impl_->solid_opaque_tris.push_back({q0, q1, q2});
                                     impl_->solid_opaque_tris.push_back({q0, q2, q3});
                                 } else {
                                     const auto& e = impl_->shd_blend_u8[cidx];
-                                    const PicaDynVert q0 = make_screen_vert_notex(pp, sx - kPtHalf, sy - kPtHalf, pz, e[0], e[1], e[2], e[3], w_s);
-                                    const PicaDynVert q1 = make_screen_vert_notex(pp, sx + kPtHalf, sy - kPtHalf, pz, e[0], e[1], e[2], e[3], w_s);
-                                    const PicaDynVert q2 = make_screen_vert_notex(pp, sx + kPtHalf, sy + kPtHalf, pz, e[0], e[1], e[2], e[3], w_s);
-                                    const PicaDynVert q3 = make_screen_vert_notex(pp, sx - kPtHalf, sy + kPtHalf, pz, e[0], e[1], e[2], e[3], w_s);
+                                    const PicaDynVert q0{gy0, gx0, pzw, wv, 0, 1024, e[0], e[1], e[2], e[3]};
+                                    const PicaDynVert q1{gy0, gx1, pzw, wv, 0, 1024, e[0], e[1], e[2], e[3]};
+                                    const PicaDynVert q2{gy1, gx1, pzw, wv, 0, 1024, e[0], e[1], e[2], e[3]};
+                                    const PicaDynVert q3{gy1, gx0, pzw, wv, 0, 1024, e[0], e[1], e[2], e[3]};
                                     impl_->line_blend_tris.push_back({q0, q1, q2});
                                     impl_->line_blend_tris.push_back({q0, q2, q3});
                                 }
@@ -3469,7 +3479,7 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                             const float half_w = std::abs((u1 - u0) * (factor * (static_cast<float>(static_cast<rd::i32>(pl[5])) * f_proj_norm_w) * kInv65536)) * 0.5f;
                             const float half_h = std::abs((v1 - v0) * (factor * (static_cast<float>(static_cast<rd::i32>(pl[6])) * f_proj_norm_h) * kInv65536)) * 0.5f;
                             if (half_w >= 0.1f && half_h >= 0.1f) {
-                                const float inv_w = 1.0f / std::max(1.0f, wv);
+                                const float inv_w = 1.0f / wv;
                                 const float sx = pp.half_vp_w + pp.scale_x * xc * inv_w;
                                 const float sy = pp.half_vp_h + pp.scale_y * yc * inv_w;
                                 const float raw_x0 = sx - half_w;
@@ -3504,19 +3514,22 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                                         const rd::i32 pid = impl_->get_or_upload_page(lisa.textures, sheet_idx, pl[4], 1u);
                                         if (pid >= 0) {
                                             const float pz = pica_z_from_inv_w(pp, inv_w, 0.00025f);
-                                            const float w_s = std::max(f_near_w, wv);
                                             const int16_t su0 = pack_uv_s16(tu0 * (1.0f / 256.0f));
                                             const int16_t su1 = pack_uv_s16(tu1 * (1.0f / 256.0f));
                                             const int16_t sv0 = pack_uv_s16(1.0f - tv0 * (1.0f / 256.0f));
                                             const int16_t sv1 = pack_uv_s16(1.0f - tv1 * (1.0f / 256.0f));
-                                            const PicaDynVert q0 = make_screen_vert_uv16(pp, x0, y0, pz, su0, sv0, 255, 255, 255, 255, w_s);
-                                            const PicaDynVert q1 = make_screen_vert_uv16(pp, x1, y0, pz, su1, sv0, 255, 255, 255, 255, w_s);
-                                            const PicaDynVert q2 = make_screen_vert_uv16(pp, x1, y1, pz, su1, sv1, 255, 255, 255, 255, w_s);
-                                            const PicaDynVert q3 = make_screen_vert_uv16(pp, x0, y1, pz, su0, sv1, 255, 255, 255, 255, w_s);
-                                            rd::i32 d = static_cast<rd::i32>(dl * 2.8f) >> 4;
-                                            if (material >= 100) d -= 92;
-                                            impl_->push_blend_tri(d, DrawState::tex_blend, pid, q0, q1, q2);
-                                            impl_->push_blend_tri(d, DrawState::tex_blend, pid, q0, q2, q3);
+                                            const float gx0 = -(x0 * pp.inv_vp_w * 2.0f - 1.0f) * wv;
+                                            const float gx1 = -(x1 * pp.inv_vp_w * 2.0f - 1.0f) * wv;
+                                            const float gy0 = (1.0f - y0 * pp.inv_vp_h * 2.0f) * wv;
+                                            const float gy1 = (1.0f - y1 * pp.inv_vp_h * 2.0f) * wv;
+                                            const float pzw = pz * wv;
+                                            const PicaDynVert q0{gy0, gx0, pzw, wv, su0, sv0, 255, 255, 255, 255};
+                                            const PicaDynVert q1{gy0, gx1, pzw, wv, su1, sv0, 255, 255, 255, 255};
+                                            const PicaDynVert q2{gy1, gx1, pzw, wv, su1, sv1, 255, 255, 255, 255};
+                                            const PicaDynVert q3{gy1, gx0, pzw, wv, su0, sv1, 255, 255, 255, 255};
+                                            auto& pbin = impl_->particle_blend_bins[static_cast<std::size_t>(pid)];
+                                            pbin.push_back({q0, q1, q2});
+                                            pbin.push_back({q0, q2, q3});
                                         }
                                     }
                                 }
@@ -3901,27 +3914,34 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                     if (!read_u32_ptr(cur, end, color)) break;
                     const auto& pv = impl_->proj_verts[vi[0]];
                     if (pv.depth_lisa <= 200.0f || pv.w <= f_near_w) continue;
-                    const float inv_w = 1.0f / std::max(1.0f, pv.w);
+                    const float wv = pv.w;
+                    const float inv_w = 1.0f / wv;
                     const float sx = pp.half_vp_w + pp.scale_x * pv.xc * inv_w;
                     const float sy = pp.half_vp_h + pp.scale_y * pv.yc * inv_w;
-                    if (sx < -4.0f || sx > vp_w + 4.0f || sy < -4.0f || sy > vp_h + 4.0f) continue;
+                    if (sx < 0.5f || sx > vp_w - 0.5f || sy < 0.5f || sy > vp_h - 0.5f) continue;
                     const float pz = pica_z_from_inv_w(pp, inv_w, 0.0003f);
-                    const float w_s = std::max(f_near_w, pv.w);
+                    const float dx_w = pp.inv_vp_w * wv;
+                    const float dy_w = pp.inv_vp_h * wv;
+                    const float gx_c = -(sx * pp.inv_vp_w * 2.0f - 1.0f) * wv;
+                    const float gy_c = (1.0f - sy * pp.inv_vp_h * 2.0f) * wv;
+                    const float gx0 = gx_c + dx_w, gx1 = gx_c - dx_w;
+                    const float gy0 = gy_c + dy_w, gy1 = gy_c - dy_w;
+                    const float pzw = pz * wv;
                     const rd::u8 cidx = static_cast<rd::u8>(color & 255u);
                     if (op == 1) {
                         const auto c = pal[cidx];
-                        const PicaDynVert q0 = make_screen_vert_notex(pp, sx - kPtHalf, sy - kPtHalf, pz, c.r, c.g, c.b, 255, w_s);
-                        const PicaDynVert q1 = make_screen_vert_notex(pp, sx + kPtHalf, sy - kPtHalf, pz, c.r, c.g, c.b, 255, w_s);
-                        const PicaDynVert q2 = make_screen_vert_notex(pp, sx + kPtHalf, sy + kPtHalf, pz, c.r, c.g, c.b, 255, w_s);
-                        const PicaDynVert q3 = make_screen_vert_notex(pp, sx - kPtHalf, sy + kPtHalf, pz, c.r, c.g, c.b, 255, w_s);
+                        const PicaDynVert q0{gy0, gx0, pzw, wv, 0, 1024, c.r, c.g, c.b, 255};
+                        const PicaDynVert q1{gy0, gx1, pzw, wv, 0, 1024, c.r, c.g, c.b, 255};
+                        const PicaDynVert q2{gy1, gx1, pzw, wv, 0, 1024, c.r, c.g, c.b, 255};
+                        const PicaDynVert q3{gy1, gx0, pzw, wv, 0, 1024, c.r, c.g, c.b, 255};
                         impl_->solid_opaque_tris.push_back({q0, q1, q2});
                         impl_->solid_opaque_tris.push_back({q0, q2, q3});
                     } else {
                         const auto& e = impl_->shd_blend_u8[cidx];
-                        const PicaDynVert q0 = make_screen_vert_notex(pp, sx - kPtHalf, sy - kPtHalf, pz, e[0], e[1], e[2], e[3], w_s);
-                        const PicaDynVert q1 = make_screen_vert_notex(pp, sx + kPtHalf, sy - kPtHalf, pz, e[0], e[1], e[2], e[3], w_s);
-                        const PicaDynVert q2 = make_screen_vert_notex(pp, sx + kPtHalf, sy + kPtHalf, pz, e[0], e[1], e[2], e[3], w_s);
-                        const PicaDynVert q3 = make_screen_vert_notex(pp, sx - kPtHalf, sy + kPtHalf, pz, e[0], e[1], e[2], e[3], w_s);
+                        const PicaDynVert q0{gy0, gx0, pzw, wv, 0, 1024, e[0], e[1], e[2], e[3]};
+                        const PicaDynVert q1{gy0, gx1, pzw, wv, 0, 1024, e[0], e[1], e[2], e[3]};
+                        const PicaDynVert q2{gy1, gx1, pzw, wv, 0, 1024, e[0], e[1], e[2], e[3]};
+                        const PicaDynVert q3{gy1, gx0, pzw, wv, 0, 1024, e[0], e[1], e[2], e[3]};
                         impl_->line_blend_tris.push_back({q0, q1, q2});
                         impl_->line_blend_tris.push_back({q0, q2, q3});
                     }
@@ -4300,6 +4320,12 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                                         item.v0, item.v1, item.v2);
                 }
             }
+        }
+        for (std::size_t p = 0; p < impl_->particle_blend_bins.size(); ++p) {
+            if (impl_->particle_blend_bins[p].empty()) continue;
+            frame_dyn_blend_tris += static_cast<rd::u32>(impl_->particle_blend_bins[p].size());
+            impl_->emit_bin_batch(vbo_dst, vert_count, DrawState::tex_blend,
+                                  static_cast<rd::i32>(p), impl_->particle_blend_bins[p]);
         }
         impl_->emit_bin_batch(vbo_dst, vert_count, DrawState::solid_blend, -1, impl_->line_blend_tris);
         if (impl_->weather_tex_pid >= 0 && !impl_->weather_tex_blend_tris.empty()) {
