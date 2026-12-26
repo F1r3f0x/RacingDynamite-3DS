@@ -490,21 +490,6 @@ int main(int, char**) {
         const auto ui_actions = bottom_ui.handle_touch(
             input.touch_down(), input.touch_held(), input.touch_x(), input.touch_y(),
             touch_now_ms, in_race);
-        if (ui_actions.toggle_renderer && pica_ready) {
-            pica_enabled = !pica_enabled;
-            interp.reset();
-            has_race_vb = false;
-            enforce_pica_graphics_options(*ctx, pica_enabled);
-            if (!in_race && ctx->menu.active_page == 10) {
-                ctx->menu.motion.redraw = 1;
-            }
-            if (!pica_enabled) {
-                ctx->services.skip_software_race_render = false;
-                video.set_suppress_present(false);
-            }
-            rd::ctr::log_printf("UI", "toggle_renderer -> %s", pica_enabled ? "PICA3D" : "Software");
-            bottom_ui.mark_dirty();
-        }
         if (ui_actions.toggle_aspect) {
             video.toggle_aspect();
             rd::ctr::log_printf("UI", "toggle_aspect -> %s", video.is_wide() ? "Hor+" : "4:3");
@@ -513,24 +498,12 @@ int main(int, char**) {
             video.toggle_filter();
             rd::ctr::log_printf("UI", "toggle_filter -> %s", video.is_linear() ? "Linear" : "Nearest");
         }
-        if (ui_actions.toggle_music_mute) {
-            cd_audio.set_user_muted(!cd_audio.user_muted());
-            rd::ctr::log_printf("UI", "toggle_music_mute -> %d", cd_audio.user_muted() ? 1 : 0);
-        }
-        if (ui_actions.toggle_pause) {
-            input.inject_key_tap(1); // Esc / START
-            force_pause_step = true;
-        }
         if (ui_actions.reset_controls) {
             control_map.reset_defaults();
             input.set_controls(control_map);
             bottom_ui.set_controls(control_map);
             rd::ctr::save_control_map(controls_path, control_map);
             rd::ctr::log_printf("UI", "reset controls to defaults");
-        }
-        if (ui_actions.request_exit) {
-            rd::ctr::log_printf("UI", "exit requested via bottom button");
-            input.request_quit();
         }
 
         if (input.quit_requested()) break;
@@ -586,6 +559,7 @@ int main(int, char**) {
             telem.is_new_3ds = is_new_3ds;
             telem.in_race = in_race;
             telem.paused = paused;
+            telem.splitscreen = ctx->world.settings.game_splitscreen != 0;
             telem.state_label = describe_state(*ctx);
             telem.menu_page = ctx->menu.active_page;
             telem.fps = fps;
@@ -597,16 +571,28 @@ int main(int, char**) {
             telem.gpu_conv_ms = last_gpu_conv_ms;
             telem.gpu_sync_ms = last_gpu_sync_ms;
             telem.aud_ms = audio_filled ? aud_ms : last_aud_ms;
+            telem.gpu_draw_ms = video.last_gpu_draw_ms();
             telem.draw_cmds = last_draw_cmds;
             telem.mode_w = video.mode_width();
             telem.mode_h = video.mode_height();
-            telem.linram_free_kib = linearSpaceFree() / 1024;
+            if (bottom_ui.active_tab() == rd::ctr::BottomUiTab::debug) {
+                const auto mem = rd::ctr::query_mem_stats();
+                telem.linram_free_kib = mem.linear_free_kib;
+                telem.heap_used_kib = mem.heap_used_kib;
+                telem.heap_total_kib = mem.heap_total_kib;
+                telem.vram_free_kib = mem.vram_free_kib;
+            } else {
+                telem.linram_free_kib = linearSpaceFree() / 1024;
+            }
             telem.wide_aspect = video.is_wide();
             telem.linear_filter = video.is_linear();
             telem.pica_enabled = pica_enabled && pica_ready;
+            telem.stereo_active = (osGet3DSliderState() > 0.01f);
+            telem.interp_active = interp_active;
             telem.pica_build_ms = ui_pstats.cpu_build_ms;
             telem.pica_tris = ui_pstats.triangles;
             telem.pica_batches = ui_pstats.batches;
+            telem.pica_vram_pages = ui_pstats.vram_pages;
             telem.audio_available = audio.available();
             telem.audio_rate = audio.sample_rate();
             telem.music_tracks = cd_audio.audio_track_count();
@@ -618,10 +604,15 @@ int main(int, char**) {
             telem.profile_saves = profile.save_count();
             if (in_race && !ctx->world.racers.empty()) {
                 const auto& r0 = ctx->world.racers[0];
-                telem.speed_metric = r0.speed_metric;
+                telem.speed_phys =
+                    !ctx->world.physics.empty() ? ctx->world.physics[0].speed : r0.speed_metric;
+                telem.rpm = r0.rpm;
                 telem.gear = r0.gear;
                 telem.lap = r0.completed_laps;
                 telem.rank = r0.current_standing_rank;
+                telem.lap_elapsed = r0.lap_elapsed;
+                telem.lap_best = r0.lap_best;
+                telem.race_elapsed = r0.race_time_snapshot;
                 telem.turbo_charge = r0.turbo_charge;
             }
             bottom_ui.update_telemetry(telem, ui_now_ms);
@@ -755,13 +746,16 @@ int main(int, char**) {
                 pica_menu.release_resources();
                 // Bake static track/car VBOs and upload textures to VRAM BEFORE C3D_FrameBegin.
                 pica_race.ensure_track_ready(*ctx, video.is_linear());
-                const bool redraw_bottom = bottom_ui.needs_redraw();
+                const bool hud_on_bottom =
+                    bottom_ui.swap_ui_active() && !paused_now && ctx->world.results.page == 0 &&
+                    ctx->world.settings.game_splitscreen == 0;
+                const bool redraw_bottom = hud_on_bottom || bottom_ui.needs_redraw();
                 const bool stereo_now = (osGet3DSliderState() > 0.01f);
                 video.present_pica_race(
                     [&] {
                         pica_race.prepare_frame(*ctx, video.is_wide(), video.is_linear(),
                                                 use_interp_now ? &interp : nullptr, alpha, true,
-                                                stereo_now);
+                                                stereo_now, hud_on_bottom);
                     },
                     [&] {
                         pica_race.commit_gpu_uploads(video.is_linear());
@@ -793,11 +787,16 @@ int main(int, char**) {
                         }
                         audio_filled = true;
                         const rd::u64 ui_now_ms = real_clock.real_ms();
-                        if (steps == 0 || paused_now || (ui_now_ms - last_ui_push_ms) >= 1000u) {
+                        const rd::u64 push_period =
+                            (bottom_ui.active_tab() == rd::ctr::BottomUiTab::telemetry) ? 150u
+                                                                                        : 1000u;
+                        if (steps == 0 || paused_now || (ui_now_ms - last_ui_push_ms) >= push_period) {
                             run_bottom_ui_update(ui_now_ms);
                         }
                         bottom_ui_updated = true;
-                    });
+                    },
+                    hud_on_bottom ? std::function<void()>([&] { pica_race.draw_bottom_hud(); })
+                                  : std::function<void()>{});
                 was_race_overlay = show_race_overlay;
                 if (redraw_bottom) bottom_ui.consume_redraw();
                 if (video.gpu_hung()) {

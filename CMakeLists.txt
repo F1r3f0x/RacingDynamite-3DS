@@ -17,8 +17,29 @@ if(NINTENDO_3DS)
     endif()
     target_compile_options(rd_core PRIVATE -O3 -flto=auto)
 
+    execute_process(
+        COMMAND git -c safe.directory=* rev-parse --short HEAD
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        OUTPUT_VARIABLE RD_GIT_COMMIT
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+    )
+    if(NOT RD_GIT_COMMIT)
+        set(RD_GIT_COMMIT "unknown")
+    endif()
+
     ctr_add_shader_library(rd_pica_race3d_vsh src/shaders/race3d.v.pica)
     dkp_add_embedded_binary_library(rd_pica_shaders rd_pica_race3d_vsh)
+
+    ctr_add_graphics_target(rd_ui_icon IMAGE
+        INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/assets/icon64.png"
+        OPTIONS -f rgba8888 -z auto
+    )
+    ctr_add_graphics_target(rd_ui_logo IMAGE
+        INPUTS "${CMAKE_CURRENT_SOURCE_DIR}/assets/logo_banner.png"
+        OPTIONS -f rgba8888 -z auto
+    )
+    dkp_add_embedded_binary_library(rd_ui_assets rd_ui_icon rd_ui_logo)
 
     add_executable(RacingDynamite
         src/app/autotest.cpp
@@ -44,6 +65,7 @@ if(NINTENDO_3DS)
     pkg_check_modules(VORBISIDEC REQUIRED IMPORTED_TARGET vorbisidec)
 
     target_include_directories(RacingDynamite PRIVATE src upstream/port/enhanced/include)
+    target_compile_definitions(RacingDynamite PRIVATE RD_GIT_COMMIT="${RD_GIT_COMMIT}")
     target_compile_options(RacingDynamite PRIVATE -O3 -flto=auto)
     set_source_files_properties(
         src/backend/ctr_race_pica.cpp
@@ -54,13 +76,14 @@ if(NINTENDO_3DS)
         -O3 -flto=auto
         -fsigned-char -fwrapv -ffp-contract=off -fno-fast-math -fno-strict-aliasing
     )
-    target_link_libraries(RacingDynamite PRIVATE rd_core rd_pica_shaders citro2d citro3d PkgConfig::VORBISIDEC ctru m)
+    target_link_libraries(RacingDynamite PRIVATE rd_core rd_pica_shaders rd_ui_assets citro2d citro3d PkgConfig::VORBISIDEC ctru m)
 
     ctr_generate_smdh(
         OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/RacingDynamite.smdh"
         NAME "Racing Dynamite"
         DESCRIPTION "Ignition (1997) port for Nintendo 3DS"
         AUTHOR "F1r3f0x"
+        ICON "${CMAKE_CURRENT_SOURCE_DIR}/assets/icon48.png"
     )
     ctr_create_3dsx(RacingDynamite
         SMDH "${CMAKE_CURRENT_BINARY_DIR}/RacingDynamite.smdh"

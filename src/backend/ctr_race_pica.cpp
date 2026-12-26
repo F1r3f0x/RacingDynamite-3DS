@@ -1240,11 +1240,14 @@ struct CtrRaceRendererPica::Impl {
     std::vector<StaticDrawCmd> static_draws_blend;
     std::vector<DrawBatch> dyn_batches;
     std::vector<HudBatch> hud_batches;
+    std::vector<HudBatch> bottom_hud_batches;
     std::vector<DrawBatch> last_drawn_batches;
     int last_drawn_vbo_idx = 0;
+    int prepared_vbo_idx = 0;
     std::vector<ViewportPass> passes;
     ::u32 hud_vp_px = 0, hud_vp_py = 0, hud_vp_pw = 240, hud_vp_ph = 400;
     bool has_hud_pass = false;
+    bool has_bottom_hud_pass = false;
     PicaRaceStats stats{};
     bool vbo_overflow_logged = false;
     bool page_alloc_fail_logged = false;
@@ -1629,16 +1632,18 @@ struct CtrRaceRendererPica::Impl {
                        float canvas_w, float canvas_h,
                        float x0, float y0, float x1, float y1,
                        float u0, float v0, float u1, float v1,
-                       float r = 1.0f, float g = 1.0f, float b = 1.0f, float a = 1.0f) {
+                       float r = 1.0f, float g = 1.0f, float b = 1.0f, float a = 1.0f,
+                       std::vector<HudBatch>* dst_batches = nullptr) {
         if (vert_count + 6 > kMaxDynVerts) return;
+        auto& batches = dst_batches ? *dst_batches : hud_batches;
         const PicaDynVert q0 = make_hud_vert(canvas_w, canvas_h, x0, y0, u0, v0, r, g, b, a);
         const PicaDynVert q1 = make_hud_vert(canvas_w, canvas_h, x1, y0, u1, v0, r, g, b, a);
         const PicaDynVert q2 = make_hud_vert(canvas_w, canvas_h, x1, y1, u1, v1, r, g, b, a);
         const PicaDynVert q3 = make_hud_vert(canvas_w, canvas_h, x0, y1, u0, v1, r, g, b, a);
-        if (!hud_batches.empty() && hud_batches.back().tex == tex) {
-            hud_batches.back().count += 6;
+        if (!batches.empty() && batches.back().tex == tex) {
+            batches.back().count += 6;
         } else {
-            hud_batches.push_back(HudBatch{static_cast<rd::u32>(vert_count), 6u, tex});
+            batches.push_back(HudBatch{static_cast<rd::u32>(vert_count), 6u, tex});
         }
         vbo_dst[vert_count + 0] = q0;
         vbo_dst[vert_count + 1] = q1;
@@ -1650,12 +1655,14 @@ struct CtrRaceRendererPica::Impl {
     }
 
     void emit_hud_tri(PicaDynVert* vbo_dst, std::size_t& vert_count, C3D_Tex* tex,
-                      const PicaDynVert& v0, const PicaDynVert& v1, const PicaDynVert& v2) {
+                      const PicaDynVert& v0, const PicaDynVert& v1, const PicaDynVert& v2,
+                      std::vector<HudBatch>* dst_batches = nullptr) {
         if (vert_count + 3 > kMaxDynVerts) return;
-        if (!hud_batches.empty() && hud_batches.back().tex == tex) {
-            hud_batches.back().count += 3;
+        auto& batches = dst_batches ? *dst_batches : hud_batches;
+        if (!batches.empty() && batches.back().tex == tex) {
+            batches.back().count += 3;
         } else {
-            hud_batches.push_back(HudBatch{static_cast<rd::u32>(vert_count), 3u, tex});
+            batches.push_back(HudBatch{static_cast<rd::u32>(vert_count), 3u, tex});
         }
         vbo_dst[vert_count + 0] = v0;
         vbo_dst[vert_count + 1] = v1;
@@ -1666,7 +1673,8 @@ struct CtrRaceRendererPica::Impl {
     void emit_hud_sprite(PicaDynVert* vbo_dst, std::size_t& vert_count,
                          const rd::gfx::SpriteAtlas& sprites, rd::gfx::SpriteHandleId handle,
                          float canvas_w, float canvas_h, float sx_scale, float sy_scale,
-                         rd::i32 pos_x_fp8, rd::i32 pos_y_fp8, float scale = 1.0f) {
+                         rd::i32 pos_x_fp8, rd::i32 pos_y_fp8, float scale = 1.0f,
+                         std::vector<HudBatch>* dst_batches = nullptr) {
         const auto* rec = sprites.get_handle(handle);
         if (!rec || rec->image_id == 0) return;
         const auto img = sprites.get_image(rec->image_id);
@@ -1688,7 +1696,7 @@ struct CtrRaceRendererPica::Impl {
         const float v1 = v0 + static_cast<float>(img.height) / static_cast<float>(tex->th);
         emit_hud_quad(vbo_dst, vert_count, &tex->tex, canvas_w, canvas_h,
                       x0 * sx_scale, y0 * sy_scale, x1 * sx_scale, y1 * sy_scale,
-                      u0, v0, u1, v1);
+                      u0, v0, u1, v1, 1.0f, 1.0f, 1.0f, 1.0f, dst_batches);
     }
 
     void emit_hud_wipe(PicaDynVert* vbo_dst, std::size_t& vert_count,
@@ -2907,10 +2915,12 @@ bool CtrRaceRendererPica::ensure_track_ready(const rd::EngineContext& ctx, bool 
 bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_aspect,
                                         bool linear_filter,
                                         const rd::enhanced::InterpolationState* interp,
-                                        double alpha, bool draw_hud, bool stereo_active) {
+                                        double alpha, bool draw_hud, bool stereo_active,
+                                        bool hud_on_bottom) {
     if (!impl_->initialized) return false;
     impl_->dyn_batches.clear();
     impl_->hud_batches.clear();
+    impl_->bottom_hud_batches.clear();
     impl_->static_draws_opaque.clear();
     impl_->static_draws_cutout.clear();
     impl_->static_draws_blend.clear();
@@ -2918,6 +2928,8 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
     impl_->passes.clear();
     impl_->pending_skids.clear();
     impl_->has_hud_pass = false;
+    impl_->has_bottom_hud_pass = false;
+    impl_->prepared_vbo_idx = impl_->vbo_idx;
 
     const auto& w = ctx.world;
     const auto& lisa = ctx.lisa;
@@ -4638,34 +4650,58 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
             const int hud_h = static_cast<int>(std::lround(hud_h_f));
             const float vp_ox = static_cast<float>(vr.lx - canvas_x);
             const float vp_oy = static_cast<float>(vr.ly);
-            auto to_x = [&](float lx) { return vp_ox + lx * vp_sx; };
-            auto to_y = [&](float ly) { return vp_oy + ly * vp_sy; };
-            auto emit_rect_vp = [&](HudTexEntry& tex, int rx, int ry, int rw, int rh, float dx, float dy) {
+            const bool swap_bottom = hud_on_bottom && !split;
+
+            // Target viewport for swappable HUD instruments/readouts (bottom right pane 52..320 x 0..240 when swapped).
+            const float inst_cw = swap_bottom ? 320.0f : cw;
+            const float inst_ch = swap_bottom ? 240.0f : ch;
+            const float inst_sx = swap_bottom ? (tier > 0 ? 1.0f : (268.0f / 320.0f)) : vp_sx;
+            const float inst_sy = swap_bottom ? (tier > 0 ? 1.0f : (240.0f / 200.0f)) : vp_sy;
+            const float inst_ox = swap_bottom ? 52.0f : vp_ox;
+            const float inst_oy = swap_bottom ? 0.0f : vp_oy;
+            const int inst_hud_w = swap_bottom ? (tier > 0 ? 268 : 320) : hud_w;
+            const int inst_hud_h = swap_bottom ? (tier > 0 ? 240 : 200) : hud_h;
+            std::vector<HudBatch>* inst_dst =
+                swap_bottom ? &impl_->bottom_hud_batches : &impl_->hud_batches;
+
+            auto emit_rect_target = [&](std::vector<HudBatch>* dst,
+                                        float t_cw, float t_ch, float t_ox, float t_oy, float t_sx, float t_sy,
+                                        HudTexEntry& tex, int rx, int ry, int rw, int rh, float dx, float dy) {
                 if (!tex.tex.data || tex.tw == 0 || tex.th == 0 || rw <= 0 || rh <= 0) return;
                 const float inv_tw = 1.0f / static_cast<float>(tex.tw);
                 const float inv_th = 1.0f / static_cast<float>(tex.th);
-                impl_->emit_hud_quad(vbo_dst, vert_count, &tex.tex, cw, ch,
-                                     to_x(dx), to_y(dy),
-                                     to_x(dx + static_cast<float>(rw)),
-                                     to_y(dy + static_cast<float>(rh)),
+                impl_->emit_hud_quad(vbo_dst, vert_count, &tex.tex, t_cw, t_ch,
+                                     t_ox + dx * t_sx, t_oy + dy * t_sy,
+                                     t_ox + (dx + static_cast<float>(rw)) * t_sx,
+                                     t_oy + (dy + static_cast<float>(rh)) * t_sy,
                                      static_cast<float>(rx) * inv_tw,
                                      static_cast<float>(ry) * inv_th,
                                      static_cast<float>(rx + rw) * inv_tw,
-                                     static_cast<float>(ry + rh) * inv_th);
+                                     static_cast<float>(ry + rh) * inv_th,
+                                     1.0f, 1.0f, 1.0f, 1.0f, dst);
             };
-            auto emit_panel_rect = [&](int rect_idx, float dx, float dy) {
+            auto emit_rect_vp = [&](HudTexEntry& tex, int rx, int ry, int rw, int rh, float dx, float dy) {
+                emit_rect_target(&impl_->hud_batches, cw, ch, vp_ox, vp_oy, vp_sx, vp_sy,
+                                 tex, rx, ry, rw, rh, dx, dy);
+            };
+            auto emit_panel_rect_inst = [&](int rect_idx, float dx, float dy) {
                 const auto* rc = h.rectangles + 4 * rect_idx;
-                emit_rect_vp(impl_->hud_panel_tex, rc[0], rc[1], rc[2], rc[3], dx, dy);
+                emit_rect_target(inst_dst, inst_cw, inst_ch, inst_ox, inst_oy, inst_sx, inst_sy,
+                                 impl_->hud_panel_tex, rc[0], rc[1], rc[2], rc[3], dx, dy);
             };
-            auto emit_text_vp = [&](const char* txt, rd::i32 fid, int lx, int ly, int align) {
+            auto emit_text_target = [&](std::vector<HudBatch>* dst,
+                                        float t_cw, float t_ch, float t_ox, float t_oy, float t_sx, float t_sy,
+                                        const char* txt, rd::i32 fid, int lx, int ly, int align) {
                 if (!txt || !txt[0] || fid < 0 || static_cast<std::size_t>(fid) >= ctx.fonts.fonts.size()) return;
                 struct VpTextCtx {
                     Impl* self;
                     PicaDynVert* vbo;
                     std::size_t* vc;
                     const rd::gfx::SpriteAtlas* spr;
+                    std::vector<HudBatch>* dst;
                     float cw, ch, vp_ox, vp_oy, vp_sx, vp_sy;
-                } tc{impl_.get(), vbo_dst, &vert_count, &ctx.sprites, cw, ch, vp_ox, vp_oy, vp_sx, vp_sy};
+                } tc{impl_.get(), vbo_dst, &vert_count, &ctx.sprites, dst,
+                     t_cw, t_ch, t_ox, t_oy, t_sx, t_sy};
                 auto* slots = const_cast<RdFontSlot*>(ctx.fonts.fonts.data());
                 const int saved = slots[fid].alignment;
                 slots[fid].alignment = align;
@@ -4690,15 +4726,31 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                             t->vp_ox + x0 * t->vp_sx, t->vp_oy + y0 * t->vp_sy,
                             t->vp_ox + (x0 + img.width) * t->vp_sx,
                             t->vp_oy + (y0 + img.height) * t->vp_sy,
-                            u0, v0, u1, v1);
+                            u0, v0, u1, v1, 1.0f, 1.0f, 1.0f, 1.0f, t->dst);
                     });
                 slots[fid].alignment = saved;
             };
+            auto emit_text_vp = [&](const char* txt, rd::i32 fid, int lx, int ly, int align) {
+                emit_text_target(&impl_->hud_batches, cw, ch, vp_ox, vp_oy, vp_sx, vp_sy,
+                                 txt, fid, lx, ly, align);
+            };
+            auto emit_text_inst = [&](const char* txt, rd::i32 fid, int lx, int ly, int align) {
+                emit_text_target(inst_dst, inst_cw, inst_ch, inst_ox, inst_oy, inst_sx, inst_sy,
+                                 txt, fid, lx, ly, align);
+            };
+            auto inst_to_x = [&](float lx) { return inst_ox + lx * inst_sx; };
+            auto inst_to_y = [&](float ly) { return inst_oy + ly * inst_sy; };
 
             rd::u32 local_seed = w.ai_random;
             const auto bounds = rd_hud_bounds(0, 0, hud_w, hud_h,
                                               w.cameras[static_cast<std::size_t>(vi_idx)].height_offset,
                                               ctx.platform.race_paused, &local_seed);
+            rd::u32 inst_seed = w.ai_random;
+            const auto inst_bounds = swap_bottom
+                ? rd_hud_bounds(0, 0, inst_hud_w, inst_hud_h,
+                                w.cameras[static_cast<std::size_t>(vi_idx)].height_offset,
+                                ctx.platform.race_paused, &inst_seed)
+                : bounds;
 
             // Readouts (lap/time/pos/splits).
             const RdHudTimes times{r.completed_laps, r.current_standing_rank, r.has_quit_or_finished,
@@ -4706,21 +4758,21 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                                    {r.splits[0], r.splits[1], r.splits[2]}};
             RdHudReadout draws[8]{};
             const rd::i32 rcount = rd_hud_readouts(
-                draws, &times, tier, bounds.left, bounds.top, bounds.bottom, w.settings.game_mode,
-                static_cast<int>(w.racers.size()), w.replay.opponent_pose() != nullptr,
-                w.pursuit.remaining, w.timing.countdown);
+                draws, &times, tier, inst_bounds.left, inst_bounds.top, inst_bounds.bottom,
+                w.settings.game_mode, static_cast<int>(w.racers.size()),
+                w.replay.opponent_pose() != nullptr, w.pursuit.remaining, w.timing.countdown);
             for (rd::i32 i = 0; i < rcount; ++i) {
                 const auto& d = draws[i];
                 if (d.handle < 3) {
-                    emit_panel_rect(d.handle, static_cast<float>(d.x), static_cast<float>(d.y));
+                    emit_panel_rect_inst(d.handle, static_cast<float>(d.x), static_cast<float>(d.y));
                 } else {
-                    emit_text_vp(d.label, hud_fonts[d.handle >= 23 ? 1 : 0], d.x, d.y, 0);
+                    emit_text_inst(d.label, hud_fonts[d.handle >= 23 ? 1 : 0], d.x, d.y, 0);
                 }
             }
 
             // Speedometer dial background.
-            emit_panel_rect(3, static_cast<float>(bounds.dial_right + coords[5]),
-                            static_cast<float>(bounds.dial_bottom + coords[6]));
+            emit_panel_rect_inst(3, static_cast<float>(inst_bounds.dial_right + coords[5]),
+                                 static_cast<float>(inst_bounds.dial_bottom + coords[6]));
 
             // Vector tachometer needle (interpolated on smooth frames).
             {
@@ -4729,8 +4781,8 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                                : r.needle_angle;
                 const double angle = std::min(local_angle, 270.0);
                 constexpr double kDegToRad = 0.017453292519943334;
-                const double cx_n = static_cast<double>(bounds.dial_right + coords[9]);
-                const double cy_n = static_cast<double>(bounds.dial_bottom + coords[10]);
+                const double cx_n = static_cast<double>(inst_bounds.dial_right + coords[9]);
+                const double cy_n = static_cast<double>(inst_bounds.dial_bottom + coords[10]);
                 const double r1 = static_cast<double>(coords[11]);
                 const double r2 = static_cast<double>(coords[12]);
                 const double a1 = (angle + 180.0) * kDegToRad;
@@ -4739,58 +4791,60 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                 const auto& ne = impl_->pan_blend[196];
                 impl_->emit_hud_tri(
                     vbo_dst, vert_count, nullptr,
-                    make_hud_vert(cw, ch, to_x(static_cast<float>(std::cos(a1) * r1 + cx_n)),
-                                  to_y(static_cast<float>(std::sin(a1) * r1 + cy_n)),
+                    make_hud_vert(inst_cw, inst_ch, inst_to_x(static_cast<float>(std::cos(a1) * r1 + cx_n)),
+                                  inst_to_y(static_cast<float>(std::sin(a1) * r1 + cy_n)),
                                   0, 0, ne.add_r, ne.add_g, ne.add_b, ne.mul),
-                    make_hud_vert(cw, ch, to_x(static_cast<float>(std::cos(a2) * r2 + cx_n)),
-                                  to_y(static_cast<float>(std::sin(a2) * r2 + cy_n)),
+                    make_hud_vert(inst_cw, inst_ch, inst_to_x(static_cast<float>(std::cos(a2) * r2 + cx_n)),
+                                  inst_to_y(static_cast<float>(std::sin(a2) * r2 + cy_n)),
                                   0, 0, ne.add_r, ne.add_g, ne.add_b, ne.mul),
-                    make_hud_vert(cw, ch, to_x(static_cast<float>(std::cos(a3) * r1 + cx_n)),
-                                  to_y(static_cast<float>(std::sin(a3) * r1 + cy_n)),
-                                  0, 0, ne.add_r, ne.add_g, ne.add_b, ne.mul));
+                    make_hud_vert(inst_cw, inst_ch, inst_to_x(static_cast<float>(std::cos(a3) * r1 + cx_n)),
+                                  inst_to_y(static_cast<float>(std::sin(a3) * r1 + cy_n)),
+                                  0, 0, ne.add_r, ne.add_g, ne.add_b, ne.mul),
+                    inst_dst);
             }
 
             // Dial hub + speed digits + gear.
-            emit_panel_rect(26, static_cast<float>(bounds.dial_right + coords[7]),
-                            static_cast<float>(bounds.dial_bottom + coords[8]));
+            emit_panel_rect_inst(26, static_cast<float>(inst_bounds.dial_right + coords[7]),
+                                 static_cast<float>(inst_bounds.dial_bottom + coords[8]));
             const auto spd_str = rd::RacerState::speed_text(w.physics[static_cast<std::size_t>(vi_idx)].speed);
-            emit_text_vp(spd_str.c_str(), hud_fonts[2], hud_w + h.text[6], hud_h + h.text[7], 0);
+            emit_text_inst(spd_str.c_str(), hud_fonts[2], inst_hud_w + h.text[6], inst_hud_h + h.text[7], 0);
             const rd::i32 gear = static_cast<rd::i32>(r.gear_frame);
             if (gear >= 0 && gear <= 8) {
-                emit_panel_rect(4 + gear, static_cast<float>(bounds.right + coords[3]),
-                                static_cast<float>(bounds.bottom + coords[4]));
+                emit_panel_rect_inst(4 + gear, static_cast<float>(inst_bounds.right + coords[3]),
+                                     static_cast<float>(inst_bounds.bottom + coords[4]));
             }
 
             // 2-triangle vector turbo bar.
             {
                 uint32_t bar_packets[24]{};
-                rd_hud_bar(bar_packets, coords, tier, bounds.right, bounds.bottom, r.turbo_charge);
+                rd_hud_bar(bar_packets, coords, tier, inst_bounds.right, inst_bounds.bottom, r.turbo_charge);
                 for (int bi = 0; bi < 2; ++bi) {
                     const uint32_t* pkt = bar_packets + 12 * bi;
                     const auto& be = impl_->pan_blend[pkt[10] & 255u];
                     impl_->emit_hud_tri(
                         vbo_dst, vert_count, nullptr,
-                        make_hud_vert(cw, ch, to_x(static_cast<rd::i32>(pkt[1]) / 256.0f),
-                                      to_y(static_cast<rd::i32>(pkt[2]) / 256.0f),
+                        make_hud_vert(inst_cw, inst_ch, inst_to_x(static_cast<rd::i32>(pkt[1]) / 256.0f),
+                                      inst_to_y(static_cast<rd::i32>(pkt[2]) / 256.0f),
                                       0, 0, be.add_r, be.add_g, be.add_b, be.mul),
-                        make_hud_vert(cw, ch, to_x(static_cast<rd::i32>(pkt[4]) / 256.0f),
-                                      to_y(static_cast<rd::i32>(pkt[5]) / 256.0f),
+                        make_hud_vert(inst_cw, inst_ch, inst_to_x(static_cast<rd::i32>(pkt[4]) / 256.0f),
+                                      inst_to_y(static_cast<rd::i32>(pkt[5]) / 256.0f),
                                       0, 0, be.add_r, be.add_g, be.add_b, be.mul),
-                        make_hud_vert(cw, ch, to_x(static_cast<rd::i32>(pkt[7]) / 256.0f),
-                                      to_y(static_cast<rd::i32>(pkt[8]) / 256.0f),
-                                      0, 0, be.add_r, be.add_g, be.add_b, be.mul));
+                        make_hud_vert(inst_cw, inst_ch, inst_to_x(static_cast<rd::i32>(pkt[7]) / 256.0f),
+                                      inst_to_y(static_cast<rd::i32>(pkt[8]) / 256.0f),
+                                      0, 0, be.add_r, be.add_g, be.add_b, be.mul),
+                        inst_dst);
                 }
             }
 
             // Boost bezel + icon.
-            emit_panel_rect(27, static_cast<float>(bounds.right + coords[13]),
-                            static_cast<float>(bounds.bottom + coords[14]));
+            emit_panel_rect_inst(27, static_cast<float>(inst_bounds.right + coords[13]),
+                                 static_cast<float>(inst_bounds.bottom + coords[14]));
             if (r.turbo_icon == 0 || r.turbo_icon == 1) {
-                emit_panel_rect(28 + r.turbo_icon, static_cast<float>(bounds.right + coords[15]),
-                                static_cast<float>(bounds.bottom + coords[16]));
+                emit_panel_rect_inst(28 + r.turbo_icon, static_cast<float>(inst_bounds.right + coords[15]),
+                                     static_cast<float>(inst_bounds.bottom + coords[16]));
             }
 
-            // Road sign.
+            // Road sign (always stays on the top screen).
             if (r.sign_tile >= 0 && r.sign_tile < 16 && impl_->hud_signs_tex.tex.data) {
                 const rd::i32* srect = h.rectangles + 136;
                 emit_rect_vp(impl_->hud_signs_tex,
@@ -4801,7 +4855,7 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                              static_cast<float>(bounds.top + coords[27]));
             }
 
-            // Pursuit mode bar.
+            // Pursuit mode bar (swaps to bottom pane with instruments when Swap UI is active).
             if (w.settings.game_mode == 3 && w.raster.result_sprites && w.racers.size() <= 8) {
                 RdProgressCar cars[8]{};
                 for (std::size_t i = 0; i < w.racers.size(); ++i) {
@@ -4818,10 +4872,10 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                                                     w.timing.elapsed, pdraws);
                 for (int i = 0; i < pcount; ++i) {
                     impl_->emit_hud_sprite(vbo_dst, vert_count, *w.raster.result_sprites,
-                                           pdraws[i].sprite, cw, ch, vp_sx, vp_sy,
-                                           pdraws[i].x + static_cast<rd::i32>(vp_ox * 256.0f / vp_sx),
-                                           pdraws[i].y + static_cast<rd::i32>(vp_oy * 256.0f / vp_sy),
-                                           1.0f);
+                                           pdraws[i].sprite, inst_cw, inst_ch, inst_sx, inst_sy,
+                                           pdraws[i].x + static_cast<rd::i32>(inst_ox * 256.0f / inst_sx),
+                                           pdraws[i].y + static_cast<rd::i32>(inst_oy * 256.0f / inst_sy),
+                                           1.0f, inst_dst);
                 }
             }
 
@@ -4897,6 +4951,7 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
         }
 
         impl_->has_hud_pass = !impl_->hud_batches.empty();
+        impl_->has_bottom_hud_pass = !impl_->bottom_hud_batches.empty();
     }
 
     if (vert_count > 0) {
@@ -5288,6 +5343,61 @@ void CtrRaceRendererPica::draw_prepared(float eye_slider, bool flip_vbo) {
         impl_->last_drawn_batches = impl_->dyn_batches;
         impl_->vbo_idx ^= 1;
     }
+}
+
+bool CtrRaceRendererPica::has_bottom_hud() const noexcept {
+    return impl_ && impl_->initialized && impl_->has_bottom_hud_pass &&
+           !impl_->bottom_hud_batches.empty();
+}
+
+void CtrRaceRendererPica::draw_bottom_hud() {
+    if (!has_bottom_hud()) return;
+
+    C3D_BindProgram(&impl_->program);
+    C3D_SetAttrInfo(&impl_->dyn_attr_info);
+    C3D_SetBufInfo(&impl_->dyn_buf_info[impl_->prepared_vbo_idx]);
+    C3D_FVUnifSet(GPU_VERTEX_SHADER, impl_->uLoc_tintClr,
+                  impl_->fade_r * kInv255, impl_->fade_g * kInv255,
+                  impl_->fade_b * kInv255, kInv255);
+    C3D_FVUnifSet(GPU_VERTEX_SHADER, impl_->uLoc_zBias, 0.0f, 0.0f, 0.0f, 0.0f);
+    C3D_FVUnifSet(GPU_VERTEX_SHADER, impl_->uLoc_stereo, 0.0f, 0.0f, 0.0f, 0.0f);
+    set_identity_mvp(impl_->uLoc_mvp);
+
+    C3D_SetViewport(0, 0, 240, 320);
+    C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+    C3D_CullFace(GPU_CULL_NONE);
+    C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+    C3D_AlphaTest(false, GPU_ALWAYS, 0);
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_SRC_ALPHA, GPU_ZERO, GPU_ONE);
+
+    int cur_tex_mode = -1;
+    C3D_Tex* cur_tex = nullptr;
+    for (const auto& hb : impl_->bottom_hud_batches) {
+        if (hb.count == 0) continue;
+        const int want_mode = hb.tex ? 1 : 0;
+        if (cur_tex_mode != want_mode) {
+            C3D_TexEnv* env = C3D_GetTexEnv(0);
+            C3D_TexEnvInit(env);
+            if (want_mode == 1) {
+                C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+                C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
+            } else {
+                C3D_TexEnvSrc(env, C3D_Both, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+                C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+            }
+            cur_tex_mode = want_mode;
+        }
+        if (hb.tex && cur_tex != hb.tex) {
+            C3D_TexBind(0, hb.tex);
+            cur_tex = hb.tex;
+        }
+        C3D_DrawArrays(GPU_TRIANGLES, static_cast<int>(hb.first), static_cast<int>(hb.count));
+    }
+
+    C3D_TexBind(0, nullptr);
+    C3D_DepthTest(true, GPU_ALWAYS, GPU_WRITE_ALL);
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA,
+                   GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
 }
 
 const PicaRaceStats& CtrRaceRendererPica::last_stats() const noexcept {

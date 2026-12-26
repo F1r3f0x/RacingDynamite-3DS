@@ -34,7 +34,8 @@ class CtrVideoC3d final : public rd::hal::IVideoOutput {
                            const std::function<void()>& commit_sync_fn,
                            const std::function<void(float eye_slider, bool flip_vbo)>& draw_3d_fn,
                            bool draw_hud, bool redraw_bottom = true, bool clear_color = true,
-                           const std::function<void()>& post_submit_fn = {});
+                           const std::function<void()>& post_submit_fn = {},
+                           const std::function<void()>& draw_bottom_hud_fn = {});
     void present_ui_only();
 
     void toggle_aspect() noexcept;

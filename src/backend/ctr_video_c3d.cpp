@@ -495,7 +495,8 @@ void CtrVideoC3d::present_pica_race(
     const std::function<void()>& prepare_async_fn,
     const std::function<void()>& commit_sync_fn,
     const std::function<void(float eye_slider, bool flip_vbo)>& draw_3d_fn, bool draw_hud,
-    bool redraw_bottom, bool clear_color, const std::function<void()>& post_submit_fn) {
+    bool redraw_bottom, bool clear_color, const std::function<void()>& post_submit_fn,
+    const std::function<void()>& draw_bottom_hud_fn) {
     if (!impl_->initialized || impl_->gpu_hung) return;
 
     const float slider = std::clamp(osGet3DSliderState(), 0.0f, 1.0f);
@@ -635,6 +636,12 @@ void CtrVideoC3d::present_pica_race(
             C3D_RenderTargetClear(impl_->bottom_target, C3D_CLEAR_ALL, Impl::kBottomClearRgb565, 0);
             C2D_SceneBegin(impl_->bottom_target);
             impl_->bottom_drawer();
+            if (draw_bottom_hud_fn) {
+                C2D_Flush();
+                C3D_FrameSplit(0);
+                C3D_FrameDrawOn(impl_->bottom_target);
+                draw_bottom_hud_fn();
+            }
         }
     }
 

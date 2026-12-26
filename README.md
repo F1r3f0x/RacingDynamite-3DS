@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/logo.png" alt="Racing Dynamite 3DS" width="260" />
+</p>
+
 # Racing Dynamite 3DS
 
 Nintendo 3DS port of *Ignition* (1997) with PICA200 hardware 3D rendering, Hor+ `400×240` widescreen, hardware Stereoscopic 3D (menus, races, pause, and results), and dual-channel `ndsp` audio, built on top of the unmodified OS-free C++20 `rd_core` engine from [F1r3f0x/RacingDynamite](https://github.com/F1r3f0x/RacingDynamite) via the `upstream/` Git submodule. Targets both **Old 3DS / 2DS** and **New 3DS / New 2DS XL** (automatic 804 MHz + L2 speedup on New 3DS).
@@ -79,7 +83,7 @@ Default profile uses Ignition's analog **Joystick Mode 1** so menus, triggers, a
 | **`START`** | Pause / Resume | Skip intro / Cancel / Back (`Esc`) |
 | **`SELECT`** | Cycle camera / toggle debug overlay | Cycle results camera (`Tab`) / debug overlay |
 | **`SELECT + L / R`** | Toggle Hor+ Full / 4:3 aspect and Linear / Nearest filter | Same |
-| **Touch Screen** | Companion dashboard (Telemetry / live Controls Remapper saved to `profile/controls.cfg`) + Render (`PICA 3D`/`Software`), Aspect (`Hor+ Full`/`4:3`), Music Mute, Pause, two-tap Exit | Same + native 3DS keyboard (`swkbd`) when editing driver names |
+| **Touch Screen** | 4-icon sidebar: **Swap UI** (moves race HUD to bottom screen while keeping the rally turn sign on top), **Telemetry** (live speed, RPM, gear, lap/best/total times & turbo; forces HUD to top screen), **Debug** (live stats, git commit/build date, Aspect/Filter toggles & Controls Remapper saved to `profile/controls.cfg`), and **Credits** | Same + native 3DS keyboard (`swkbd`) when editing driver names |
 | **3D Depth Slider** | Live hardware Stereoscopic 3D (`GFX_LEFT` + `GFX_RIGHT`) | Stereoscopic 3D backdrop & spinning 3D cars |
 | **`L + R + START + SELECT`** | Exit to Homebrew Launcher | Exit to Homebrew Launcher |
 
@@ -91,6 +95,11 @@ Default profile uses Ignition's analog **Joystick Mode 1** so menus, triggers, a
 - [Upstream README](upstream/README.md)
 - [Upstream `SoftExt80` Design](upstream/docs/soft_ext80.md)
 - [Upstream Portable C++20 Plan](upstream/docs/portable_cpp_plan.md)
+
+## Credits & Special Thanks
+
+- **Nintendo 3DS Port**: [F1r3f0x](https://plabin.cl) — [GitHub](https://github.com/F1r3f0x/RacingDynamite-3DS)
+- **Special Thanks**: Thank you to the original developers at **Unique Development Studios (UDS)** and **Virgin Interactive** for creating *Ignition* (1997)!
 
 ## License & Attribution
 

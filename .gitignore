@@ -4,7 +4,10 @@
 
 # 1. Proprietary Game Data & Binaries (Ignition 1997)
 /Ignition/
-/assets/
+/assets/*
+!/assets/icon48.png
+!/assets/icon64.png
+!/assets/logo_banner.png
 /original/
 *.gog
 *.ins

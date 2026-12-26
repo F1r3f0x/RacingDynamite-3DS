@@ -1,5 +1,8 @@
 #include "backend/ctr_bottom_ui.hpp"
 
+#include "rd_ui_icon_t3x.h"
+#include "rd_ui_logo_t3x.h"
+
 #include <3ds.h>
 #include <citro2d.h>
 
@@ -7,6 +10,10 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+
+#ifndef RD_GIT_COMMIT
+#define RD_GIT_COMMIT "unknown"
+#endif
 
 namespace rd::ctr {
 namespace {
@@ -19,32 +26,98 @@ struct Rect {
     }
 };
 
-// 2 rows x 3 columns of finger-friendly 96x40 buttons on the 320x240 bottom screen.
-constexpr std::array<Rect, 6> kButtons = {{
-    {8.0f, 142.0f, 96.0f, 40.0f},   // 0: Render (PICA 3D / Software)
-    {112.0f, 142.0f, 96.0f, 40.0f}, // 1: Aspect (Hor+ Full / 4:3)
-    {216.0f, 142.0f, 96.0f, 40.0f}, // 2: Music (On / Muted)
-    {8.0f, 190.0f, 96.0f, 40.0f},   // 3: View (Controls / Telemetry)
-    {112.0f, 190.0f, 96.0f, 40.0f}, // 4: Pause / Back
-    {216.0f, 190.0f, 96.0f, 40.0f}, // 5: Exit (two-tap confirm)
+// Left icon rail: 4 stacked 44x52 buttons inside x = 0..52, y = 0..240.
+constexpr float kRailWidth = 52.0f;
+constexpr std::array<Rect, 4> kRailBtns = {{
+    {4.0f, 6.0f, 44.0f, 52.0f},   // 0: Swap UI
+    {4.0f, 64.0f, 44.0f, 52.0f},  // 1: Telemetry
+    {4.0f, 122.0f, 44.0f, 52.0f}, // 2: Debug settings
+    {4.0f, 180.0f, 44.0f, 52.0f}, // 3: Credits
 }};
 
-// Interactive 2x3 action remap tiles + RESET button inside the main info card (y = 32..136).
+// Debug pane footer buttons (x = 52..320, y = 198..234).
+constexpr std::array<Rect, 3> kDebugFooterBtns = {{
+    {58.0f, 198.0f, 82.0f, 36.0f},  // 0: Aspect (Hor+ / 4:3)
+    {145.0f, 198.0f, 82.0f, 36.0f}, // 1: Filter (Linear / Nearest)
+    {232.0f, 198.0f, 82.0f, 36.0f}, // 2: Controls (Remap / Stats)
+}};
+
+// Interactive 2x3 action remap tiles + RESET button inside Debug pane (x = 58..314, y = 32..190).
 constexpr std::array<Rect, 6> kRemapTiles = {{
-    {14.0f, 37.0f, 142.0f, 21.0f},  // 0: Accelerate
-    {164.0f, 37.0f, 142.0f, 21.0f}, // 1: Brake
-    {14.0f, 62.0f, 142.0f, 21.0f},  // 2: Turbo
-    {164.0f, 62.0f, 142.0f, 21.0f}, // 3: Look Back
-    {14.0f, 87.0f, 142.0f, 21.0f},  // 4: Shift Up
-    {164.0f, 87.0f, 142.0f, 21.0f}, // 5: Shift Down
+    {58.0f, 36.0f, 125.0f, 34.0f},  // 0: Accelerate
+    {189.0f, 36.0f, 125.0f, 34.0f}, // 1: Brake
+    {58.0f, 76.0f, 125.0f, 34.0f},  // 2: Turbo
+    {189.0f, 76.0f, 125.0f, 34.0f}, // 3: Look Back
+    {58.0f, 116.0f, 125.0f, 34.0f}, // 4: Shift Up
+    {189.0f, 116.0f, 125.0f, 34.0f}, // 5: Shift Down
 }};
-constexpr Rect kResetBtn{236.0f, 113.0f, 70.0f, 19.0f};
-
-constexpr rd::u64 kExitConfirmWindowMs = 2500;
+constexpr Rect kResetBtn{246.0f, 160.0f, 68.0f, 24.0f};
 
 void draw_framed_box(float x, float y, float w, float h, ::u32 bg, ::u32 border) {
     C2D_DrawRectSolid(x, y, 0.0f, w, h, border);
     C2D_DrawRectSolid(x + 1.0f, y + 1.0f, 0.1f, w - 2.0f, h - 2.0f, bg);
+}
+
+void format_lap_time(char* out, std::size_t out_size, double seconds) {
+    if (seconds <= 0.0 || !std::isfinite(seconds)) {
+        std::snprintf(out, out_size, "--:--.--");
+        return;
+    }
+    const int total_cs = static_cast<int>(std::floor(seconds * 100.0 + 0.5));
+    const int mins = total_cs / 6000;
+    const int secs = (total_cs / 100) % 60;
+    const int cs = total_cs % 100;
+    std::snprintf(out, out_size, "%02d:%02d.%02d", mins, secs, cs);
+}
+
+const char* gear_label(rd::i32 gear) noexcept {
+    if (gear <= 0) return "R";
+    if (gear == 1) return "1";
+    if (gear == 2) return "2";
+    return "3";
+}
+
+// Vector icons drawn with citro2d primitives inside each 44x52 rail button.
+void draw_icon_swap_ui(float cx, float cy, ::u32 col) {
+    // Top screen mini frame.
+    C2D_DrawRectSolid(cx - 11.0f, cy - 12.0f, 0.3f, 22.0f, 9.0f, col);
+    C2D_DrawRectSolid(cx - 9.0f, cy - 10.0f, 0.35f, 18.0f, 5.0f, C2D_Color32(18, 26, 40, 255));
+    // Bottom screen mini frame (filled accent).
+    C2D_DrawRectSolid(cx - 9.0f, cy + 3.0f, 0.3f, 18.0f, 9.0f, col);
+    // Up/down swap triangles between screens.
+    C2D_DrawTriangle(cx - 4.0f, cy - 1.0f, col, cx - 7.0f, cy + 2.0f, col, cx - 1.0f, cy + 2.0f, col,
+                     0.4f);
+    C2D_DrawTriangle(cx + 4.0f, cy + 2.0f, col, cx + 1.0f, cy - 1.0f, col, cx + 7.0f, cy - 1.0f, col,
+                     0.4f);
+}
+
+void draw_icon_telemetry(float cx, float cy, ::u32 col) {
+    // Outer dial ring (half-gauge look).
+    C2D_DrawCircleSolid(cx, cy + 2.0f, 0.3f, 11.0f, col);
+    C2D_DrawCircleSolid(cx, cy + 2.0f, 0.35f, 8.5f, C2D_Color32(18, 26, 40, 255));
+    // Cut bottom chord to make a gauge arc.
+    C2D_DrawRectSolid(cx - 12.0f, cy + 6.0f, 0.38f, 24.0f, 8.0f, C2D_Color32(18, 26, 40, 255));
+    // Needle pointing to ~2 o'clock.
+    C2D_DrawLine(cx, cy + 2.0f, col, cx + 7.0f, cy - 5.0f, col, 2.0f, 0.45f);
+    C2D_DrawCircleSolid(cx, cy + 2.0f, 0.48f, 2.4f, col);
+}
+
+void draw_icon_debug(float cx, float cy, ::u32 col) {
+    // 3 horizontal sliders with knobs.
+    const float ys[3] = {cy - 7.0f, cy, cy + 7.0f};
+    const float kx[3] = {cx - 4.0f, cx + 5.0f, cx - 1.0f};
+    for (int i = 0; i < 3; ++i) {
+        C2D_DrawRectSolid(cx - 10.0f, ys[i] - 1.0f, 0.3f, 20.0f, 2.0f, col);
+        C2D_DrawRectSolid(kx[i] - 2.0f, ys[i] - 3.0f, 0.4f, 4.0f, 6.0f, col);
+    }
+}
+
+void draw_icon_credits(float cx, float cy, ::u32 col) {
+    // Info circle with "i" inside.
+    C2D_DrawCircleSolid(cx, cy, 0.3f, 10.5f, col);
+    C2D_DrawCircleSolid(cx, cy, 0.35f, 8.5f, C2D_Color32(18, 26, 40, 255));
+    C2D_DrawRectSolid(cx - 1.5f, cy - 5.5f, 0.4f, 3.0f, 2.5f, col);
+    C2D_DrawRectSolid(cx - 1.5f, cy - 1.5f, 0.4f, 3.0f, 7.0f, col);
 }
 
 } // namespace
@@ -53,34 +126,84 @@ struct CtrBottomUi::Impl {
     bool initialized = false;
     C2D_TextBuf text_buf = nullptr;
 
+    C2D_SpriteSheet icon_sheet = nullptr;
+    C2D_Image icon_img{};
+    bool has_icon = false;
+
+    C2D_SpriteSheet logo_sheet = nullptr;
+    C2D_Image logo_img{};
+    bool has_logo = false;
+
+    BottomUiTab active_tab = BottomUiTab::telemetry;
     BottomUiTelemetry telemetry{};
     CtrControlMap controls{};
     bool show_controls = false;
     int remapping_action = -1; // -1 = none, 0..5 = CtrAction
-    int pressed_btn = -1;
+
+    int pressed_rail = -1;
+    int pressed_footer = -1;
     int pressed_tile = -1; // 0..5 = remap tile, 6 = reset button
-    bool exit_armed = false;
-    rd::u64 exit_arm_ms = 0;
+
     rd::u64 last_refresh_ms = 0;
     bool dirty = true;
     int redraw_frames = 2;
 
-    // Parsed text items (rebuilt only on telemetry/UI refresh).
+    // Rail micro-labels.
+    std::array<C2D_Text, 4> rail_labels{};
+
+    // Right pane header.
     C2D_Text hdr_title{};
-    C2D_Text hdr_model{};
-    C2D_Text hdr_fps{};
+    C2D_Text hdr_right{};
+    C2D_Text hdr_badge{};
 
-    static constexpr std::size_t kCardLines = 7;
-    std::array<C2D_Text, kCardLines> card_lines{};
-    std::array<::u32, kCardLines> card_colors{};
-    std::size_t card_line_count = 0;
+    // Swap UI idle text.
+    C2D_Text swap_title{};
+    C2D_Text swap_sub1{};
+    C2D_Text swap_sub2{};
 
-    std::array<C2D_Text, 6> btn_title{};
-    std::array<C2D_Text, 6> btn_sub{};
+    // Telemetry pane text.
+    C2D_Text tel_speed_val{};
+    C2D_Text tel_speed_unit{};
+    C2D_Text tel_gear_lbl{};
+    C2D_Text tel_gear_val{};
+    C2D_Text tel_rpm_lbl{};
+    C2D_Text tel_rpm_val{};
+    C2D_Text tel_lap_lbl{};
+    C2D_Text tel_lap_val{};
+    C2D_Text tel_best_lbl{};
+    C2D_Text tel_best_val{};
+    C2D_Text tel_total_lbl{};
+    C2D_Text tel_total_val{};
+    C2D_Text tel_turbo_lbl{};
+    C2D_Text tel_idle1{};
+    C2D_Text tel_idle2{};
+    C2D_Text tel_idle3{};
+
+    // Debug pane text.
+    static constexpr std::size_t kDebugLines = 9;
+    std::array<C2D_Text, kDebugLines> debug_lines{};
+    std::array<::u32, kDebugLines> debug_colors{};
+    std::size_t debug_line_count = 0;
+    std::array<C2D_Text, 3> footer_title{};
+    std::array<C2D_Text, 3> footer_sub{};
     std::array<C2D_Text, 6> remap_labels{};
     std::array<C2D_Text, 6> remap_values{};
     C2D_Text remap_hint{};
     C2D_Text remap_reset{};
+
+    // Credits pane text.
+    C2D_Text cred_name{};
+    C2D_Text cred_sub{};
+    C2D_Text cred_author{};
+    C2D_Text cred_web{};
+    C2D_Text cred_gh_lbl{};
+    C2D_Text cred_gh_url{};
+    C2D_Text cred_build{};
+    C2D_Text cred_thx_hdr{};
+    C2D_Text cred_thx1{};
+    C2D_Text cred_thx2{};
+    C2D_Text cred_thx3{};
+    C2D_Text cred_thx4{};
 
     void parse_text(C2D_Text& out, const char* str) {
         C2D_TextParse(&out, text_buf, str ? str : "");
@@ -92,166 +215,205 @@ struct CtrBottomUi::Impl {
         C2D_TextBufClear(text_buf);
 
         const ::u32 col_white = C2D_Color32(236, 240, 248, 255);
-        const ::u32 col_muted = C2D_Color32(158, 174, 198, 255);
+        const ::u32 col_muted = C2D_Color32(154, 170, 196, 255);
         const ::u32 col_cyan = C2D_Color32(94, 212, 245, 255);
         const ::u32 col_amber = C2D_Color32(252, 186, 68, 255);
         const ::u32 col_green = C2D_Color32(110, 224, 146, 255);
 
-        parse_text(hdr_title, "RACING DYNAMITE 3DS");
-        parse_text(hdr_model, telemetry.is_new_3ds ? "N3DS" : "O3DS");
+        parse_text(rail_labels[0], "HUD");
+        parse_text(rail_labels[1], "CAR");
+        parse_text(rail_labels[2], "DBG");
+        parse_text(rail_labels[3], "INFO");
 
         char buf[96]{};
-        std::snprintf(buf, sizeof(buf), "%4.1f FPS", telemetry.fps);
-        parse_text(hdr_fps, buf);
 
-        card_line_count = 0;
-        auto push_line = [&](const char* text, ::u32 color) {
-            if (card_line_count >= kCardLines) return;
-            parse_text(card_lines[card_line_count], text);
-            card_colors[card_line_count] = color;
-            ++card_line_count;
-        };
-
-        if (show_controls) {
-            for (std::size_t i = 0; i < 6; ++i) {
-                const auto action = static_cast<CtrAction>(i);
-                parse_text(remap_labels[i], ctr_action_name(action));
-                if (remapping_action == static_cast<int>(i)) {
-                    parse_text(remap_values[i], "PRESS...");
+        switch (active_tab) {
+            case BottomUiTab::swap_ui: {
+                if (telemetry.splitscreen) {
+                    parse_text(swap_title, "SPLIT-SCREEN MODE");
+                    parse_text(swap_sub1, "HUD stays on top screen in 2P");
+                    parse_text(swap_sub2, "Single-player moves HUD here");
                 } else {
-                    parse_text(remap_values[i], ctr_button_name(controls.button_for(action)));
+                    parse_text(swap_title, "SWAP UI ACTIVE");
+                    parse_text(swap_sub1, "Race HUD moves here during racing");
+                    parse_text(swap_sub2, "Rally turn sign stays on top screen");
                 }
-            }
-            if (remapping_action >= 0) {
-                parse_text(remap_hint, "Press A/B/X/Y/L/R/ZL/ZR");
-            } else {
-                parse_text(remap_hint, "Tap action to remap | SEL+L/R");
-            }
-            parse_text(remap_reset, "RESET");
-        } else if (telemetry.in_race) {
-            const int kmh = static_cast<int>(std::round(std::abs(telemetry.speed_metric) * 3.6));
-            const int pos = std::max<int>(1, telemetry.rank + 1);
-            const int lap = std::max<int>(1, telemetry.lap + 1);
-            const int gear = std::max<int>(1, telemetry.gear + 1);
-            std::snprintf(buf, sizeof(buf), "POS #%d   LAP %d   GEAR %d   %3d km/h",
-                          pos, lap, gear, kmh);
-            push_line(buf, col_amber);
-
-            std::snprintf(buf, sizeof(buf), "Tick %4.1fms | S %3.1f  R %4.1f(L%4.1f)  A %3.1f",
-                          telemetry.tick_ms, telemetry.sim_ms, telemetry.rnd_ms,
-                          telemetry.lisa_ms, telemetry.aud_ms);
-            push_line(buf, col_white);
-
-            if (telemetry.pica_enabled) {
-                std::snprintf(buf, sizeof(buf), "PICA 3D: %3.1fms | %lu tris (%lu batches)",
-                              telemetry.pica_build_ms,
-                              static_cast<unsigned long>(telemetry.pica_tris),
-                              static_cast<unsigned long>(telemetry.pica_batches));
-            } else {
-                std::snprintf(buf, sizeof(buf), "GPU Conv %3.1f + Sync %4.1fms | Cmds %lu",
-                              telemetry.gpu_conv_ms, telemetry.gpu_sync_ms,
-                              static_cast<unsigned long>(telemetry.draw_cmds));
-            }
-            push_line(buf, col_cyan);
-
-            char aud_part[32]{};
-            if (telemetry.audio_available) {
-                std::snprintf(aud_part, sizeof(aud_part), "ndsp %.1fkHz",
-                              static_cast<double>(telemetry.audio_rate) / 1000.0);
-            } else {
-                std::snprintf(aud_part, sizeof(aud_part), "Silent");
+                break;
             }
 
-            char mus_part[32]{};
-            if (telemetry.music_tracks <= 0) {
-                std::snprintf(mus_part, sizeof(mus_part), "None");
-            } else if (telemetry.music_muted) {
-                std::snprintf(mus_part, sizeof(mus_part), "Muted");
-            } else if (telemetry.music_playing) {
-                const char* tag = telemetry.music_hw
-                                      ? (telemetry.music_core == 1 ? "C1" : "HW")
-                                      : "SW";
-                std::snprintf(mus_part, sizeof(mus_part), "Trk %02ld (%s)",
-                              static_cast<long>(telemetry.music_track), tag);
-            } else {
-                std::snprintf(mus_part, sizeof(mus_part), "Idle");
+            case BottomUiTab::telemetry: {
+                parse_text(hdr_title, "CAR TELEMETRY");
+                if (telemetry.in_race) {
+                    const int pos = std::max<int>(1, telemetry.rank + 1);
+                    const int lap = std::max<int>(1, telemetry.lap + 1);
+                    std::snprintf(buf, sizeof(buf), "POS #%d   LAP %d", pos, lap);
+                    parse_text(hdr_right, buf);
+
+                    const int kmh =
+                        static_cast<int>(std::lround(std::abs(telemetry.speed_phys) * 3.6));
+                    std::snprintf(buf, sizeof(buf), "%d", kmh);
+                    parse_text(tel_speed_val, buf);
+                    parse_text(tel_speed_unit, "km/h");
+
+                    parse_text(tel_gear_lbl, "GEAR");
+                    parse_text(tel_gear_val, gear_label(telemetry.gear));
+
+                    const double rpm_pct = std::clamp(telemetry.rpm, 0.0, 100.0);
+                    const int rpm_val = static_cast<int>(std::lround(rpm_pct * 80.0));
+                    parse_text(tel_rpm_lbl, "RPM");
+                    std::snprintf(buf, sizeof(buf), "%4d", rpm_val);
+                    parse_text(tel_rpm_val, buf);
+
+                    parse_text(tel_lap_lbl, "LAP");
+                    format_lap_time(buf, sizeof(buf), telemetry.lap_elapsed);
+                    parse_text(tel_lap_val, buf);
+
+                    parse_text(tel_best_lbl, "BEST");
+                    format_lap_time(buf, sizeof(buf), telemetry.lap_best);
+                    parse_text(tel_best_val, buf);
+
+                    parse_text(tel_total_lbl, "TOTAL");
+                    format_lap_time(buf, sizeof(buf), telemetry.race_elapsed);
+                    parse_text(tel_total_val, buf);
+
+                    parse_text(tel_turbo_lbl, "TURBO");
+                } else {
+                    parse_text(hdr_right, "TOP HUD");
+                    parse_text(tel_idle1, "Start a race for live telemetry");
+                    parse_text(tel_idle2, "Speed, RPM, Gear & Lap Time");
+                    parse_text(tel_idle3, "Game HUD is locked to top screen");
+                }
+                break;
             }
 
-            std::snprintf(buf, sizeof(buf), "Audio: %s | Music: %s", aud_part, mus_part);
-            push_line(buf, col_green);
+            case BottomUiTab::debug: {
+                parse_text(hdr_title, show_controls ? "CONTROLS REMAP" : "DEBUG SETTINGS");
+                parse_text(hdr_badge, telemetry.is_new_3ds ? "N3DS" : "O3DS");
+                std::snprintf(buf, sizeof(buf), "%4.1f FPS", telemetry.fps);
+                parse_text(hdr_right, buf);
 
-            std::snprintf(buf, sizeof(buf), "LinRAM: %lu KiB | %lux%lu | Saves: %lu",
-                          static_cast<unsigned long>(telemetry.linram_free_kib),
-                          static_cast<unsigned long>(telemetry.mode_w),
-                          static_cast<unsigned long>(telemetry.mode_h),
-                          static_cast<unsigned long>(telemetry.profile_saves));
-            push_line(buf, col_muted);
-        } else {
-            std::snprintf(buf, sizeof(buf), "State: %s (Page %ld)  %lux%lu",
-                          telemetry.state_label ? telemetry.state_label : "Menu",
-                          static_cast<long>(telemetry.menu_page),
-                          static_cast<unsigned long>(telemetry.mode_w),
-                          static_cast<unsigned long>(telemetry.mode_h));
-            push_line(buf, col_white);
+                debug_line_count = 0;
+                auto push_line = [&](const char* text, ::u32 color) {
+                    if (debug_line_count >= kDebugLines) return;
+                    parse_text(debug_lines[debug_line_count], text);
+                    debug_colors[debug_line_count] = color;
+                    ++debug_line_count;
+                };
 
-            std::snprintf(buf, sizeof(buf), "Tick %4.1fms | GPU Conv %3.1f + Sync %4.1fms",
-                          telemetry.tick_ms, telemetry.gpu_conv_ms, telemetry.gpu_sync_ms);
-            push_line(buf, col_cyan);
+                if (show_controls) {
+                    for (std::size_t i = 0; i < 6; ++i) {
+                        const auto action = static_cast<CtrAction>(i);
+                        parse_text(remap_labels[i], ctr_action_name(action));
+                        if (remapping_action == static_cast<int>(i)) {
+                            parse_text(remap_values[i], "PRESS...");
+                        } else {
+                            parse_text(remap_values[i],
+                                       ctr_button_name(controls.button_for(action)));
+                        }
+                    }
+                    if (remapping_action >= 0) {
+                        parse_text(remap_hint, "Press A/B/X/Y/L/R/ZL/ZR");
+                    } else {
+                        parse_text(remap_hint, "Tap action to remap");
+                    }
+                    parse_text(remap_reset, "RESET");
+                } else {
+                    std::snprintf(buf, sizeof(buf), "Commit: %s | %s", RD_GIT_COMMIT, __DATE__);
+                    push_line(buf, col_amber);
 
-            if (telemetry.audio_available) {
-                std::snprintf(buf, sizeof(buf), "Audio: ndsp %.1f kHz  |  LinRAM: %lu KiB",
-                              static_cast<double>(telemetry.audio_rate) / 1000.0,
-                              static_cast<unsigned long>(telemetry.linram_free_kib));
-            } else {
-                std::snprintf(buf, sizeof(buf), "Audio: Silent (no dspfirm.cdc) | %lu KiB",
-                              static_cast<unsigned long>(telemetry.linram_free_kib));
+                    std::snprintf(buf, sizeof(buf), "Built: %s | %s | Interp %s", __TIME__,
+                                  telemetry.stereo_active ? "3D" : "2D",
+                                  telemetry.interp_active ? "On" : "Off");
+                    push_line(buf, col_muted);
+
+                    std::snprintf(buf, sizeof(buf), "State: %s (p%ld) | %lux%lu",
+                                  telemetry.state_label ? telemetry.state_label : "Menu",
+                                  static_cast<long>(telemetry.menu_page),
+                                  static_cast<unsigned long>(telemetry.mode_w),
+                                  static_cast<unsigned long>(telemetry.mode_h));
+                    push_line(buf, col_white);
+
+                    std::snprintf(buf, sizeof(buf), "Tick %4.1f | S %3.1f  R %4.1f  A %3.1f",
+                                  telemetry.tick_ms, telemetry.sim_ms, telemetry.rnd_ms,
+                                  telemetry.aud_ms);
+                    push_line(buf, col_white);
+
+                    std::snprintf(buf, sizeof(buf), "PICA %3.1fms | GPU %4.1fms | %lut/%lub",
+                                  telemetry.pica_build_ms,
+                                  static_cast<double>(telemetry.gpu_draw_ms),
+                                  static_cast<unsigned long>(telemetry.pica_tris),
+                                  static_cast<unsigned long>(telemetry.pica_batches));
+                    push_line(buf, col_cyan);
+
+                    std::snprintf(buf, sizeof(buf), "VRAM pg:%lu | Conv %3.1f Sync %4.1f",
+                                  static_cast<unsigned long>(telemetry.pica_vram_pages),
+                                  telemetry.gpu_conv_ms, telemetry.gpu_sync_ms);
+                    push_line(buf, col_cyan);
+
+                    char aud_part[24]{};
+                    if (telemetry.audio_available) {
+                        std::snprintf(aud_part, sizeof(aud_part), "%.1fkHz",
+                                      static_cast<double>(telemetry.audio_rate) / 1000.0);
+                    } else {
+                        std::snprintf(aud_part, sizeof(aud_part), "Silent");
+                    }
+                    char mus_part[24]{};
+                    if (telemetry.music_tracks <= 0) {
+                        std::snprintf(mus_part, sizeof(mus_part), "None");
+                    } else if (telemetry.music_muted) {
+                        std::snprintf(mus_part, sizeof(mus_part), "Muted");
+                    } else if (telemetry.music_playing) {
+                        std::snprintf(mus_part, sizeof(mus_part), "Trk %02ld",
+                                      static_cast<long>(telemetry.music_track));
+                    } else {
+                        std::snprintf(mus_part, sizeof(mus_part), "Idle");
+                    }
+                    std::snprintf(buf, sizeof(buf), "Audio: %s | Music: %s", aud_part, mus_part);
+                    push_line(buf, col_green);
+
+                    std::snprintf(buf, sizeof(buf), "Heap: %lu/%luK | Lin: %luK",
+                                  static_cast<unsigned long>(telemetry.heap_used_kib),
+                                  static_cast<unsigned long>(telemetry.heap_total_kib),
+                                  static_cast<unsigned long>(telemetry.linram_free_kib));
+                    push_line(buf, col_muted);
+
+                    std::snprintf(buf, sizeof(buf), "VRAM free: %luK | Saves: %lu",
+                                  static_cast<unsigned long>(telemetry.vram_free_kib),
+                                  static_cast<unsigned long>(telemetry.profile_saves));
+                    push_line(buf, col_muted);
+                }
+
+                parse_text(footer_title[0], "ASPECT");
+                parse_text(footer_sub[0], telemetry.wide_aspect ? "Hor+" : "4:3");
+                parse_text(footer_title[1], "FILTER");
+                parse_text(footer_sub[1], telemetry.linear_filter ? "Linear" : "Near");
+                parse_text(footer_title[2], "CONTROLS");
+                parse_text(footer_sub[2], show_controls ? "Stats" : "Remap");
+                break;
             }
-            push_line(buf, col_green);
 
-            if (telemetry.music_tracks <= 0) {
-                std::snprintf(buf, sizeof(buf), "Music: No tracks in music/  |  Saves: %lu",
-                              static_cast<unsigned long>(telemetry.profile_saves));
-            } else if (telemetry.music_muted) {
-                std::snprintf(buf, sizeof(buf), "Music: Muted (%ld tracks)  |  Saves: %lu",
-                              static_cast<long>(telemetry.music_tracks),
-                              static_cast<unsigned long>(telemetry.profile_saves));
-            } else if (telemetry.music_playing) {
-                const char* tag = telemetry.music_hw
-                                      ? (telemetry.music_core == 1 ? "C1" : "HW")
-                                      : "SW";
-                std::snprintf(buf, sizeof(buf), "Music: Track %02ld (%s)  |  Saves: %lu",
-                              static_cast<long>(telemetry.music_track), tag,
-                              static_cast<unsigned long>(telemetry.profile_saves));
-            } else {
-                std::snprintf(buf, sizeof(buf), "Music: %ld tracks ready  |  Saves: %lu",
-                              static_cast<long>(telemetry.music_tracks),
-                              static_cast<unsigned long>(telemetry.profile_saves));
+            case BottomUiTab::credits: {
+                parse_text(hdr_title, "CREDITS");
+                parse_text(hdr_right, RD_GIT_COMMIT);
+
+                parse_text(cred_name, "Racing Dynamite 3DS");
+                parse_text(cred_sub, "Nintendo 3DS Port");
+                parse_text(cred_author, "By F1r3f0x");
+                parse_text(cred_web, "https://plabin.cl");
+
+                parse_text(cred_gh_lbl, "Source & Releases (GitHub):");
+                parse_text(cred_gh_url, "github.com/F1r3f0x/RacingDynamite-3DS");
+                std::snprintf(buf, sizeof(buf), "Build %s (%s)", RD_GIT_COMMIT, __DATE__);
+                parse_text(cred_build, buf);
+
+                parse_text(cred_thx_hdr, "SPECIAL THANKS");
+                parse_text(cred_thx1, "Thank you to the original developers");
+                parse_text(cred_thx2, "at Unique Development Studios (UDS)");
+                parse_text(cred_thx3, "and Virgin Interactive for creating");
+                parse_text(cred_thx4, "Ignition (1997)!");
+                break;
             }
-            push_line(buf, col_white);
-
-            push_line("Tip: Edit driver name uses native 3DS keyboard.", col_muted);
         }
-
-        // Button labels.
-        parse_text(btn_title[0], "RENDER");
-        parse_text(btn_sub[0], telemetry.pica_enabled ? "PICA 3D" : "Software");
-
-        parse_text(btn_title[1], "ASPECT");
-        parse_text(btn_sub[1], telemetry.wide_aspect ? "Hor+ Full" : "4:3");
-
-        parse_text(btn_title[2], "MUSIC");
-        parse_text(btn_sub[2],
-                   telemetry.music_tracks <= 0 ? "None"
-                                               : (telemetry.music_muted ? "Muted" : "On"));
-
-        parse_text(btn_title[3], "VIEW");
-        parse_text(btn_sub[3], show_controls ? "Telemetry" : "Controls");
-
-        parse_text(btn_title[4], telemetry.in_race ? (telemetry.paused ? "RESUME" : "PAUSE") : "BACK");
-        parse_text(btn_sub[4], telemetry.in_race ? "START" : "Esc");
-
-        parse_text(btn_title[5], exit_armed ? "EXIT?" : "EXIT");
-        parse_text(btn_sub[5], exit_armed ? "Tap Again" : "Homebrew");
 
         dirty = false;
         redraw_frames = 2;
@@ -266,8 +428,21 @@ CtrBottomUi::~CtrBottomUi() {
 
 bool CtrBottomUi::init() {
     if (impl_->initialized) return true;
-    impl_->text_buf = C2D_TextBufNew(2048);
+    impl_->text_buf = C2D_TextBufNew(4096);
     if (!impl_->text_buf) return false;
+
+    impl_->icon_sheet = C2D_SpriteSheetLoadFromMem(rd_ui_icon_t3x, rd_ui_icon_t3x_size);
+    if (impl_->icon_sheet && C2D_SpriteSheetCount(impl_->icon_sheet) > 0) {
+        impl_->icon_img = C2D_SpriteSheetGetImage(impl_->icon_sheet, 0);
+        impl_->has_icon = true;
+    }
+
+    impl_->logo_sheet = C2D_SpriteSheetLoadFromMem(rd_ui_logo_t3x, rd_ui_logo_t3x_size);
+    if (impl_->logo_sheet && C2D_SpriteSheetCount(impl_->logo_sheet) > 0) {
+        impl_->logo_img = C2D_SpriteSheetGetImage(impl_->logo_sheet, 0);
+        impl_->has_logo = true;
+    }
+
     impl_->initialized = true;
     impl_->dirty = true;
     impl_->redraw_frames = 2;
@@ -277,6 +452,16 @@ bool CtrBottomUi::init() {
 
 void CtrBottomUi::shutdown() {
     if (!impl_ || !impl_->initialized) return;
+    if (impl_->icon_sheet) {
+        C2D_SpriteSheetFree(impl_->icon_sheet);
+        impl_->icon_sheet = nullptr;
+        impl_->has_icon = false;
+    }
+    if (impl_->logo_sheet) {
+        C2D_SpriteSheetFree(impl_->logo_sheet);
+        impl_->logo_sheet = nullptr;
+        impl_->has_logo = false;
+    }
     if (impl_->text_buf) {
         C2D_TextBufDelete(impl_->text_buf);
         impl_->text_buf = nullptr;
@@ -294,7 +479,8 @@ void CtrBottomUi::set_controls(const CtrControlMap& map) noexcept {
 }
 
 bool CtrBottomUi::is_remapping() const noexcept {
-    return impl_ && impl_->initialized && impl_->show_controls && impl_->remapping_action >= 0;
+    return impl_ && impl_->initialized && impl_->active_tab == BottomUiTab::debug &&
+           impl_->show_controls && impl_->remapping_action >= 0;
 }
 
 CtrAction CtrBottomUi::remapping_action() const noexcept {
@@ -312,6 +498,14 @@ void CtrBottomUi::finish_remap() noexcept {
         impl_->dirty = true;
         impl_->redraw_frames = 2;
     }
+}
+
+BottomUiTab CtrBottomUi::active_tab() const noexcept {
+    return impl_ ? impl_->active_tab : BottomUiTab::telemetry;
+}
+
+bool CtrBottomUi::swap_ui_active() const noexcept {
+    return impl_ && impl_->active_tab == BottomUiTab::swap_ui;
 }
 
 void CtrBottomUi::mark_dirty() noexcept {
@@ -332,100 +526,90 @@ void CtrBottomUi::consume_redraw() noexcept {
 }
 
 BottomUiActions CtrBottomUi::handle_touch(bool down, bool held, rd::u16 x, rd::u16 y,
-                                          rd::u64 now_ms, bool /*in_race*/) {
+                                          rd::u64 /*now_ms*/, bool /*in_race*/) {
     BottomUiActions actions{};
     if (!impl_->initialized) return actions;
 
-    // Auto-disarm exit confirmation after timeout.
-    if (impl_->exit_armed && (now_ms - impl_->exit_arm_ms) >= kExitConfirmWindowMs) {
-        impl_->exit_armed = false;
-        impl_->dirty = true;
-        impl_->redraw_frames = 2;
-        actions.ui_dirty = true;
-    }
-
-    int hit = -1;
+    int rail_hit = -1;
+    int footer_hit = -1;
     int tile_hit = -1;
+
     if (held || down) {
-        for (int i = 0; i < static_cast<int>(kButtons.size()); ++i) {
-            if (kButtons[static_cast<std::size_t>(i)].contains(x, y)) {
-                hit = i;
+        for (int i = 0; i < static_cast<int>(kRailBtns.size()); ++i) {
+            if (kRailBtns[static_cast<std::size_t>(i)].contains(x, y)) {
+                rail_hit = i;
                 break;
             }
         }
-        if (hit < 0 && impl_->show_controls) {
-            for (int i = 0; i < static_cast<int>(kRemapTiles.size()); ++i) {
-                if (kRemapTiles[static_cast<std::size_t>(i)].contains(x, y)) {
-                    tile_hit = i;
+        if (rail_hit < 0 && impl_->active_tab == BottomUiTab::debug) {
+            for (int i = 0; i < static_cast<int>(kDebugFooterBtns.size()); ++i) {
+                if (kDebugFooterBtns[static_cast<std::size_t>(i)].contains(x, y)) {
+                    footer_hit = i;
                     break;
                 }
             }
-            if (tile_hit < 0 && kResetBtn.contains(x, y)) {
-                tile_hit = 6;
+            if (footer_hit < 0 && impl_->show_controls) {
+                for (int i = 0; i < static_cast<int>(kRemapTiles.size()); ++i) {
+                    if (kRemapTiles[static_cast<std::size_t>(i)].contains(x, y)) {
+                        tile_hit = i;
+                        break;
+                    }
+                }
+                if (tile_hit < 0 && kResetBtn.contains(x, y)) {
+                    tile_hit = 6;
+                }
             }
         }
     }
 
-    if (impl_->pressed_btn != hit || impl_->pressed_tile != tile_hit) {
-        impl_->pressed_btn = hit;
+    if (impl_->pressed_rail != rail_hit || impl_->pressed_footer != footer_hit ||
+        impl_->pressed_tile != tile_hit) {
+        impl_->pressed_rail = rail_hit;
+        impl_->pressed_footer = footer_hit;
         impl_->pressed_tile = tile_hit;
         impl_->redraw_frames = 2;
         actions.ui_dirty = true;
     }
 
-    if (down && tile_hit >= 0) {
-        if (impl_->exit_armed) impl_->exit_armed = false;
-        if (tile_hit < 6) {
-            // Tapping the active action cancels; tapping another action starts listening for it.
-            impl_->remapping_action = (impl_->remapping_action == tile_hit) ? -1 : tile_hit;
-        } else if (tile_hit == 6) {
-            impl_->remapping_action = -1;
-            impl_->controls.reset_defaults();
-            actions.reset_controls = true;
+    if (down && rail_hit >= 0) {
+        const auto next_tab = static_cast<BottomUiTab>(rail_hit);
+        if (impl_->remapping_action >= 0) impl_->remapping_action = -1;
+        if (next_tab != BottomUiTab::debug) impl_->show_controls = false;
+        if (impl_->active_tab != next_tab) {
+            impl_->active_tab = next_tab;
+            impl_->dirty = true;
+            impl_->redraw_frames = 2;
+            actions.ui_dirty = true;
+        }
+    }
+
+    if (down && footer_hit >= 0) {
+        if (impl_->remapping_action >= 0) impl_->remapping_action = -1;
+        switch (footer_hit) {
+            case 0:
+                actions.toggle_aspect = true;
+                break;
+            case 1:
+                actions.toggle_filter = true;
+                break;
+            case 2:
+                impl_->show_controls = !impl_->show_controls;
+                break;
+            default:
+                break;
         }
         impl_->dirty = true;
         impl_->redraw_frames = 2;
         actions.ui_dirty = true;
     }
 
-    if (down && hit >= 0) {
-        // Any non-Exit tap disarms Exit confirmation.
-        if (hit != 5 && impl_->exit_armed) {
-            impl_->exit_armed = false;
-        }
-        // Any bottom button tap cancels an active remap prompt.
-        if (impl_->remapping_action >= 0) {
+    if (down && tile_hit >= 0) {
+        if (tile_hit < 6) {
+            impl_->remapping_action = (impl_->remapping_action == tile_hit) ? -1 : tile_hit;
+        } else if (tile_hit == 6) {
             impl_->remapping_action = -1;
-        }
-        switch (hit) {
-            case 0:
-                actions.toggle_renderer = true;
-                break;
-            case 1:
-                actions.toggle_aspect = true;
-                break;
-            case 2:
-                if (impl_->telemetry.music_tracks > 0) {
-                    actions.toggle_music_mute = true;
-                }
-                break;
-            case 3:
-                impl_->show_controls = !impl_->show_controls;
-                break;
-            case 4:
-                actions.toggle_pause = true;
-                break;
-            case 5:
-                if (impl_->exit_armed) {
-                    actions.request_exit = true;
-                    impl_->exit_armed = false;
-                } else {
-                    impl_->exit_armed = true;
-                    impl_->exit_arm_ms = now_ms;
-                }
-                break;
-            default:
-                break;
+            impl_->controls.reset_defaults();
+            actions.reset_controls = true;
         }
         impl_->dirty = true;
         impl_->redraw_frames = 2;
@@ -441,15 +625,25 @@ void CtrBottomUi::update_telemetry(const BottomUiTelemetry& t, rd::u64 now_ms) {
     const bool state_changed =
         impl_->telemetry.in_race != t.in_race ||
         impl_->telemetry.paused != t.paused ||
-        impl_->telemetry.pica_enabled != t.pica_enabled ||
+        impl_->telemetry.splitscreen != t.splitscreen ||
         impl_->telemetry.wide_aspect != t.wide_aspect ||
         impl_->telemetry.linear_filter != t.linear_filter ||
-        impl_->telemetry.music_muted != t.music_muted ||
+        impl_->telemetry.stereo_active != t.stereo_active ||
+        impl_->telemetry.interp_active != t.interp_active ||
         impl_->telemetry.menu_page != t.menu_page;
 
     impl_->telemetry = t;
 
-    const rd::u64 refresh_ms = (t.in_race && !t.paused) ? 500u : 200u;
+    rd::u64 refresh_ms = 500u;
+    if (impl_->active_tab == BottomUiTab::telemetry) {
+        refresh_ms = (t.in_race && !t.paused) ? 66u : 500u;
+    } else if (impl_->active_tab == BottomUiTab::debug) {
+        refresh_ms = (t.in_race && !t.paused) ? 500u : 250u;
+    } else {
+        // Swap UI and Credits have static text unless state changes.
+        refresh_ms = 2000u;
+    }
+
     if (impl_->dirty || state_changed || (now_ms - impl_->last_refresh_ms) >= refresh_ms) {
         impl_->last_refresh_ms = now_ms;
         impl_->rebuild_text();
@@ -459,147 +653,334 @@ void CtrBottomUi::update_telemetry(const BottomUiTelemetry& t, rd::u64 now_ms) {
 void CtrBottomUi::draw() const {
     if (!impl_->initialized) return;
 
-    // Header bar (0..26) with orange accent underline.
-    C2D_DrawRectSolid(0.0f, 0.0f, 0.0f, 320.0f, 25.0f, C2D_Color32(22, 30, 46, 255));
-    C2D_DrawRectSolid(0.0f, 25.0f, 0.1f, 320.0f, 2.0f, C2D_Color32(232, 93, 4, 255));
+    // Left icon rail background + vertical separator.
+    C2D_DrawRectSolid(0.0f, 0.0f, 0.0f, kRailWidth, 240.0f, C2D_Color32(15, 21, 33, 255));
+    C2D_DrawRectSolid(kRailWidth - 1.0f, 0.0f, 0.1f, 1.0f, 240.0f, C2D_Color32(44, 58, 82, 255));
 
-    C2D_DrawText(&impl_->hdr_title, C2D_WithColor, 8.0f, 5.0f, 0.5f, 0.48f, 0.48f,
-                 C2D_Color32(248, 250, 252, 255));
+    for (int i = 0; i < 4; ++i) {
+        const auto& r = kRailBtns[static_cast<std::size_t>(i)];
+        const bool active = (static_cast<int>(impl_->active_tab) == i);
+        const bool pressed = (impl_->pressed_rail == i);
 
-    // Hardware badge pill.
-    const ::u32 badge_bg = impl_->telemetry.is_new_3ds ? C2D_Color32(34, 110, 74, 255)
-                                                       : C2D_Color32(46, 78, 128, 255);
-    C2D_DrawRectSolid(200.0f, 4.0f, 0.2f, 42.0f, 17.0f, badge_bg);
-    C2D_DrawText(&impl_->hdr_model, C2D_WithColor | C2D_AlignCenter, 221.0f, 6.0f, 0.5f, 0.40f,
-                 0.40f, C2D_Color32(240, 246, 255, 255));
-
-    C2D_DrawText(&impl_->hdr_fps, C2D_WithColor, 248.0f, 5.0f, 0.5f, 0.46f, 0.46f,
-                 C2D_Color32(252, 186, 68, 255));
-
-    // Main info card (y = 32..136).
-    draw_framed_box(8.0f, 32.0f, 304.0f, 104.0f, C2D_Color32(24, 33, 48, 255),
-                    C2D_Color32(48, 64, 90, 255));
-
-    if (impl_->show_controls) {
-        for (std::size_t i = 0; i < kRemapTiles.size(); ++i) {
-            const auto& r = kRemapTiles[i];
-            const bool active = (impl_->remapping_action == static_cast<int>(i));
-            const bool pressed = (impl_->pressed_tile == static_cast<int>(i));
-            ::u32 bg = C2D_Color32(30, 42, 62, 255);
-            ::u32 border = C2D_Color32(62, 84, 118, 255);
-            ::u32 lbl_col = C2D_Color32(210, 222, 240, 255);
-            ::u32 val_col = C2D_Color32(252, 186, 68, 255);
-            if (active || pressed) {
-                bg = C2D_Color32(204, 82, 8, 255);
-                border = C2D_Color32(255, 206, 138, 255);
-                lbl_col = C2D_Color32(255, 255, 255, 255);
-                val_col = C2D_Color32(255, 246, 210, 255);
-            }
-            draw_framed_box(r.x, r.y, r.w, r.h, bg, border);
-            C2D_DrawText(&impl_->remap_labels[i], C2D_WithColor, r.x + 6.0f, r.y + 4.0f, 0.5f,
-                         0.40f, 0.40f, lbl_col);
-            C2D_DrawText(&impl_->remap_values[i], C2D_WithColor | C2D_AlignRight,
-                         r.x + r.w - 6.0f, r.y + 4.0f, 0.5f, 0.42f, 0.42f, val_col);
+        ::u32 bg = C2D_Color32(22, 31, 48, 255);
+        ::u32 border = C2D_Color32(44, 58, 82, 255);
+        ::u32 fg = C2D_Color32(154, 174, 204, 255);
+        if (active) {
+            bg = C2D_Color32(34, 54, 86, 255);
+            border = C2D_Color32(232, 93, 4, 255);
+            fg = C2D_Color32(250, 252, 255, 255);
         }
-
-        const ::u32 hint_col = (impl_->remapping_action >= 0)
-                                   ? C2D_Color32(252, 186, 68, 255)
-                                   : C2D_Color32(94, 212, 245, 255);
-        C2D_DrawText(&impl_->remap_hint, C2D_WithColor, 14.0f, 117.0f, 0.5f, 0.38f, 0.38f,
-                     hint_col);
-
-        const bool reset_pressed = (impl_->pressed_tile == 6);
-        draw_framed_box(kResetBtn.x, kResetBtn.y, kResetBtn.w, kResetBtn.h,
-                        reset_pressed ? C2D_Color32(204, 82, 8, 255)
-                                      : C2D_Color32(52, 36, 44, 255),
-                        reset_pressed ? C2D_Color32(255, 206, 138, 255)
-                                      : C2D_Color32(138, 78, 86, 255));
-        C2D_DrawText(&impl_->remap_reset, C2D_WithColor | C2D_AlignCenter,
-                     kResetBtn.x + kResetBtn.w * 0.5f, kResetBtn.y + 3.5f, 0.5f, 0.39f, 0.39f,
-                     C2D_Color32(248, 232, 234, 255));
-    } else {
-        const float line_y0 = 38.0f;
-        const float line_step = 16.0f;
-        const float scale = 0.41f;
-        for (std::size_t i = 0; i < impl_->card_line_count; ++i) {
-            C2D_DrawText(&impl_->card_lines[i], C2D_WithColor, 15.0f,
-                         line_y0 + static_cast<float>(i) * line_step, 0.5f, scale, scale,
-                         impl_->card_colors[i]);
-        }
-    }
-
-    // Turbo bar at the bottom of the info card while racing (in Telemetry view).
-    if (impl_->telemetry.in_race && !impl_->show_controls) {
-        const float bar_x = 15.0f;
-        const float bar_y = 122.0f;
-        const float bar_w = 290.0f;
-        const float bar_h = 8.0f;
-        const float frac = std::clamp(static_cast<float>(impl_->telemetry.turbo_charge), 0.0f, 1.0f);
-        C2D_DrawRectSolid(bar_x, bar_y, 0.2f, bar_w, bar_h, C2D_Color32(14, 18, 26, 255));
-        if (frac > 0.01f) {
-            const ::u32 bar_col =
-                frac > 0.75f ? C2D_Color32(244, 114, 22, 255) : C2D_Color32(56, 189, 248, 255);
-            C2D_DrawRectSolid(bar_x + 1.0f, bar_y + 1.0f, 0.3f, (bar_w - 2.0f) * frac, bar_h - 2.0f,
-                              bar_col);
-        }
-    }
-
-    // Touch buttons.
-    for (int i = 0; i < static_cast<int>(kButtons.size()); ++i) {
-        const auto& r = kButtons[static_cast<std::size_t>(i)];
-        const bool pressed = (impl_->pressed_btn == i);
-
-        ::u32 bg = C2D_Color32(32, 43, 64, 255);
-        ::u32 border = C2D_Color32(66, 86, 118, 255);
-        ::u32 title_col = C2D_Color32(236, 242, 252, 255);
-        ::u32 sub_col = C2D_Color32(148, 174, 206, 255);
-
-        if (i == 0 && impl_->telemetry.pica_enabled) {
-            bg = C2D_Color32(30, 88, 66, 255);
-            border = C2D_Color32(82, 206, 146, 255);
-            sub_col = C2D_Color32(180, 248, 210, 255);
-        } else if (i == 1 && impl_->telemetry.wide_aspect) {
-            bg = C2D_Color32(34, 68, 98, 255);
-            border = C2D_Color32(84, 168, 232, 255);
-        } else if (i == 2) {
-            if (impl_->telemetry.music_tracks <= 0) {
-                bg = C2D_Color32(24, 30, 42, 255);
-                border = C2D_Color32(42, 52, 68, 255);
-                title_col = C2D_Color32(110, 120, 136, 255);
-                sub_col = C2D_Color32(92, 102, 116, 255);
-            } else if (impl_->telemetry.music_muted) {
-                bg = C2D_Color32(92, 48, 28, 255);
-                border = C2D_Color32(224, 128, 56, 255);
-                sub_col = C2D_Color32(252, 198, 130, 255);
-            }
-        } else if (i == 3 && impl_->show_controls) {
-            bg = C2D_Color32(34, 68, 98, 255);
-            border = C2D_Color32(84, 168, 232, 255);
-        } else if (i == 5) {
-            if (impl_->exit_armed) {
-                bg = C2D_Color32(148, 32, 32, 255);
-                border = C2D_Color32(248, 108, 108, 255);
-                sub_col = C2D_Color32(255, 224, 224, 255);
-            } else {
-                bg = C2D_Color32(58, 30, 36, 255);
-                border = C2D_Color32(128, 64, 72, 255);
-            }
-        }
-
         if (pressed) {
-            bg = C2D_Color32(232, 93, 4, 255);
-            border = C2D_Color32(255, 200, 140, 255);
-            title_col = C2D_Color32(255, 255, 255, 255);
-            sub_col = C2D_Color32(255, 240, 220, 255);
+            bg = C2D_Color32(204, 82, 8, 255);
+            border = C2D_Color32(255, 204, 136, 255);
+            fg = C2D_Color32(255, 255, 255, 255);
         }
 
         draw_framed_box(r.x, r.y, r.w, r.h, bg, border);
-        const float cx = r.x + r.w * 0.5f;
-        C2D_DrawText(&impl_->btn_title[static_cast<std::size_t>(i)],
-                     C2D_WithColor | C2D_AlignCenter, cx, r.y + 6.0f, 0.5f, 0.44f, 0.44f,
-                     title_col);
-        C2D_DrawText(&impl_->btn_sub[static_cast<std::size_t>(i)],
-                     C2D_WithColor | C2D_AlignCenter, cx, r.y + 22.0f, 0.5f, 0.38f, 0.38f, sub_col);
+        if (active) {
+            C2D_DrawRectSolid(0.0f, r.y + 4.0f, 0.2f, 3.0f, r.h - 8.0f,
+                              C2D_Color32(232, 93, 4, 255));
+        }
+
+        const float icx = r.x + r.w * 0.5f;
+        const float icy = r.y + 20.0f;
+        switch (i) {
+            case 0:
+                draw_icon_swap_ui(icx, icy, fg);
+                break;
+            case 1:
+                draw_icon_telemetry(icx, icy, fg);
+                break;
+            case 2:
+                draw_icon_debug(icx, icy, fg);
+                break;
+            case 3:
+                draw_icon_credits(icx, icy, fg);
+                break;
+            default:
+                break;
+        }
+        C2D_DrawText(&impl_->rail_labels[static_cast<std::size_t>(i)],
+                     C2D_WithColor | C2D_AlignCenter, icx, r.y + 37.0f, 0.5f, 0.34f, 0.34f, fg);
+    }
+
+    // Right pane (x = 52..320, y = 0..240).
+    auto draw_pane_header = [&]() {
+        C2D_DrawRectSolid(kRailWidth, 0.0f, 0.0f, 320.0f - kRailWidth, 24.0f,
+                          C2D_Color32(20, 28, 44, 255));
+        C2D_DrawRectSolid(kRailWidth, 24.0f, 0.1f, 320.0f - kRailWidth, 2.0f,
+                          C2D_Color32(232, 93, 4, 255));
+        C2D_DrawText(&impl_->hdr_title, C2D_WithColor, kRailWidth + 8.0f, 5.0f, 0.5f, 0.44f, 0.44f,
+                     C2D_Color32(248, 250, 252, 255));
+    };
+
+    switch (impl_->active_tab) {
+        case BottomUiTab::swap_ui: {
+            if (impl_->telemetry.in_race && !impl_->telemetry.paused &&
+                !impl_->telemetry.splitscreen) {
+                // Clean dark canvas for native PICA200 HUD pass drawn right after C2D_Flush().
+                C2D_DrawRectSolid(kRailWidth, 0.0f, 0.0f, 320.0f - kRailWidth, 240.0f,
+                                  C2D_Color32(10, 14, 22, 255));
+            } else {
+                C2D_DrawRectSolid(kRailWidth, 0.0f, 0.0f, 320.0f - kRailWidth, 240.0f,
+                                  C2D_Color32(14, 20, 32, 255));
+                const float pane_cx = kRailWidth + (320.0f - kRailWidth) * 0.5f;
+                if (impl_->has_logo && impl_->logo_img.subtex) {
+                    const float lw = static_cast<float>(impl_->logo_img.subtex->width);
+                    const float lh = static_cast<float>(impl_->logo_img.subtex->height);
+                    C2D_DrawImageAt(impl_->logo_img, pane_cx - lw * 0.5f, 26.0f, 0.4f);
+                    (void)lh;
+                }
+                draw_framed_box(64.0f, 134.0f, 244.0f, 76.0f, C2D_Color32(22, 31, 48, 255),
+                                C2D_Color32(52, 70, 98, 255));
+                C2D_DrawText(&impl_->swap_title, C2D_WithColor | C2D_AlignCenter, pane_cx, 144.0f,
+                             0.5f, 0.46f, 0.46f, C2D_Color32(252, 186, 68, 255));
+                C2D_DrawText(&impl_->swap_sub1, C2D_WithColor | C2D_AlignCenter, pane_cx, 168.0f,
+                             0.5f, 0.40f, 0.40f, C2D_Color32(230, 238, 248, 255));
+                C2D_DrawText(&impl_->swap_sub2, C2D_WithColor | C2D_AlignCenter, pane_cx, 186.0f,
+                             0.5f, 0.38f, 0.38f, C2D_Color32(148, 172, 202, 255));
+            }
+            break;
+        }
+
+        case BottomUiTab::telemetry: {
+            draw_pane_header();
+            C2D_DrawText(&impl_->hdr_right, C2D_WithColor | C2D_AlignRight, 312.0f, 5.0f, 0.5f,
+                         0.42f, 0.42f, C2D_Color32(252, 186, 68, 255));
+
+            if (impl_->telemetry.in_race) {
+                // Speed card (x=58..224, y=32..106) + Gear card (x=230..314, y=32..106).
+                draw_framed_box(58.0f, 32.0f, 166.0f, 74.0f, C2D_Color32(20, 28, 42, 255),
+                                C2D_Color32(48, 66, 94, 255));
+                C2D_DrawText(&impl_->tel_speed_val, C2D_WithColor | C2D_AlignRight, 182.0f, 44.0f,
+                             0.5f, 1.45f, 1.45f, C2D_Color32(248, 250, 252, 255));
+                C2D_DrawText(&impl_->tel_speed_unit, C2D_WithColor, 186.0f, 78.0f, 0.5f, 0.44f,
+                             0.44f, C2D_Color32(148, 174, 206, 255));
+
+                draw_framed_box(230.0f, 32.0f, 84.0f, 74.0f, C2D_Color32(20, 28, 42, 255),
+                                C2D_Color32(48, 66, 94, 255));
+                C2D_DrawText(&impl_->tel_gear_lbl, C2D_WithColor | C2D_AlignCenter, 272.0f, 38.0f,
+                             0.5f, 0.38f, 0.38f, C2D_Color32(148, 174, 206, 255));
+                const ::u32 gear_col = (impl_->telemetry.gear <= 0)
+                                           ? C2D_Color32(248, 108, 108, 255)
+                                           : C2D_Color32(252, 186, 68, 255);
+                C2D_DrawText(&impl_->tel_gear_val, C2D_WithColor | C2D_AlignCenter, 272.0f, 54.0f,
+                             0.5f, 1.35f, 1.35f, gear_col);
+
+                // RPM gauge card (x=58..314, y=112..154).
+                draw_framed_box(58.0f, 112.0f, 256.0f, 42.0f, C2D_Color32(20, 28, 42, 255),
+                                C2D_Color32(48, 66, 94, 255));
+                C2D_DrawText(&impl_->tel_rpm_lbl, C2D_WithColor, 66.0f, 116.0f, 0.5f, 0.40f, 0.40f,
+                             C2D_Color32(148, 174, 206, 255));
+                C2D_DrawText(&impl_->tel_rpm_val, C2D_WithColor | C2D_AlignRight, 306.0f, 116.0f,
+                             0.5f, 0.42f, 0.42f, C2D_Color32(248, 250, 252, 255));
+
+                const float rpm_frac =
+                    std::clamp(static_cast<float>(impl_->telemetry.rpm / 100.0), 0.0f, 1.0f);
+                const float rbx = 66.0f, rby = 134.0f, rbw = 240.0f, rbh = 13.0f;
+                C2D_DrawRectSolid(rbx, rby, 0.2f, rbw, rbh, C2D_Color32(12, 16, 24, 255));
+                constexpr int kSegs = 20;
+                const float seg_w = (rbw - 2.0f) / static_cast<float>(kSegs);
+                const int lit = static_cast<int>(std::ceil(rpm_frac * static_cast<float>(kSegs)));
+                for (int s = 0; s < kSegs; ++s) {
+                    const float sx = rbx + 1.0f + static_cast<float>(s) * seg_w;
+                    ::u32 scol = C2D_Color32(26, 34, 48, 255);
+                    if (s < lit) {
+                        if (s >= 17) {
+                            scol = C2D_Color32(239, 68, 68, 255);
+                        } else if (s >= 13) {
+                            scol = C2D_Color32(250, 176, 36, 255);
+                        } else {
+                            scol = C2D_Color32(74, 222, 128, 255);
+                        }
+                    }
+                    C2D_DrawRectSolid(sx + 0.5f, rby + 1.0f, 0.3f, seg_w - 2.0f, rbh - 2.0f, scol);
+                }
+
+                // Lap times + Turbo card (x=58..314, y=160..234).
+                draw_framed_box(58.0f, 160.0f, 256.0f, 74.0f, C2D_Color32(20, 28, 42, 255),
+                                C2D_Color32(48, 66, 94, 255));
+                C2D_DrawText(&impl_->tel_lap_lbl, C2D_WithColor, 66.0f, 166.0f, 0.5f, 0.38f, 0.38f,
+                             C2D_Color32(148, 174, 206, 255));
+                C2D_DrawText(&impl_->tel_lap_val, C2D_WithColor, 102.0f, 165.0f, 0.5f, 0.46f, 0.46f,
+                             C2D_Color32(252, 186, 68, 255));
+
+                C2D_DrawText(&impl_->tel_best_lbl, C2D_WithColor, 194.0f, 166.0f, 0.5f, 0.38f,
+                             0.38f, C2D_Color32(148, 174, 206, 255));
+                C2D_DrawText(&impl_->tel_best_val, C2D_WithColor | C2D_AlignRight, 306.0f, 166.0f,
+                             0.5f, 0.42f, 0.42f, C2D_Color32(110, 224, 146, 255));
+
+                C2D_DrawText(&impl_->tel_total_lbl, C2D_WithColor, 66.0f, 188.0f, 0.5f, 0.38f,
+                             0.38f, C2D_Color32(148, 174, 206, 255));
+                C2D_DrawText(&impl_->tel_total_val, C2D_WithColor, 114.0f, 187.0f, 0.5f, 0.42f,
+                             0.42f, C2D_Color32(236, 240, 248, 255));
+
+                // Turbo bar along bottom of card.
+                C2D_DrawText(&impl_->tel_turbo_lbl, C2D_WithColor, 66.0f, 211.0f, 0.5f, 0.36f,
+                             0.36f, C2D_Color32(94, 212, 245, 255));
+                const float tbx = 114.0f, tby = 213.0f, tbw = 192.0f, tbh = 10.0f;
+                const float tfrac =
+                    std::clamp(static_cast<float>(impl_->telemetry.turbo_charge), 0.0f, 1.0f);
+                C2D_DrawRectSolid(tbx, tby, 0.2f, tbw, tbh, C2D_Color32(12, 16, 24, 255));
+                if (tfrac > 0.01f) {
+                    const ::u32 tcol = tfrac > 0.75f ? C2D_Color32(244, 114, 22, 255)
+                                                     : C2D_Color32(56, 189, 248, 255);
+                    C2D_DrawRectSolid(tbx + 1.0f, tby + 1.0f, 0.3f, (tbw - 2.0f) * tfrac,
+                                      tbh - 2.0f, tcol);
+                }
+            } else {
+                const float pane_cx = kRailWidth + (320.0f - kRailWidth) * 0.5f;
+                if (impl_->has_logo && impl_->logo_img.subtex) {
+                    const float lw = static_cast<float>(impl_->logo_img.subtex->width);
+                    C2D_DrawImageAt(impl_->logo_img, pane_cx - lw * 0.5f, 38.0f, 0.4f);
+                }
+                draw_framed_box(64.0f, 140.0f, 244.0f, 78.0f, C2D_Color32(20, 28, 42, 255),
+                                C2D_Color32(48, 66, 94, 255));
+                C2D_DrawText(&impl_->tel_idle1, C2D_WithColor | C2D_AlignCenter, pane_cx, 150.0f,
+                             0.5f, 0.42f, 0.42f, C2D_Color32(252, 186, 68, 255));
+                C2D_DrawText(&impl_->tel_idle2, C2D_WithColor | C2D_AlignCenter, pane_cx, 172.0f,
+                             0.5f, 0.40f, 0.40f, C2D_Color32(236, 240, 248, 255));
+                C2D_DrawText(&impl_->tel_idle3, C2D_WithColor | C2D_AlignCenter, pane_cx, 192.0f,
+                             0.5f, 0.37f, 0.37f, C2D_Color32(148, 174, 206, 255));
+            }
+            break;
+        }
+
+        case BottomUiTab::debug: {
+            draw_pane_header();
+            const ::u32 badge_bg = impl_->telemetry.is_new_3ds ? C2D_Color32(34, 110, 74, 255)
+                                                               : C2D_Color32(46, 78, 128, 255);
+            C2D_DrawRectSolid(202.0f, 4.0f, 0.2f, 38.0f, 16.0f, badge_bg);
+            C2D_DrawText(&impl_->hdr_badge, C2D_WithColor | C2D_AlignCenter, 221.0f, 5.5f, 0.5f,
+                         0.38f, 0.38f, C2D_Color32(240, 246, 255, 255));
+            C2D_DrawText(&impl_->hdr_right, C2D_WithColor | C2D_AlignRight, 314.0f, 5.0f, 0.5f,
+                         0.42f, 0.42f, C2D_Color32(252, 186, 68, 255));
+
+            // Main debug card (y = 30..192).
+            draw_framed_box(58.0f, 30.0f, 256.0f, 162.0f, C2D_Color32(20, 28, 42, 255),
+                            C2D_Color32(48, 66, 94, 255));
+
+            if (impl_->show_controls) {
+                for (std::size_t i = 0; i < kRemapTiles.size(); ++i) {
+                    const auto& r = kRemapTiles[i];
+                    const bool active = (impl_->remapping_action == static_cast<int>(i));
+                    const bool pressed = (impl_->pressed_tile == static_cast<int>(i));
+                    ::u32 bg = C2D_Color32(28, 40, 60, 255);
+                    ::u32 border = C2D_Color32(60, 82, 114, 255);
+                    ::u32 lbl_col = C2D_Color32(210, 222, 240, 255);
+                    ::u32 val_col = C2D_Color32(252, 186, 68, 255);
+                    if (active || pressed) {
+                        bg = C2D_Color32(204, 82, 8, 255);
+                        border = C2D_Color32(255, 206, 138, 255);
+                        lbl_col = C2D_Color32(255, 255, 255, 255);
+                        val_col = C2D_Color32(255, 246, 210, 255);
+                    }
+                    draw_framed_box(r.x, r.y, r.w, r.h, bg, border);
+                    C2D_DrawText(&impl_->remap_labels[i], C2D_WithColor, r.x + 6.0f, r.y + 4.0f,
+                                 0.5f, 0.36f, 0.36f, lbl_col);
+                    C2D_DrawText(&impl_->remap_values[i], C2D_WithColor | C2D_AlignRight,
+                                 r.x + r.w - 6.0f, r.y + 16.0f, 0.5f, 0.42f, 0.42f, val_col);
+                }
+                const ::u32 hint_col = (impl_->remapping_action >= 0)
+                                           ? C2D_Color32(252, 186, 68, 255)
+                                           : C2D_Color32(94, 212, 245, 255);
+                C2D_DrawText(&impl_->remap_hint, C2D_WithColor, 64.0f, 166.0f, 0.5f, 0.39f, 0.39f,
+                             hint_col);
+                const bool reset_pressed = (impl_->pressed_tile == 6);
+                draw_framed_box(kResetBtn.x, kResetBtn.y, kResetBtn.w, kResetBtn.h,
+                                reset_pressed ? C2D_Color32(204, 82, 8, 255)
+                                              : C2D_Color32(54, 34, 42, 255),
+                                reset_pressed ? C2D_Color32(255, 206, 138, 255)
+                                              : C2D_Color32(142, 78, 88, 255));
+                C2D_DrawText(&impl_->remap_reset, C2D_WithColor | C2D_AlignCenter,
+                             kResetBtn.x + kResetBtn.w * 0.5f, kResetBtn.y + 5.0f, 0.5f, 0.40f,
+                             0.40f, C2D_Color32(248, 232, 234, 255));
+            } else {
+                const float y0 = 36.0f;
+                const float step = 17.0f;
+                for (std::size_t i = 0; i < impl_->debug_line_count; ++i) {
+                    C2D_DrawText(&impl_->debug_lines[i], C2D_WithColor, 64.0f,
+                                 y0 + static_cast<float>(i) * step, 0.5f, 0.38f, 0.38f,
+                                 impl_->debug_colors[i]);
+                }
+            }
+
+            // Compact footer buttons.
+            for (int i = 0; i < 3; ++i) {
+                const auto& r = kDebugFooterBtns[static_cast<std::size_t>(i)];
+                const bool pressed = (impl_->pressed_footer == i);
+                const bool highlighted =
+                    (i == 0 && impl_->telemetry.wide_aspect) ||
+                    (i == 1 && impl_->telemetry.linear_filter) ||
+                    (i == 2 && impl_->show_controls);
+                ::u32 bg = highlighted ? C2D_Color32(32, 62, 92, 255) : C2D_Color32(28, 38, 56, 255);
+                ::u32 border = highlighted ? C2D_Color32(84, 168, 232, 255)
+                                           : C2D_Color32(60, 78, 108, 255);
+                ::u32 title_col = C2D_Color32(236, 242, 252, 255);
+                ::u32 sub_col = C2D_Color32(158, 184, 214, 255);
+                if (pressed) {
+                    bg = C2D_Color32(232, 93, 4, 255);
+                    border = C2D_Color32(255, 200, 140, 255);
+                    title_col = C2D_Color32(255, 255, 255, 255);
+                    sub_col = C2D_Color32(255, 240, 220, 255);
+                }
+                draw_framed_box(r.x, r.y, r.w, r.h, bg, border);
+                const float cx = r.x + r.w * 0.5f;
+                C2D_DrawText(&impl_->footer_title[static_cast<std::size_t>(i)],
+                             C2D_WithColor | C2D_AlignCenter, cx, r.y + 4.0f, 0.5f, 0.39f, 0.39f,
+                             title_col);
+                C2D_DrawText(&impl_->footer_sub[static_cast<std::size_t>(i)],
+                             C2D_WithColor | C2D_AlignCenter, cx, r.y + 19.0f, 0.5f, 0.37f, 0.37f,
+                             sub_col);
+            }
+            break;
+        }
+
+        case BottomUiTab::credits: {
+            draw_pane_header();
+            C2D_DrawText(&impl_->hdr_right, C2D_WithColor | C2D_AlignRight, 314.0f, 5.0f, 0.5f,
+                         0.40f, 0.40f, C2D_Color32(154, 174, 204, 255));
+
+            // Identity block with embedded 64x64 port icon.
+            draw_framed_box(58.0f, 32.0f, 68.0f, 68.0f, C2D_Color32(18, 24, 36, 255),
+                            C2D_Color32(232, 93, 4, 255));
+            if (impl_->has_icon) {
+                C2D_DrawImageAt(impl_->icon_img, 60.0f, 34.0f, 0.4f);
+            }
+            C2D_DrawText(&impl_->cred_name, C2D_WithColor, 134.0f, 33.0f, 0.5f, 0.46f, 0.46f,
+                         C2D_Color32(252, 186, 68, 255));
+            C2D_DrawText(&impl_->cred_sub, C2D_WithColor, 134.0f, 52.0f, 0.5f, 0.40f, 0.40f,
+                         C2D_Color32(230, 238, 248, 255));
+            C2D_DrawText(&impl_->cred_author, C2D_WithColor, 134.0f, 69.0f, 0.5f, 0.41f, 0.41f,
+                         C2D_Color32(94, 212, 245, 255));
+            C2D_DrawText(&impl_->cred_web, C2D_WithColor, 134.0f, 86.0f, 0.5f, 0.41f, 0.41f,
+                         C2D_Color32(110, 224, 146, 255));
+
+            // GitHub & Build card (y = 106..154).
+            draw_framed_box(58.0f, 106.0f, 256.0f, 48.0f, C2D_Color32(20, 28, 42, 255),
+                            C2D_Color32(48, 66, 94, 255));
+            C2D_DrawText(&impl_->cred_gh_lbl, C2D_WithColor, 65.0f, 110.0f, 0.5f, 0.36f, 0.36f,
+                         C2D_Color32(148, 174, 206, 255));
+            C2D_DrawText(&impl_->cred_gh_url, C2D_WithColor, 65.0f, 123.0f, 0.5f, 0.38f, 0.38f,
+                         C2D_Color32(236, 242, 252, 255));
+            C2D_DrawText(&impl_->cred_build, C2D_WithColor, 65.0f, 138.0f, 0.5f, 0.35f, 0.35f,
+                         C2D_Color32(154, 170, 196, 255));
+
+            // Thank-you card (y = 160..234).
+            draw_framed_box(58.0f, 160.0f, 256.0f, 74.0f, C2D_Color32(22, 30, 44, 255),
+                            C2D_Color32(72, 90, 120, 255));
+            C2D_DrawText(&impl_->cred_thx_hdr, C2D_WithColor, 65.0f, 164.0f, 0.5f, 0.39f, 0.39f,
+                         C2D_Color32(252, 186, 68, 255));
+            C2D_DrawText(&impl_->cred_thx1, C2D_WithColor, 65.0f, 179.0f, 0.5f, 0.37f, 0.37f,
+                         C2D_Color32(230, 238, 248, 255));
+            C2D_DrawText(&impl_->cred_thx2, C2D_WithColor, 65.0f, 192.0f, 0.5f, 0.37f, 0.37f,
+                         C2D_Color32(230, 238, 248, 255));
+            C2D_DrawText(&impl_->cred_thx3, C2D_WithColor, 65.0f, 205.0f, 0.5f, 0.37f, 0.37f,
+                         C2D_Color32(230, 238, 248, 255));
+            C2D_DrawText(&impl_->cred_thx4, C2D_WithColor, 65.0f, 218.0f, 0.5f, 0.38f, 0.38f,
+                         C2D_Color32(110, 224, 146, 255));
+            break;
+        }
     }
 }
 

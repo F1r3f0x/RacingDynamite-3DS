@@ -9,10 +9,18 @@
 
 namespace rd::ctr {
 
+enum class BottomUiTab : rd::u8 {
+    swap_ui = 0,
+    telemetry = 1,
+    debug = 2,
+    credits = 3,
+};
+
 struct BottomUiTelemetry {
     bool is_new_3ds = false;
     bool in_race = false;
     bool paused = false;
+    bool splitscreen = false;
     const char* state_label = "Menu";
     rd::i32 menu_page = 0;
 
@@ -25,18 +33,25 @@ struct BottomUiTelemetry {
     double gpu_conv_ms = 0.0;
     double gpu_sync_ms = 0.0;
     double aud_ms = 0.0;
+    float gpu_draw_ms = 0.0f;
 
     rd::u32 draw_cmds = 0;
     rd::u32 mode_w = 320;
     rd::u32 mode_h = 200;
     rd::u64 linram_free_kib = 0;
+    rd::u64 heap_used_kib = 0;
+    rd::u64 heap_total_kib = 0;
+    rd::u64 vram_free_kib = 0;
 
     bool wide_aspect = false;
     bool linear_filter = true;
     bool pica_enabled = true;
+    bool stereo_active = false;
+    bool interp_active = false;
     double pica_build_ms = 0.0;
     rd::u32 pica_tris = 0;
     rd::u32 pica_batches = 0;
+    rd::u32 pica_vram_pages = 0;
 
     bool audio_available = false;
     rd::u32 audio_rate = 0;
@@ -50,20 +65,20 @@ struct BottomUiTelemetry {
     rd::u32 profile_saves = 0;
 
     // Live race telemetry (valid when in_race == true).
-    double speed_metric = 0.0;
-    rd::i32 gear = 0;
+    double speed_phys = 0.0;   // w.physics[0].speed (* 3.6 = km/h)
+    double rpm = 0.0;          // r0.rpm (0..100 % of redline)
+    rd::i32 gear = 1;          // r0.gear (0=R, 1=1, 2=2)
     rd::i32 lap = 0;
     rd::i32 rank = 0;
-    double turbo_charge = 0.0;
+    double lap_elapsed = 0.0;  // seconds
+    double lap_best = 0.0;     // seconds (0 = none)
+    double race_elapsed = 0.0; // seconds
+    double turbo_charge = 0.0; // 0..1
 };
 
 struct BottomUiActions {
-    bool toggle_renderer = false;
     bool toggle_aspect = false;
     bool toggle_filter = false;
-    bool toggle_music_mute = false;
-    bool toggle_pause = false;
-    bool request_exit = false;
     bool reset_controls = false;
     bool ui_dirty = false;
 };
@@ -86,6 +101,10 @@ class CtrBottomUi {
     bool is_remapping() const noexcept;
     CtrAction remapping_action() const noexcept;
     void finish_remap() noexcept;
+
+    BottomUiTab active_tab() const noexcept;
+    bool swap_ui_active() const noexcept;
+
     void mark_dirty() noexcept;
     bool needs_redraw() const noexcept;
     void consume_redraw() noexcept;

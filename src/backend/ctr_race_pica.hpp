@@ -50,12 +50,14 @@ class CtrRaceRendererPica {
     bool ensure_track_ready(const rd::EngineContext& ctx, bool linear_filter);
 
     // Build dynamic vertex batches and per-object MVP draw list (plus native PICA200 HUD,
-    // circular wipe, and screen corners when draw_hud is true). Writes only to the idle
-    // double-buffered dyn_vbo[vbo_idx] and stages skid patches, so it may overlap PICA200
-    // rasterization of the previous frame.
+    // circular wipe, and screen corners when draw_hud is true). When hud_on_bottom is true
+    // (single-player), race instruments/readouts are emitted into bottom_hud_batches for
+    // the 268x240 right pane of the bottom screen while the rally turn sign, start lights,
+    // finish panel, notifications, wipe, and corners stay on the top screen.
     bool prepare_frame(const rd::EngineContext& ctx, bool wide_aspect, bool linear_filter,
                        const rd::enhanced::InterpolationState* interp, double alpha,
-                       bool draw_hud = true, bool stereo_active = false);
+                       bool draw_hud = true, bool stereo_active = false,
+                       bool hud_on_bottom = false);
 
     // Apply staged skid-ring writes and texture filter updates. Must run after C3D_FrameBegin(...)
     // when the PICA200 is idle.
@@ -66,6 +68,11 @@ class CtrRaceRendererPica {
     // true only on the final eye of the frame so both eyes read the same dyn_vbo.
     // Caller must call C2D_Prepare() afterward before any C2D draws.
     void draw_prepared(float eye_slider = 0.0f, bool flip_vbo = true);
+
+    // Draw the prepared bottom-screen native PICA200 HUD onto the bound bottom_target
+    // (320x240, right pane x=52..320). Call after C2D_Flush() + C3D_FrameSplit(0).
+    void draw_bottom_hud();
+    bool has_bottom_hud() const noexcept;
 
     const PicaRaceStats& last_stats() const noexcept;
     void log_last_batches() const;
