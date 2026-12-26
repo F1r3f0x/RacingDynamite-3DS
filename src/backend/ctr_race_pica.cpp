@@ -27,6 +27,11 @@
 #include <unordered_map>
 #include <vector>
 
+extern "C" {
+// Offset 0 of citro3d's C3D_Context is gxCmdQueue_s (verified from libcitro3d renderqueue.o).
+extern gxCmdQueue_s __C3D_Context;
+}
+
 namespace rd::ctr {
 namespace {
 
@@ -441,6 +446,49 @@ std::array<double, 9> compute_local_rotation_f64(const std::array<rd::u16, 3>& p
     };
 }
 
+// Float-only local point rotation for 1-vertex rotated particles (turbo flames/bursts).
+// Matches compute_local_rotation_f64() * (fx, fy, fz) without building a 3x3 double matrix.
+inline void rotate_local_point_f32(const std::array<rd::u16, 3>& param,
+                                   std::span<const rd::f32> sine_table,
+                                   float fx, float fy, float fz,
+                                   float& out_x, float& out_y, float& out_z) noexcept {
+    const rd::i32 yaw = normalize_angle_tenths(static_cast<rd::i16>(param[0]));
+    const rd::i32 roll = normalize_angle_tenths(static_cast<rd::i16>(param[1]));
+    const rd::i32 pitch = normalize_angle_tenths(static_cast<rd::i16>(param[2]));
+
+    float cy, cr, cp, sy, sr, sp;
+    if (sine_table.size() == 8100) {
+        const rd::f32* sin_tbl = sine_table.data();
+        const rd::f32* cos_tbl = sin_tbl + 900;
+        cy = cos_tbl[5400 - yaw];
+        cr = cos_tbl[5400 - roll];
+        cp = cos_tbl[1800 + pitch];
+        sy = sin_tbl[5400 - yaw];
+        sr = sin_tbl[5400 - roll];
+        sp = sin_tbl[1800 + pitch];
+    } else {
+        constexpr double kTenthsToRad = 0.1 * 0.017453292519943334;
+        const double ay = static_cast<double>(3600 - yaw) * kTenthsToRad;
+        const double ar = static_cast<double>(3600 - roll) * kTenthsToRad;
+        const double ap = static_cast<double>(pitch) * kTenthsToRad;
+        cy = static_cast<float>(std::cos(ay)); sy = static_cast<float>(std::sin(ay));
+        cr = static_cast<float>(std::cos(ar)); sr = static_cast<float>(std::sin(ar));
+        cp = static_cast<float>(std::cos(ap)); sp = static_cast<float>(std::sin(ap));
+    }
+
+    const float t0 = sy * sr;
+    const float t1 = sy * cr;
+    if (fy == 0.0f) {
+        out_x = (cr * cp + sp * t0) * fx + (cy * sr) * fz;
+        out_y = -(sp * cy) * fx + sy * fz;
+        out_z = (t1 * sp - sr * cp) * fx + (cy * cr) * fz;
+    } else {
+        out_x = (cr * cp + sp * t0) * fx + (t0 * cp - sp * cr) * fy + (cy * sr) * fz;
+        out_y = -(sp * cy) * fx - (cy * cp) * fy + sy * fz;
+        out_z = (t1 * sp - sr * cp) * fx + (sr * sp + t1 * cp) * fy + (cy * cr) * fz;
+    }
+}
+
 std::array<float, 9> build_object_matrix_f32(const CameraBasis& basis,
                                              const std::array<rd::u16, 3>& param,
                                              std::span<const rd::f32> sine_table) noexcept {
@@ -585,7 +633,8 @@ inline bool is_object_in_frustum_f32(float cam_x, float cam_y, float cam_z,
                                      const float* vm, float depth_bias,
                                      float half_tan_x, float half_tan_y,
                                      float hypot_x, float hypot_y,
-                                     float ox, float oy, float oz, float radius) noexcept {
+                                     float ox, float oy, float oz, float radius,
+                                     float& out_bx, float& out_by, float& out_bz) noexcept {
     const float rx = ox - cam_x;
     const float ry = oy - cam_y;
     const float rz = oz - cam_z;
@@ -601,6 +650,9 @@ inline bool is_object_in_frustum_f32(float cam_x, float cam_y, float cam_z,
 
     const float yc = vm[3] * rx + vm[4] * ry + vm[5] * rz;
     if (std::abs(yc) > half_tan_y * w_pos + radius * hypot_y) return false;
+    out_bx = xc;
+    out_by = yc;
+    out_bz = zc;
     return true;
 }
 
@@ -949,6 +1001,9 @@ bool upload_tex_2d(C3D_Tex& tex, uint16_t tw, uint16_t th, GPU_TEXCOLOR fmt,
         C3D_TexSetFilter(&tex, filter, filter);
         GSPGPU_FlushDataCache(const_cast<void*>(morton_src), static_cast<::u32>(bytes));
         C3D_TexLoadImage(&tex, morton_src, GPU_TEXFACE_2D, 0);
+        // C3D_SyncTextureCopy ends with gspWaitForEvent(PPF, false), which returns immediately
+        // if PPF was already latched; wait on the GX queue before the caller overwrites staging.
+        gxCmdQueueWait(&__C3D_Context, -1);
         out_in_vram = true;
         return true;
     }
@@ -1140,9 +1195,15 @@ struct CtrRaceRendererPica::Impl {
     float rain_staged_hwx = 0.0f;
     float rain_staged_hwy = 0.0f;
     float rain_staged_hwz = 0.0f;
+    float snow_staged_hyx = 0.0f;
+    float snow_staged_hyy = 0.0f;
+    float snow_staged_hyz = 0.0f;
+    rd::i32 snow_staged_v1x = 0;
+    rd::i32 snow_staged_v1z = 0;
     std::vector<PicaStaticVert> pending_rain_verts;
     bool rain_upload_pending = false;
     std::vector<std::array<float, 3>> weather_rel_verts;
+    std::array<rd::i32, 8> particle_shd_pid{-1, -1, -1, -1, -1, -1, -1, -1};
 
     // Native PICA200 HUD textures (.PAN-encoded GPU_RGBA8).
     HudTexEntry hud_panel_tex{};
@@ -1152,8 +1213,15 @@ struct CtrRaceRendererPica::Impl {
     int hud_tier = 0;
     bool hud_tex_ready = false;
 
+    struct CandidateObj {
+        rd::u32 idx = 0;
+        float bx = 0.0f;
+        float by = 0.0f;
+        float bz = 0.0f;
+    };
+
     // Reusable per-frame scratch buffers.
-    std::vector<rd::u32> candidates;
+    std::vector<CandidateObj> candidates;
     std::vector<FastVert> proj_verts;
     std::vector<TriVerts> solid_opaque_tris;
     std::vector<TriVerts> line_blend_tris;
@@ -1258,9 +1326,15 @@ struct CtrRaceRendererPica::Impl {
         rain_staged_hwx = 0.0f;
         rain_staged_hwy = 0.0f;
         rain_staged_hwz = 0.0f;
+        snow_staged_hyx = 0.0f;
+        snow_staged_hyy = 0.0f;
+        snow_staged_hyz = 0.0f;
+        snow_staged_v1x = 0;
+        snow_staged_v1z = 0;
         pending_rain_verts.clear();
         rain_upload_pending = false;
         weather_rel_verts.clear();
+        particle_shd_pid.fill(-1);
         opaque_bins.clear();
         cutout_bins.clear();
         particle_blend_bins.clear();
@@ -2727,7 +2801,10 @@ bool CtrRaceRendererPica::ensure_track_ready(const rd::EngineContext& ctx, bool 
             if (sidx >= lisa.textures.sheets.size()) return;
             const auto mip0 = lisa.textures.sheets[sidx].mip_level(0);
             for (rd::u32 off = 0; std::size_t(off) + 65536u <= mip0.size(); off += 65536u) {
-                impl_->get_or_upload_page(lisa.textures, sidx, off, 1u, staging, true);
+                const rd::i32 pid = impl_->get_or_upload_page(lisa.textures, sidx, off, 1u, staging, true);
+                if (off == 0u && sidx < impl_->particle_shd_pid.size()) {
+                    impl_->particle_shd_pid[sidx] = pid;
+                }
             }
         };
         for (rd::u16 sidx : {rd::u16{2}, rd::u16{3}, rd::u16{4}, rd::u16{5}, rd::u16{6}, rd::u16{7}}) {
@@ -3251,12 +3328,14 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                 std::abs(oz - f_cam_z) > f_max_dist + rad) {
                 return;
             }
+            float cbx = 0.0f, cby = 0.0f, cbz = 0.0f;
             if (!is_object_in_frustum_f32(f_cam_x, f_cam_y, f_cam_z, vm_f, f_depth_bias,
                                           f_half_tan_x, f_half_tan_y, f_hypot_x, f_hypot_y,
-                                          ox, static_cast<float>(obj.position[1]), oz, rad)) {
+                                          ox, static_cast<float>(obj.position[1]), oz, rad,
+                                          cbx, cby, cbz)) {
                 return;
             }
-            impl_->candidates.push_back(i);
+            impl_->candidates.push_back(Impl::CandidateObj{i, cbx, cby, cbz});
         };
         for (rd::u32 i : impl_->active_obj_indices) {
             if (i < objs.size()) consider_obj(i);
@@ -3270,12 +3349,23 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
             (static_cast<rd::i32>(w.timing.countdown * 0.125) % 2) == 0) {
             const rd::u32 h = w.scene.arrows[static_cast<std::size_t>(vi_idx)].object.value;
             if (h < objs.size() && !objs[h].released && !objs[h].binding.mesh.empty()) {
-                const double rad =
-                    std::max<double>(objs[h].binding.radius ? static_cast<double>(objs[h].binding.radius) : 500.0, 500.0) +
-                    256.0;
-                if (is_object_in_frustum(basis, objs[h].position, rad) &&
-                    std::find(impl_->candidates.begin(), impl_->candidates.end(), h) == impl_->candidates.end()) {
-                    impl_->candidates.push_back(h);
+                const float rad =
+                    std::max<float>(objs[h].binding.radius ? static_cast<float>(objs[h].binding.radius) : 500.0f, 500.0f) +
+                    256.0f;
+                float abx = 0.0f, aby = 0.0f, abz = 0.0f;
+                if (is_object_in_frustum_f32(f_cam_x, f_cam_y, f_cam_z, vm_f, f_depth_bias,
+                                             f_half_tan_x, f_half_tan_y, f_hypot_x, f_hypot_y,
+                                             static_cast<float>(objs[h].position[0]),
+                                             static_cast<float>(objs[h].position[1]),
+                                             static_cast<float>(objs[h].position[2]),
+                                             rad, abx, aby, abz)) {
+                    bool exists = false;
+                    for (const auto& c : impl_->candidates) {
+                        if (c.idx == h) { exists = true; break; }
+                    }
+                    if (!exists) {
+                        impl_->candidates.push_back(Impl::CandidateObj{h, abx, aby, abz});
+                    }
                 }
             }
         }
@@ -3301,7 +3391,8 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
         rd::u8 rain_c0 = 0x77u;
         rd::u8 rain_c1 = 0x7bu;
 
-        for (rd::u32 obj_idx : impl_->candidates) {
+        for (const auto& cand : impl_->candidates) {
+            const rd::u32 obj_idx = cand.idx;
             const auto& obj = objs[obj_idx];
             const rd::u16 sheet_idx = static_cast<rd::u16>(obj.binding.texture_sheet);
             const rd::i16 material = static_cast<rd::i16>(obj.binding.option_a);
@@ -3333,14 +3424,18 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
             const bool is_particle =
                 (obj_idx < impl_->obj_is_particle.size() && impl_->obj_is_particle[obj_idx] != 0);
 
-            double obj_pos_x, obj_pos_y, obj_pos_z;
+            float bx, by, bz;
             bool has_rot = false;
+            bool om_ready = false;
             std::array<float, 9> om{};
             if (use_interp && !is_particle) {
                 const auto pose = interp->interpolated_object(obj_idx, alpha);
-                obj_pos_x = pose.position[0];
-                obj_pos_y = pose.position[1];
-                obj_pos_z = pose.position[2];
+                const double rx = pose.position[0] - basis.cam_pos[0];
+                const double ry = pose.position[1] - basis.cam_pos[1];
+                const double rz = pose.position[2] - basis.cam_pos[2];
+                bx = static_cast<float>(vm[0] * rx + vm[1] * ry + vm[2] * rz);
+                by = static_cast<float>(vm[3] * rx + vm[4] * ry + vm[5] * rz);
+                bz = static_cast<float>(vm[6] * rx + vm[7] * ry + vm[8] * rz);
                 has_rot = pose.has_rotation;
                 if (has_rot) {
                     const bool exact_static_rot =
@@ -3350,23 +3445,18 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                     om = exact_static_rot
                              ? build_object_matrix_f32(basis, obj.parameter, lisa.sine)
                              : build_object_matrix_interp_f32(basis, pose.angles_tenths, true, lisa.sine);
+                    om_ready = true;
                 }
             } else {
-                obj_pos_x = static_cast<double>(obj.position[0]);
-                obj_pos_y = static_cast<double>(obj.position[1]);
-                obj_pos_z = static_cast<double>(obj.position[2]);
+                bx = cand.bx;
+                by = cand.by;
+                bz = cand.bz;
                 has_rot = (obj.parameter[0] != 0 || obj.parameter[1] != 0 || obj.parameter[2] != 0);
-                if (has_rot) {
+                if (has_rot && !is_particle) {
                     om = build_object_matrix_f32(basis, obj.parameter, lisa.sine);
+                    om_ready = true;
                 }
             }
-
-            const double rx = obj_pos_x - basis.cam_pos[0];
-            const double ry = obj_pos_y - basis.cam_pos[1];
-            const double rz = obj_pos_z - basis.cam_pos[2];
-            const float bx = static_cast<float>(vm[0] * rx + vm[1] * ry + vm[2] * rz);
-            const float by = static_cast<float>(vm[3] * rx + vm[4] * ry + vm[5] * rz);
-            const float bz = static_cast<float>(vm[6] * rx + vm[7] * ry + vm[8] * rz);
 
             // Queue GPU-transformed static slices for this object (zero CPU vertex work!).
             if (skip_baked_ops && (!baked->slices.empty() || has_stitch_slices)) {
@@ -3407,9 +3497,9 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                 continue;
             }
 
-            // Fast path for unrotated 1-vertex, 1-primitive scenery particles (point/spray/smoke/flare):
-            // skips proj_verts resize and generic polygon loop.
-            if (is_particle && !has_rot && vcount == 1u && pcount == 1u &&
+            // Fast path for 1-vertex, 1-primitive scenery particles (including rotated turbo flames/bursts):
+            // skips double 3x3 matrix build, proj_verts resize, and generic 1024-bucket blend sort.
+            if (is_particle && vcount == 1u && pcount == 1u &&
                 static_cast<std::size_t>(end - cur) >= 24u) {
                 rd::u32 hdr = 0;
                 std::memcpy(&hdr, cur + 12, 4);
@@ -3426,9 +3516,16 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                         frame_op_mask |= (1u << op0);
                         float xc = bx, yc = by, zc = bz;
                         if ((vx | vy | vz) != 0) {
-                            const float fx = static_cast<float>(vx);
-                            const float fy = -static_cast<float>(vy);
-                            const float fz = static_cast<float>(vz);
+                            float fx, fy, fz;
+                            if (has_rot) {
+                                rotate_local_point_f32(obj.parameter, lisa.sine,
+                                                       static_cast<float>(vx), static_cast<float>(vy),
+                                                       static_cast<float>(vz), fx, fy, fz);
+                            } else {
+                                fx = static_cast<float>(vx);
+                                fy = -static_cast<float>(vy);
+                                fz = static_cast<float>(vz);
+                            }
                             xc += vm0 * fx + vm1 * fy + vm2 * fz;
                             yc += vm3 * fx + vm4 * fy + vm5 * fz;
                             zc += vm6 * fx + vm7 * fy + vm8 * fz;
@@ -3481,9 +3578,16 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                         frame_op_mask |= (1u << 7);
                         float xc = bx, yc = by, zc = bz;
                         if ((vx | vy | vz) != 0) {
-                            const float fx = static_cast<float>(vx);
-                            const float fy = -static_cast<float>(vy);
-                            const float fz = static_cast<float>(vz);
+                            float fx, fy, fz;
+                            if (has_rot) {
+                                rotate_local_point_f32(obj.parameter, lisa.sine,
+                                                       static_cast<float>(vx), static_cast<float>(vy),
+                                                       static_cast<float>(vz), fx, fy, fz);
+                            } else {
+                                fx = static_cast<float>(vx);
+                                fy = -static_cast<float>(vy);
+                                fz = static_cast<float>(vz);
+                            }
                             xc += vm0 * fx + vm1 * fy + vm2 * fz;
                             yc += vm3 * fx + vm4 * fy + vm5 * fz;
                             zc += vm6 * fx + vm7 * fy + vm8 * fz;
@@ -3511,10 +3615,12 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                                 if (raw_x1 >= 0.0f && raw_x0 <= vp_w && raw_y1 >= 0.0f && raw_y0 <= vp_h) {
                                     float x0, x1, y0, y1, tu0, tu1, tv0, tv1;
                                     bool emit = true;
+                                    bool clipped_uv = false;
                                     if (raw_x0 >= 0.0f && raw_x1 <= vp_w && raw_y0 >= 0.0f && raw_y1 <= vp_h) {
                                         x0 = raw_x0; x1 = raw_x1; y0 = raw_y0; y1 = raw_y1;
                                         tu0 = u0; tu1 = u1; tv0 = v0; tv1 = v1;
                                     } else {
+                                        clipped_uv = true;
                                         x0 = std::clamp(raw_x0, 0.0f, vp_w);
                                         x1 = std::clamp(raw_x1, 0.0f, vp_w);
                                         y0 = std::clamp(raw_y0, 0.0f, vp_h);
@@ -3533,13 +3639,25 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                                         }
                                     }
                                     if (emit) {
-                                        const rd::i32 pid = impl_->get_or_upload_page(lisa.textures, sheet_idx, pl[4], 1u);
+                                        const rd::i32 pid =
+                                            (pl[4] == 0u && sheet_idx < impl_->particle_shd_pid.size() &&
+                                             impl_->particle_shd_pid[sheet_idx] >= 0)
+                                                ? impl_->particle_shd_pid[sheet_idx]
+                                                : impl_->get_or_upload_page(lisa.textures, sheet_idx, pl[4], 1u);
                                         if (pid >= 0) {
                                             const float pz = pica_z_from_inv_w(pp, inv_w, 0.00025f);
-                                            const int16_t su0 = pack_uv_s16(tu0 * (1.0f / 256.0f));
-                                            const int16_t su1 = pack_uv_s16(tu1 * (1.0f / 256.0f));
-                                            const int16_t sv0 = pack_uv_s16(1.0f - tv0 * (1.0f / 256.0f));
-                                            const int16_t sv1 = pack_uv_s16(1.0f - tv1 * (1.0f / 256.0f));
+                                            int16_t su0, su1, sv0, sv1;
+                                            if (!clipped_uv) {
+                                                su0 = pack_uv_fp16_s16(static_cast<rd::i32>(pl[0]));
+                                                su1 = pack_uv_fp16_s16(static_cast<rd::i32>(pl[2]));
+                                                sv0 = pack_uv_fp16_s16(65536 - static_cast<rd::i32>(pl[1]));
+                                                sv1 = pack_uv_fp16_s16(65536 - static_cast<rd::i32>(pl[3]));
+                                            } else {
+                                                su0 = pack_uv_s16(tu0 * (1.0f / 256.0f));
+                                                su1 = pack_uv_s16(tu1 * (1.0f / 256.0f));
+                                                sv0 = pack_uv_s16(1.0f - tv0 * (1.0f / 256.0f));
+                                                sv1 = pack_uv_s16(1.0f - tv1 * (1.0f / 256.0f));
+                                            }
                                             const float gx0 = -(x0 * pp.inv_vp_w * 2.0f - 1.0f) * wv;
                                             const float gx1 = -(x1 * pp.inv_vp_w * 2.0f - 1.0f) * wv;
                                             const float gy0 = (1.0f - y0 * pp.inv_vp_h * 2.0f) * wv;
@@ -3558,6 +3676,92 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                         }
                         continue;
                     }
+                }
+            } else if (is_particle && vcount == 4u && pcount == 4u &&
+                       static_cast<std::size_t>(end - cur) >= 96u) {
+                // Fast path for 4-point ground snow/dirt meshes (Race_UpdateMeshParticleType8):
+                // skips proj_verts resize and generic polygon loop while reusing one 3x3 matrix.
+                rd::u32 ops[4]{}, vidxs[4]{}, colors[4]{};
+                bool all_points = true;
+                for (int f = 0; f < 4; ++f) {
+                    const rd::u8* fp = cur + 48 + f * 12;
+                    rd::u32 hdr = 0;
+                    std::memcpy(&hdr, fp, 4);
+                    std::memcpy(&vidxs[f], fp + 4, 4);
+                    std::memcpy(&colors[f], fp + 8, 4);
+                    ops[f] = hdr & 255u;
+                    if ((ops[f] != 1u && ops[f] != 2u) || vidxs[f] >= 4u) {
+                        all_points = false;
+                        break;
+                    }
+                }
+                if (all_points) {
+                    float m0, m1, m2, m3, m4, m5, m6, m7, m8;
+                    if (has_rot) {
+                        if (!om_ready) {
+                            om = build_object_matrix_f32(basis, obj.parameter, lisa.sine);
+                            om_ready = true;
+                        }
+                        m0 = om[0]; m1 = om[1]; m2 = om[2];
+                        m3 = om[3]; m4 = om[4]; m5 = om[5];
+                        m6 = om[6]; m7 = om[7]; m8 = om[8];
+                    } else {
+                        m0 = vm0; m1 = -vm1; m2 = vm2;
+                        m3 = vm3; m4 = -vm4; m5 = vm5;
+                        m6 = vm6; m7 = -vm7; m8 = vm8;
+                    }
+                    rd::i32 lv[4][3]{};
+                    for (int vi = 0; vi < 4; ++vi) {
+                        const rd::u8* vp = cur + vi * 12;
+                        std::memcpy(&lv[vi][0], vp, 4);
+                        std::memcpy(&lv[vi][1], vp + 4, 4);
+                        std::memcpy(&lv[vi][2], vp + 8, 4);
+                    }
+                    for (int f = 0; f < 4; ++f) {
+                        const rd::u32 op_f = ops[f];
+                        frame_op_mask |= (1u << op_f);
+                        const rd::i32* v = lv[vidxs[f]];
+                        const float fx = static_cast<float>(v[0]);
+                        const float fy = static_cast<float>(v[1]);
+                        const float fz = static_cast<float>(v[2]);
+                        const float xc = bx + m0 * fx + m1 * fy + m2 * fz;
+                        const float yc = by + m3 * fx + m4 * fy + m5 * fz;
+                        const float zc = bz + m6 * fx + m7 * fy + m8 * fz;
+                        const float wv = f_depth_bias + zc;
+                        const float dl = std::max(f_min_depth, f_min_depth + 4.0f * zc);
+                        if (dl > 200.0f && wv > f_near_w) {
+                            const float inv_w = 1.0f / wv;
+                            const float sx = pp.half_vp_w + pp.scale_x * xc * inv_w;
+                            const float sy = pp.half_vp_h + pp.scale_y * yc * inv_w;
+                            if (sx >= 0.5f && sx <= vp_w - 0.5f && sy >= 0.5f && sy <= vp_h - 0.5f) {
+                                const float pz = pica_z_from_inv_w(pp, inv_w, 0.0003f);
+                                const float dx_w = pp.inv_vp_w * wv;
+                                const float dy_w = pp.inv_vp_h * wv;
+                                const float gx_c = -(sx * pp.inv_vp_w * 2.0f - 1.0f) * wv;
+                                const float gy_c = (1.0f - sy * pp.inv_vp_h * 2.0f) * wv;
+                                const float pzw = pz * wv;
+                                const float gx0 = gx_c + 1.25f * dx_w;
+                                const float gx1 = gx_c - 1.25f * dx_w;
+                                const float gy_top = gy_c + 1.1f * dy_w;
+                                const float gy_bot = gy_c - 1.7f * dy_w;
+                                const rd::u8 cidx = static_cast<rd::u8>(colors[f] & 255u);
+                                if (op_f == 1u) {
+                                    const auto c = pal[cidx];
+                                    impl_->solid_opaque_tris.push_back({
+                                        PicaDynVert{gy_top, gx0, pzw, wv, 0, 1024, c.r, c.g, c.b, 255},
+                                        PicaDynVert{gy_top, gx1, pzw, wv, 0, 1024, c.r, c.g, c.b, 255},
+                                        PicaDynVert{gy_bot, gx_c, pzw, wv, 0, 1024, c.r, c.g, c.b, 255}});
+                                } else {
+                                    const auto& e = impl_->shd_blend_u8[cidx];
+                                    impl_->line_blend_tris.push_back({
+                                        PicaDynVert{gy_top, gx0, pzw, wv, 0, 1024, e[0], e[1], e[2], e[3]},
+                                        PicaDynVert{gy_top, gx1, pzw, wv, 0, 1024, e[0], e[1], e[2], e[3]},
+                                        PicaDynVert{gy_bot, gx_c, pzw, wv, 0, 1024, e[0], e[1], e[2], e[3]}});
+                                }
+                            }
+                        }
+                    }
+                    continue;
                 }
             }
 
@@ -3672,30 +3876,56 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                             const float hyx = vm3 * ry_cam;
                             const float hyy = vm4 * ry_cam;
                             const float hyz = vm5 * ry_cam;
-                            const int16_t su0 = pack_uv_s16(u0 * kInv256);
-                            const int16_t su1 = pack_uv_s16(u1 * kInv256);
-                            const int16_t sv0 = pack_uv_s16(1.0f - v0 * kInv256);
-                            const int16_t sv1 = pack_uv_s16(1.0f - v1 * kInv256);
-                            impl_->pending_rain_verts.resize(static_cast<std::size_t>(pcount) * 4u);
-                            for (rd::u32 j = 0; j < pcount; ++j) {
-                                const rd::u8* vp = cur + std::size_t(j) * 12u;
-                                rd::i32 vx = 0, vy = 0, vz = 0;
-                                std::memcpy(&vx, vp, 4);
-                                std::memcpy(&vy, vp + 4, 4);
-                                std::memcpy(&vz, vp + 8, 4);
-                                const float cx = static_cast<float>(vx);
-                                const float cy = -static_cast<float>(vy);
-                                const float cz = static_cast<float>(vz);
-                                PicaStaticVert* out = impl_->pending_rain_verts.data() + static_cast<std::size_t>(j) * 4u;
-                                out[0] = PicaStaticVert{cx - hxx - hyx, cy - hxy - hyy, cz - hxz - hyz, su0, sv0, 255, 255, 255, 255};
-                                out[1] = PicaStaticVert{cx + hxx - hyx, cy + hxy - hyy, cz + hxz - hyz, su1, sv0, 255, 255, 255, 255};
-                                out[2] = PicaStaticVert{cx + hxx + hyx, cy + hxy + hyy, cz + hxz + hyz, su1, sv1, 255, 255, 255, 255};
-                                out[3] = PicaStaticVert{cx - hxx + hyx, cy - hxy + hyy, cz - hxz + hyz, su0, sv1, 255, 255, 255, 255};
+                            rd::i32 vx1 = 0, vz1 = 0;
+                            std::memcpy(&vx1, cur + 12, 4);
+                            std::memcpy(&vz1, cur + 20, 4);
+                            const bool need_snow_restage =
+                                (impl_->rain_staged_type != 2 ||
+                                 impl_->rain_staged_pcount != pcount ||
+                                 impl_->rain_staged_mesh != obj.binding.mesh.data() ||
+                                 vx1 != impl_->snow_staged_v1x ||
+                                 vz1 != impl_->snow_staged_v1z ||
+                                 std::abs(hxx - impl_->rain_staged_hwx) +
+                                     std::abs(hxy - impl_->rain_staged_hwy) +
+                                     std::abs(hxz - impl_->rain_staged_hwz) +
+                                     std::abs(hyx - impl_->snow_staged_hyx) +
+                                     std::abs(hyy - impl_->snow_staged_hyy) +
+                                     std::abs(hyz - impl_->snow_staged_hyz) >
+                                     0.08f);
+                            if (need_snow_restage) {
+                                const int16_t su0 = pack_uv_s16(u0 * kInv256);
+                                const int16_t su1 = pack_uv_s16(u1 * kInv256);
+                                const int16_t sv0 = pack_uv_s16(1.0f - v0 * kInv256);
+                                const int16_t sv1 = pack_uv_s16(1.0f - v1 * kInv256);
+                                impl_->pending_rain_verts.resize(static_cast<std::size_t>(pcount) * 4u);
+                                for (rd::u32 j = 0; j < pcount; ++j) {
+                                    const rd::u8* vp = cur + std::size_t(j) * 12u;
+                                    rd::i32 vx = 0, vy = 0, vz = 0;
+                                    std::memcpy(&vx, vp, 4);
+                                    std::memcpy(&vy, vp + 4, 4);
+                                    std::memcpy(&vz, vp + 8, 4);
+                                    const float cx = static_cast<float>(vx);
+                                    const float cy = -static_cast<float>(vy);
+                                    const float cz = static_cast<float>(vz);
+                                    PicaStaticVert* out = impl_->pending_rain_verts.data() + static_cast<std::size_t>(j) * 4u;
+                                    out[0] = PicaStaticVert{cx - hxx - hyx, cy - hxy - hyy, cz - hxz - hyz, su0, sv0, 255, 255, 255, 255};
+                                    out[1] = PicaStaticVert{cx + hxx - hyx, cy + hxy - hyy, cz + hxz - hyz, su1, sv0, 255, 255, 255, 255};
+                                    out[2] = PicaStaticVert{cx + hxx + hyx, cy + hxy + hyy, cz + hxz + hyz, su1, sv1, 255, 255, 255, 255};
+                                    out[3] = PicaStaticVert{cx - hxx + hyx, cy - hxy + hyy, cz - hxz + hyz, su0, sv1, 255, 255, 255, 255};
+                                }
+                                impl_->rain_staged_type = 2;
+                                impl_->rain_staged_pcount = pcount;
+                                impl_->rain_staged_mesh = obj.binding.mesh.data();
+                                impl_->rain_staged_hwx = hxx;
+                                impl_->rain_staged_hwy = hxy;
+                                impl_->rain_staged_hwz = hxz;
+                                impl_->snow_staged_hyx = hyx;
+                                impl_->snow_staged_hyy = hyy;
+                                impl_->snow_staged_hyz = hyz;
+                                impl_->snow_staged_v1x = vx1;
+                                impl_->snow_staged_v1z = vz1;
+                                impl_->rain_upload_pending = true;
                             }
-                            impl_->rain_staged_type = 2;
-                            impl_->rain_staged_pcount = pcount;
-                            impl_->rain_staged_mesh = obj.binding.mesh.data();
-                            impl_->rain_upload_pending = true;
                             snow_staged_this_frame = true;
                         }
                         const rd::u16 mvp_idx = static_cast<rd::u16>(impl_->frame_mvps.size());
@@ -3869,6 +4099,10 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                     }
                 }
             } else {
+                if (!om_ready) {
+                    om = build_object_matrix_f32(basis, obj.parameter, lisa.sine);
+                    om_ready = true;
+                }
                 const float om0 = om[0], om1 = om[1], om2 = om[2];
                 const float om3 = om[3], om4 = om[4], om5 = om[5];
                 const float om6 = om[6], om7 = om[7], om8 = om[8];

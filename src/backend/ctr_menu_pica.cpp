@@ -21,6 +21,11 @@
 #include <span>
 #include <vector>
 
+extern "C" {
+// Offset 0 of citro3d's C3D_Context is gxCmdQueue_s (verified from libcitro3d renderqueue.o).
+extern gxCmdQueue_s __C3D_Context;
+}
+
 namespace rd::ctr {
 namespace {
 
@@ -291,6 +296,9 @@ bool upload_tex_2d(C3D_Tex& tex, uint16_t tw, uint16_t th, GPU_TEXCOLOR fmt,
         C3D_TexSetFilter(&tex, filter, filter);
         GSPGPU_FlushDataCache(const_cast<void*>(morton_src), static_cast<::u32>(bytes));
         C3D_TexLoadImage(&tex, morton_src, GPU_TEXFACE_2D, 0);
+        // C3D_SyncTextureCopy ends with gspWaitForEvent(PPF, false), which returns immediately
+        // if PPF was already latched; wait on the GX queue before the caller overwrites staging.
+        gxCmdQueueWait(&__C3D_Context, -1);
         out_in_vram = true;
         return true;
     }
@@ -559,7 +567,8 @@ struct CtrMenuRendererPica::Impl {
     int vbo_idx = 0;
 
     C3D_Tex panel_tex{};
-    C3D_Tex overlay_tex{};
+    C3D_Tex overlay_tex[2]{};
+    int overlay_draw_idx = 0;
     uint32_t last_panel_hash = 0;
     bool panel_hash_valid = false;
     int last_panel_page = -2;
@@ -567,11 +576,10 @@ struct CtrMenuRendererPica::Impl {
     uint32_t last_overlay_hash = 0;
     bool overlay_hash_valid = false;
     bool panel_upload_pending = false;
-    bool overlay_upload_pending = false;
     std::vector<rd::u8> prev_panel_pixels;
     bool prev_panel_valid = false;
-    std::vector<rd::u8> prev_overlay_pixels;
-    bool prev_overlay_valid = false;
+    std::vector<rd::u8> prev_overlay_pixels[2];
+    bool prev_overlay_valid[2] = {false, false};
 
     std::deque<CachedPage> pages;
     C3D_Tex* bd_page_lut[64][3]{};
@@ -623,7 +631,7 @@ struct CtrMenuRendererPica::Impl {
 
     void release_resources_internal() {
         const bool had = resources_ready || dyn_vbo[0] || dyn_vbo[1] ||
-                         panel_tex.data || overlay_tex.data || !pages.empty();
+                         panel_tex.data || overlay_tex[0].data || overlay_tex[1].data || !pages.empty();
         if (had) {
             C3D_TexBind(0, nullptr);
             wait_gpu_idle();
@@ -635,9 +643,11 @@ struct CtrMenuRendererPica::Impl {
                 C3D_TexDelete(&panel_tex);
                 panel_tex = {};
             }
-            if (overlay_tex.data) {
-                C3D_TexDelete(&overlay_tex);
-                overlay_tex = {};
+            for (int i = 0; i < 2; ++i) {
+                if (overlay_tex[i].data) {
+                    C3D_TexDelete(&overlay_tex[i]);
+                    overlay_tex[i] = {};
+                }
             }
             for (int i = 0; i < 2; ++i) {
                 if (dyn_vbo[i]) {
@@ -662,14 +672,16 @@ struct CtrMenuRendererPica::Impl {
         last_panel_rect = {0, 0, 0, 0};
         last_overlay_hash = 0;
         overlay_hash_valid = false;
+        overlay_draw_idx = 0;
         panel_upload_pending = false;
-        overlay_upload_pending = false;
         prev_panel_pixels.clear();
         prev_panel_pixels.shrink_to_fit();
         prev_panel_valid = false;
-        prev_overlay_pixels.clear();
-        prev_overlay_pixels.shrink_to_fit();
-        prev_overlay_valid = false;
+        for (int i = 0; i < 2; ++i) {
+            prev_overlay_pixels[i].clear();
+            prev_overlay_pixels[i].shrink_to_fit();
+            prev_overlay_valid[i] = false;
+        }
         tables_valid = false;
         car_trans_valid = false;
         resources_ready = false;
@@ -696,7 +708,9 @@ struct CtrMenuRendererPica::Impl {
             if (p.tex.data) C3D_TexSetFilter(&p.tex, f, f);
         }
         if (panel_tex.data) C3D_TexSetFilter(&panel_tex, f, f);
-        if (overlay_tex.data) C3D_TexSetFilter(&overlay_tex, f, f);
+        for (int i = 0; i < 2; ++i) {
+            if (overlay_tex[i].data) C3D_TexSetFilter(&overlay_tex[i], f, f);
+        }
     }
 
     void ensure_tables(const rd::EngineContext& ctx) {
@@ -758,7 +772,8 @@ struct CtrMenuRendererPica::Impl {
         panel_hash_valid = false;
         overlay_hash_valid = false;
         prev_panel_valid = false;
-        prev_overlay_valid = false;
+        prev_overlay_valid[0] = false;
+        prev_overlay_valid[1] = false;
         cached_bd_valid = false;
         baked_cars.clear();
     }
@@ -996,7 +1011,8 @@ bool CtrMenuRendererPica::ensure_ready(const rd::EngineContext& ctx, bool linear
 
     const GPU_TEXTURE_FILTER_PARAM f = linear_filter ? GPU_LINEAR : GPU_NEAREST;
     if (!C3D_TexInit(&impl_->panel_tex, 512, 256, GPU_RGBA4) ||
-        !C3D_TexInit(&impl_->overlay_tex, 512, 256, GPU_RGBA8)) {
+        !C3D_TexInit(&impl_->overlay_tex[0], 512, 256, GPU_RGBA8) ||
+        !C3D_TexInit(&impl_->overlay_tex[1], 512, 256, GPU_RGBA8)) {
         impl_->release_resources_internal();
         return false;
     }
@@ -1005,15 +1021,18 @@ bool CtrMenuRendererPica::ensure_ready(const rd::EngineContext& ctx, bool linear
     std::fill_n(static_cast<uint16_t*>(impl_->panel_tex.data), 512u * 256u, uint16_t{0x000Fu});
     GSPGPU_FlushDataCache(impl_->panel_tex.data, 512u * 256u * sizeof(uint16_t));
 
-    C3D_TexSetWrap(&impl_->overlay_tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
-    C3D_TexSetFilter(&impl_->overlay_tex, f, f);
-    std::fill_n(static_cast<uint32_t*>(impl_->overlay_tex.data), 512u * 256u, uint32_t{0x000000FFu});
-    GSPGPU_FlushDataCache(impl_->overlay_tex.data, 512u * 256u * sizeof(uint32_t));
+    for (int i = 0; i < 2; ++i) {
+        C3D_TexSetWrap(&impl_->overlay_tex[i], GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+        C3D_TexSetFilter(&impl_->overlay_tex[i], f, f);
+        std::fill_n(static_cast<uint32_t*>(impl_->overlay_tex[i].data), 512u * 256u, uint32_t{0x000000FFu});
+        GSPGPU_FlushDataCache(impl_->overlay_tex[i].data, 512u * 256u * sizeof(uint32_t));
+        impl_->prev_overlay_pixels[i].assign(320u * 200u, 0u);
+        impl_->prev_overlay_valid[i] = false;
+    }
+    impl_->overlay_draw_idx = 0;
 
     impl_->prev_panel_pixels.assign(320u * 200u, 0u);
     impl_->prev_panel_valid = false;
-    impl_->prev_overlay_pixels.assign(320u * 200u, 0u);
-    impl_->prev_overlay_valid = false;
 
     // Pre-upload backdrop & car model textures into VRAM (with FCRAM fallback).
     void* staging = linearAlloc(kStagingBytes);
@@ -1253,29 +1272,40 @@ bool CtrMenuRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
     }
 
     // Pass 2: primary_surface.pixels overlay (logo, flags, previews, selection, corners, notices).
+    // Double-buffered so dirty-tile Morton swizzling runs inside prepare_frame() overlapping Frame N-1.
     if (ctx.primary_surface.pixels.size() >= 320u * 200u) {
         const uint32_t oh = fnv1a_hash_u32(ctx.primary_surface.pixels.data(), 320u * 200u);
         if (!impl_->overlay_hash_valid || oh != impl_->last_overlay_hash) {
+            const int dst_idx = impl_->overlay_draw_idx ^ 1;
+            if (impl_->overlay_tex[dst_idx].data &&
+                impl_->prev_overlay_pixels[dst_idx].size() == 320u * 200u) {
+                morton_swizzle_320x200_dirty(ctx.primary_surface.pixels.data(),
+                                             impl_->prev_overlay_pixels[dst_idx].data(),
+                                             impl_->prev_overlay_valid[dst_idx],
+                                             impl_->menu_shade_lut_rgba8.data(),
+                                             static_cast<uint32_t*>(impl_->overlay_tex[dst_idx].data));
+                impl_->overlay_draw_idx = dst_idx;
+            }
             impl_->overlay_hash_valid = true;
             impl_->last_overlay_hash = oh;
-            impl_->overlay_upload_pending = true;
         }
+        C3D_Tex* cur_ov_tex = &impl_->overlay_tex[impl_->overlay_draw_idx];
         if (!wide_aspect) {
-            impl_->emit_quad(vbo_dst, vert_count, 2, MenuDrawState::tex_blend_2d, &impl_->overlay_tex,
+            impl_->emit_quad(vbo_dst, vert_count, 2, MenuDrawState::tex_blend_2d, cur_ov_tex,
                              0.0f, 0.0f, kMenuLogicalW, kMenuLogicalH,
                              0.0f, 0.0f, 320.0f / 512.0f, 200.0f / 256.0f,
                              255, 255, 255, 255);
         } else {
             // Centered 4:3 UI excluding the 4 20x20 corner squares so they never float at x=40/360.
-            impl_->emit_quad(vbo_dst, vert_count, 2, MenuDrawState::tex_blend_2d, &impl_->overlay_tex,
+            impl_->emit_quad(vbo_dst, vert_count, 2, MenuDrawState::tex_blend_2d, cur_ov_tex,
                              20.0f, 0.0f, 300.0f, 20.0f,
                              20.0f / 512.0f, 0.0f, 300.0f / 512.0f, 20.0f / 256.0f,
                              255, 255, 255, 255, ui_x_scale, 1.0f);
-            impl_->emit_quad(vbo_dst, vert_count, 2, MenuDrawState::tex_blend_2d, &impl_->overlay_tex,
+            impl_->emit_quad(vbo_dst, vert_count, 2, MenuDrawState::tex_blend_2d, cur_ov_tex,
                              0.0f, 20.0f, 320.0f, 180.0f,
                              0.0f, 20.0f / 256.0f, 320.0f / 512.0f, 180.0f / 256.0f,
                              255, 255, 255, 255, ui_x_scale, 1.0f);
-            impl_->emit_quad(vbo_dst, vert_count, 2, MenuDrawState::tex_blend_2d, &impl_->overlay_tex,
+            impl_->emit_quad(vbo_dst, vert_count, 2, MenuDrawState::tex_blend_2d, cur_ov_tex,
                              20.0f, 180.0f, 300.0f, 200.0f,
                              20.0f / 512.0f, 180.0f / 256.0f, 300.0f / 512.0f, 200.0f / 256.0f,
                              255, 255, 255, 255, ui_x_scale, 1.0f);
@@ -1283,19 +1313,19 @@ bool CtrMenuRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
             // Re-anchor the 4 20x20 corners flush to the outer 400x240 edges at uniform 1.2x (24x24 px).
             constexpr float kCnrW = (24.0f / 400.0f) * 2.0f; // 0.12
             constexpr float kCnrH = (24.0f / 240.0f) * 2.0f; // 0.20
-            impl_->emit_ndc_quad(vbo_dst, vert_count, 2, MenuDrawState::tex_blend_2d, &impl_->overlay_tex,
+            impl_->emit_ndc_quad(vbo_dst, vert_count, 2, MenuDrawState::tex_blend_2d, cur_ov_tex,
                                  -1.0f, 1.0f, -1.0f + kCnrW, 1.0f - kCnrH,
                                  0.0f, 0.0f, 20.0f / 512.0f, 20.0f / 256.0f,
                                  255, 255, 255, 255);
-            impl_->emit_ndc_quad(vbo_dst, vert_count, 2, MenuDrawState::tex_blend_2d, &impl_->overlay_tex,
+            impl_->emit_ndc_quad(vbo_dst, vert_count, 2, MenuDrawState::tex_blend_2d, cur_ov_tex,
                                  1.0f - kCnrW, 1.0f, 1.0f, 1.0f - kCnrH,
                                  300.0f / 512.0f, 0.0f, 320.0f / 512.0f, 20.0f / 256.0f,
                                  255, 255, 255, 255);
-            impl_->emit_ndc_quad(vbo_dst, vert_count, 2, MenuDrawState::tex_blend_2d, &impl_->overlay_tex,
+            impl_->emit_ndc_quad(vbo_dst, vert_count, 2, MenuDrawState::tex_blend_2d, cur_ov_tex,
                                  -1.0f, -1.0f + kCnrH, -1.0f + kCnrW, -1.0f,
                                  0.0f, 180.0f / 256.0f, 20.0f / 512.0f, 200.0f / 256.0f,
                                  255, 255, 255, 255);
-            impl_->emit_ndc_quad(vbo_dst, vert_count, 2, MenuDrawState::tex_blend_2d, &impl_->overlay_tex,
+            impl_->emit_ndc_quad(vbo_dst, vert_count, 2, MenuDrawState::tex_blend_2d, cur_ov_tex,
                                  1.0f - kCnrW, -1.0f + kCnrH, 1.0f, -1.0f,
                                  300.0f / 512.0f, 180.0f / 256.0f, 320.0f / 512.0f, 200.0f / 256.0f,
                                  255, 255, 255, 255);
@@ -1516,26 +1546,16 @@ void CtrMenuRendererPica::commit_gpu_uploads(const rd::EngineContext& ctx, bool 
     impl_->update_filter_all(linear_filter);
     const bool need_panel = impl_->panel_upload_pending && impl_->panel_tex.data &&
                             ctx.menu_graphics.panel_layer.size() >= 320u * 200u;
-    const bool need_overlay = impl_->overlay_upload_pending && impl_->overlay_tex.data &&
-                              ctx.primary_surface.pixels.size() >= 320u * 200u;
-    if (!need_panel && !need_overlay) return;
+    if (!need_panel) return;
 
     const ::u64 t0 = svcGetSystemTick();
-    if (need_panel && impl_->prev_panel_pixels.size() == 320u * 200u) {
+    if (impl_->prev_panel_pixels.size() == 320u * 200u) {
         morton_swizzle_320x200_dirty(ctx.menu_graphics.panel_layer.data(),
                                      impl_->prev_panel_pixels.data(),
                                      impl_->prev_panel_valid,
                                      impl_->panel_lut_rgba4.data(),
                                      static_cast<uint16_t*>(impl_->panel_tex.data));
         impl_->panel_upload_pending = false;
-    }
-    if (need_overlay && impl_->prev_overlay_pixels.size() == 320u * 200u) {
-        morton_swizzle_320x200_dirty(ctx.primary_surface.pixels.data(),
-                                     impl_->prev_overlay_pixels.data(),
-                                     impl_->prev_overlay_valid,
-                                     impl_->menu_shade_lut_rgba8.data(),
-                                     static_cast<uint32_t*>(impl_->overlay_tex.data));
-        impl_->overlay_upload_pending = false;
     }
     impl_->stats.cpu_build_ms +=
         static_cast<double>(svcGetSystemTick() - t0) * 1000.0 / static_cast<double>(SYSCLOCK_ARM11);

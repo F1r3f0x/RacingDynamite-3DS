@@ -122,6 +122,17 @@ rd::u32 CtrAudio::dropped_frames() const noexcept {
     return available() ? static_cast<rd::u32>(ndspGetDroppedFrames()) : 0u;
 }
 
+std::size_t CtrAudio::queued_blocks() const noexcept {
+    if (!available()) return 0u;
+    std::size_t queued = 0u;
+    for (const auto& wb : impl_->wave_bufs) {
+        if (wb.status == NDSP_WBUF_QUEUED || wb.status == NDSP_WBUF_PLAYING) {
+            ++queued;
+        }
+    }
+    return queued;
+}
+
 void CtrAudio::reset_clock() noexcept {
     // engine.mix_audio() drives rd_core's mixer clock directly.
 }
@@ -131,19 +142,21 @@ void CtrAudio::advance_clock(rd::Engine&) {
 }
 
 void CtrAudio::fill_audio(rd::Engine& engine) {
-    if (!available()) return;
+    fill_audio_budgeted(engine, kTargetQueuedBufs, kRingBufCount);
+}
 
-    std::size_t queued = 0;
-    for (const auto& wb : impl_->wave_bufs) {
-        if (wb.status == NDSP_WBUF_QUEUED || wb.status == NDSP_WBUF_PLAYING) {
-            ++queued;
-        }
-    }
+void CtrAudio::fill_audio_budgeted(rd::Engine& engine, std::size_t target_bufs,
+                                   std::size_t max_blocks) {
+    if (!available() || max_blocks == 0u) return;
+
+    const std::size_t cap = std::min(target_bufs, kRingBufCount);
+    std::size_t queued = queued_blocks();
+    std::size_t mixed = 0u;
 
     const std::size_t samples_per_buf = static_cast<std::size_t>(impl_->frames_per_buf) * 2u;
     const std::size_t byte_size = samples_per_buf * sizeof(rd::i16);
 
-    while (queued < kTargetQueuedBufs) {
+    while (queued < cap && mixed < max_blocks) {
         auto& buf = impl_->wave_bufs[impl_->next_buf];
         if (buf.status != NDSP_WBUF_FREE && buf.status != NDSP_WBUF_DONE) {
             break;
@@ -163,6 +176,7 @@ void CtrAudio::fill_audio(rd::Engine& engine) {
         impl_->mixed_frames += impl_->frames_per_buf;
         impl_->next_buf = (impl_->next_buf + 1u) % kRingBufCount;
         ++queued;
+        ++mixed;
     }
 }
 

@@ -24,10 +24,12 @@ class CtrAudio final : public rd::hal::IAudioOutput {
     rd::u32 sample_rate() const noexcept override;
     rd::u64 mixed_frames() const noexcept;
     rd::u32 dropped_frames() const noexcept;
+    std::size_t queued_blocks() const noexcept;
 
     void advance_clock(rd::Engine& engine);
     void reset_clock() noexcept;
     void fill_audio(rd::Engine& engine) override;
+    void fill_audio_budgeted(rd::Engine& engine, std::size_t target_bufs, std::size_t max_blocks);
     void submit_pcm_s16(std::span<const rd::i16> interleaved_stereo) override;
     void discard_queued_audio() override;
 

@@ -316,6 +316,7 @@ int main(int, char**) {
     double last_gpu_conv_ms = 0.0;
     double last_gpu_sync_ms = 0.0;
     double last_aud_ms = 0.0;
+    rd::u64 last_ui_push_ms = 0;
     rd::u32 last_draw_cmds = 0;
     bool was_pica_race = false;
     bool was_race_overlay = false;
@@ -529,6 +530,7 @@ int main(int, char**) {
                 telem.turbo_charge = r0.turbo_charge;
             }
             bottom_ui.update_telemetry(telem, ui_now_ms);
+            last_ui_push_ms = ui_now_ms;
         };
         double tick_ms = 0.0;
         double sim_ms = 0.0;
@@ -681,11 +683,22 @@ int main(int, char**) {
                     },
                     show_race_overlay, redraw_bottom, !video.is_wide(),
                     [&] {
-                        const rd::u64 aud_t0 = real_clock.monotonic_ns();
-                        audio.fill_audio(engine);
-                        aud_ms = static_cast<double>(real_clock.monotonic_ns() - aud_t0) / 1'000'000.0;
+                        // Budgeted audio mix: top up to 4 blocks (~92.8 ms cushion, max 2/frame) on
+                        // free S=0 ms frames; on Sim frames mix at most 1 emergency block if < 2 queued.
+                        if (steps == 0 || paused_now) {
+                            const rd::u64 aud_t0 = real_clock.monotonic_ns();
+                            audio.fill_audio_budgeted(engine, 4u, 2u);
+                            aud_ms = static_cast<double>(real_clock.monotonic_ns() - aud_t0) / 1'000'000.0;
+                        } else if (audio.queued_blocks() < 2u) {
+                            const rd::u64 aud_t0 = real_clock.monotonic_ns();
+                            audio.fill_audio_budgeted(engine, 2u, 1u);
+                            aud_ms = static_cast<double>(real_clock.monotonic_ns() - aud_t0) / 1'000'000.0;
+                        }
                         audio_filled = true;
-                        run_bottom_ui_update(real_clock.real_ms());
+                        const rd::u64 ui_now_ms = real_clock.real_ms();
+                        if (steps == 0 || paused_now || (ui_now_ms - last_ui_push_ms) >= 1000u) {
+                            run_bottom_ui_update(ui_now_ms);
+                        }
                         bottom_ui_updated = true;
                     });
                 was_race_overlay = show_race_overlay;
