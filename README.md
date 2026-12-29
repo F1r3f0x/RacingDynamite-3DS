@@ -17,6 +17,33 @@ Original retail game assets are required and are not included in this repository
 
 See [docs/roadmap.md](docs/roadmap.md) for current phase status and exit criteria, and [docs/architecture.md](docs/architecture.md) for the full design, HAL mapping, and dual-screen plan.
 
+## Screenshots
+
+Tap **CAR** for live telemetry or **HUD** to move the race gauges to the touch screen. Turn signs stay on the top screen in both layouts.
+
+| Snake Island · Live telemetry | Yodel Peaks · Touch screen HUD |
+| :---: | :---: |
+| ![Cars splashing through a flooded stretch of Snake Island](docs/screenshots/snake-island.png)<br>![Touch screen showing speed, gear, RPM, lap time and turbo charge](docs/screenshots/snake-island-telemetry.png) | ![A police car chasing a yellow car past a chalet on Yodel Peaks](docs/screenshots/yodel-peaks.png)<br>![Touch screen with the race timers, position, speedometer and turbo gauge](docs/screenshots/yodel-peaks-hud.png) |
+
+<details>
+<summary>Car selection and five more tracks</summary>
+
+| Car selection | Moosejaw Falls |
+| :---: | :---: |
+| ![The red Coop and its performance ratings](docs/screenshots/car-selection.png) | ![Two cars lined up under the starting lights between golden fields](docs/screenshots/moosejaw-falls.png) |
+
+| Gold Rush | Lost Ruins |
+| :---: | :---: |
+| ![Cars kicking up dust and leaving skid marks on a desert bend](docs/screenshots/gold-rush.png) | ![A school bus chasing two rivals along a winding jungle road](docs/screenshots/lost-ruins.png) |
+
+| Cape Thor | Tokyo Bullet |
+| :---: | :---: |
+| ![Racers crossing a green field between stone walls](docs/screenshots/cape-thor.png) | ![Four vehicles racing past illuminated signs on a city street at night](docs/screenshots/tokyo-bullet.png) |
+
+</details>
+
+Captured in Azahar at native 3DS resolution (400×240 top screen, 320×240 touch screen).
+
 ## Building on Linux
 
 ### Prerequisites
