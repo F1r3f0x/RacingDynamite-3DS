@@ -81,10 +81,10 @@ const char* gear_label(rd::i32 gear) noexcept {
 }
 
 // Vector icons drawn with citro2d primitives inside each 44x52 rail button.
-void draw_icon_swap_ui(float cx, float cy, ::u32 col) {
+void draw_icon_swap_ui(float cx, float cy, ::u32 col, ::u32 bg) {
     // Top screen mini frame.
     C2D_DrawRectSolid(cx - 11.0f, cy - 12.0f, 0.3f, 22.0f, 9.0f, col);
-    C2D_DrawRectSolid(cx - 9.0f, cy - 10.0f, 0.35f, 18.0f, 5.0f, C2D_Color32(18, 26, 40, 255));
+    C2D_DrawRectSolid(cx - 9.0f, cy - 10.0f, 0.35f, 18.0f, 5.0f, bg);
     // Bottom screen mini frame (filled accent).
     C2D_DrawRectSolid(cx - 9.0f, cy + 3.0f, 0.3f, 18.0f, 9.0f, col);
     // Up/down swap triangles between screens.
@@ -94,12 +94,12 @@ void draw_icon_swap_ui(float cx, float cy, ::u32 col) {
                      0.4f);
 }
 
-void draw_icon_telemetry(float cx, float cy, ::u32 col) {
+void draw_icon_telemetry(float cx, float cy, ::u32 col, ::u32 bg) {
     // Outer dial ring (half-gauge look).
     C2D_DrawCircleSolid(cx, cy + 2.0f, 0.3f, 11.0f, col);
-    C2D_DrawCircleSolid(cx, cy + 2.0f, 0.35f, 8.5f, C2D_Color32(18, 26, 40, 255));
+    C2D_DrawCircleSolid(cx, cy + 2.0f, 0.35f, 8.5f, bg);
     // Cut bottom chord to make a gauge arc.
-    C2D_DrawRectSolid(cx - 12.0f, cy + 6.0f, 0.38f, 24.0f, 8.0f, C2D_Color32(18, 26, 40, 255));
+    C2D_DrawRectSolid(cx - 12.0f, cy + 6.0f, 0.38f, 24.0f, 8.0f, bg);
     // Needle pointing to ~2 o'clock.
     C2D_DrawLine(cx, cy + 2.0f, col, cx + 7.0f, cy - 5.0f, col, 2.0f, 0.45f);
     C2D_DrawCircleSolid(cx, cy + 2.0f, 0.48f, 2.4f, col);
@@ -115,10 +115,10 @@ void draw_icon_debug(float cx, float cy, ::u32 col) {
     }
 }
 
-void draw_icon_credits(float cx, float cy, ::u32 col) {
+void draw_icon_credits(float cx, float cy, ::u32 col, ::u32 bg) {
     // Info circle with "i" inside.
     C2D_DrawCircleSolid(cx, cy, 0.3f, 10.5f, col);
-    C2D_DrawCircleSolid(cx, cy, 0.35f, 8.5f, C2D_Color32(18, 26, 40, 255));
+    C2D_DrawCircleSolid(cx, cy, 0.35f, 8.5f, bg);
     C2D_DrawRectSolid(cx - 1.5f, cy - 5.5f, 0.4f, 3.0f, 2.5f, col);
     C2D_DrawRectSolid(cx - 1.5f, cy - 1.5f, 0.4f, 3.0f, 7.0f, col);
 }
@@ -876,16 +876,16 @@ void CtrBottomUi::draw(bool patch_debug) const {
         const float icy = r.y + 20.0f;
         switch (i) {
             case 0:
-                draw_icon_swap_ui(icx, icy, fg);
+                draw_icon_swap_ui(icx, icy, fg, bg);
                 break;
             case 1:
-                draw_icon_telemetry(icx, icy, fg);
+                draw_icon_telemetry(icx, icy, fg, bg);
                 break;
             case 2:
                 draw_icon_debug(icx, icy, fg);
                 break;
             case 3:
-                draw_icon_credits(icx, icy, fg);
+                draw_icon_credits(icx, icy, fg, bg);
                 break;
             default:
                 break;
