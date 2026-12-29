@@ -36,6 +36,52 @@ bool check(std::size_t length, unsigned width, unsigned height, unsigned pitch,
     return true;
 }
 
+bool check_hud_tiles() {
+    constexpr unsigned width = 16, height = 16, pitch = 19, tw = 32, th = 32;
+    std::array<std::uint8_t, pitch * height> src{};
+    for (unsigned y = 0; y < height; ++y) src[y * pitch + width] = 1; // Ignore row padding.
+    std::array<std::uint32_t, 256> lut{0x000000ffu, 0x11223300u, 0xabcdef80u};
+    std::array<std::uint32_t, tw * th> dst{}, expected{};
+    dst.fill(lut[0]);
+    std::array<std::uint8_t, 4> occupied{};
+    const auto update = [&](const char* step, std::array<std::uint8_t, 4> flags) {
+        rd::ctr::morton_swizzle_hud(src, width, height, pitch, lut.data(), dst.data(), tw, th,
+                                    occupied);
+        rd::ctr::morton_swizzle_rect(src, width, height, pitch, lut.data(), expected.data(), tw, th);
+        if (dst == expected && occupied == flags) return true;
+        std::fprintf(stderr, "HUD tile mismatch during %s\n", step);
+        return false;
+    };
+    src[7 * pitch + 7] = 1;
+    src[8 * pitch + 8] = 2;
+    if (!update("first reveal", {1, 0, 0, 1})) return false;
+    if (!update("repeat", {1, 0, 0, 1})) return false;
+    lut[2] = 0x77889940u;
+    if (!update("palette change", {1, 0, 0, 1})) return false;
+    src[7 * pitch + 7] = 0;
+    src[15 * pitch] = 1;
+    if (!update("row movement", {0, 0, 1, 1})) return false;
+    src.fill(0);
+    if (!update("clear", {0, 0, 0, 0})) return false;
+
+    // A marker makes redundant writes to an already empty tile observable.
+    dst[0] = 0x12345678u;
+    rd::ctr::morton_swizzle_hud(src, width, height, pitch, lut.data(), dst.data(), tw, th, occupied);
+    if (dst[0] != 0x12345678u) {
+        std::fprintf(stderr, "HUD rewrote a known empty tile\n");
+        return false;
+    }
+    src[8 * pitch + 10] = 2;
+    rd::ctr::morton_swizzle_hud(src, 11, 9, pitch, lut.data(), dst.data(), tw, th, occupied);
+    rd::ctr::morton_swizzle_rect(src, 11, 9, pitch, lut.data(), expected.data(), tw, th);
+    if (dst != expected) {
+        std::fprintf(stderr, "HUD partial tile mismatch\n");
+        return false;
+    }
+    src.fill(0);
+    return update("clear after partial tiles", {0, 0, 0, 0});
+}
+
 } // namespace
 
 int main() {
@@ -44,5 +90,6 @@ int main() {
     }
     // HUD sub-rectangle with a wider pitch and no trailing padding after its last row.
     if (!check<std::uint32_t>(8 * 19 + 11, 11, 9, 19, 16, 16)) return 1;
+    if (!check_hud_tiles()) return 1;
     return 0;
 }

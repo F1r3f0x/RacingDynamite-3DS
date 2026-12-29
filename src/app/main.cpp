@@ -1,9 +1,11 @@
 #include "app/autotest.hpp"
 #include "app/race_pacing.hpp"
+#include "app/results_board.hpp"
 #include "backend/ctr_audio.hpp"
 #include "backend/ctr_backend.hpp"
 #include "backend/ctr_bottom_ui.hpp"
 #include "backend/ctr_cd_audio.hpp"
+#include "backend/ctr_gpu_wait.hpp"
 #include "backend/ctr_log.hpp"
 #include "backend/ctr_menu_pica.hpp"
 #include "backend/ctr_profile.hpp"
@@ -149,6 +151,53 @@ const char* describe_state(const rd::EngineContext& ctx) noexcept {
     return "Menu";
 }
 
+struct BoardTiming {
+    unsigned count = 0;
+    rd::u64 ns = 0;
+    void record(rd::u64 elapsed) {
+        ++count;
+        ns += elapsed;
+    }
+    unsigned avg_us() const { return count ? unsigned(ns / count / 1000) : 0; }
+};
+
+unsigned us(rd::u64 ticks) {
+    return static_cast<unsigned>((ticks * 1'000'000 + SYSCLOCK_ARM11 / 2) / SYSCLOCK_ARM11);
+}
+
+// The longest interval in a two-second window can belong to the chase camera
+// or a later reveal. Keep the first Results submission separately until logging.
+struct ResultsEntry {
+    double frame_ms = 0, sim_ms = 0, hud_ms = 0, build_ms = 0, overlay_ms = 0;
+    rd::ctr::GpuWait wait{};
+    rd::ctr::HudUpload upload{};
+};
+
+void log_gpu_waits(const rd::ctr::GpuWaitWindow& w, bool autotest) {
+    if (!w.count) return;
+    // On hardware keep the two-second heartbeat off the SD card, even with Debug open.
+    const auto write = autotest ? rd::ctr::log_printf : rd::ctr::log_net_printf;
+    const auto& p = w.peak;
+    const auto& prev = w.previous;
+    const char* cause = p.guard == rd::ctr::TearGuard::busy ? "busy" :
+                        p.guard == rd::ctr::TearGuard::late ? "late" : "none";
+    write("WAIT",
+          "%s tab=%s n=%u past=%u busy=%u late=%u vb_us=%u gx_us=%u guard_us=%u max_gd=%.1f "
+          "| full=%u patch=%u copy=%u dbg19=%u dbg25=%u after_dbg=%u "
+          "| peak=%.1fms lap=%d reason=%s peak_past=%d peak_vb_us=%u peak_gx_us=%u "
+          "peak_guard_us=%u submit_us=%u dbg=%s sim=%.1f build=%.1f "
+          "| prev_gd=%.1f prev_dbg=%s stereo=%d t=%u b=%u c=%u db=%u lb=%u",
+          w.state, w.tab, unsigned(w.count), unsigned(w.past_vblank), unsigned(w.busy_guards),
+          unsigned(w.late_guards), us(w.vblank_ticks), us(w.queue_ticks), us(w.guard_ticks),
+          double(w.max_draw_ms), unsigned(w.debug_full), unsigned(w.debug_patches), unsigned(w.debug_copies),
+          unsigned(w.debug_over19), unsigned(w.debug_over25), unsigned(w.guards_after_debug),
+          w.peak_ms, int(w.lap), cause, int(p.past_vblank), us(p.vblank_ticks), us(p.queue_ticks),
+          us(p.guard_ticks), us(p.submit_ticks), pass_name(w.debug), w.sim_ms, w.build_ms,
+          double(p.draw_ms), pass_name(prev.debug), int(prev.stereo), unsigned(prev.triangles),
+          unsigned(prev.batches), unsigned(prev.candidates), unsigned(prev.dynamic_blend),
+          unsigned(prev.line_blend));
+}
+
 } // namespace
 
 int main(int, char**) {
@@ -221,7 +270,7 @@ int main(int, char**) {
     rd::ctr::CtrBottomUi bottom_ui;
     const bool bottom_ok = bottom_ui.init();
     if (bottom_ok) {
-        video.set_bottom_drawer([&] { bottom_ui.draw(); });
+        video.set_bottom_drawer([&](bool patch) { bottom_ui.draw(patch); });
     }
     rd::ctr::log_printf("INIT", "bottom_ui=%d", bottom_ok ? 1 : 0);
 
@@ -363,13 +412,17 @@ int main(int, char**) {
 
     rd::u64 render_start_ns = 0;
     rd::u64 viewport_done_ns = 0;
+    rd::ctr::ResultsBoardCache board;
+    BoardTiming rebuild, reveal, reuse;
     engine.on_entry = [&](std::string_view name, rd::u32) {
         if (name == "Race_RenderViewportFrame") {
             render_start_ns = real_clock.monotonic_ns();
         }
     };
-    engine.on_viewport = [&](std::size_t) {
+    engine.on_viewport = [&](std::size_t view) {
         viewport_done_ns = real_clock.monotonic_ns();
+        if (ctx->world.results.page && ctx->services.skip_software_race_render)
+            board.on_viewport(*ctx, view);
     };
 
     rd::u64 prev_loop_ns = real_clock.monotonic_ns();
@@ -380,6 +433,9 @@ int main(int, char**) {
     rd::u32 ft_over19 = 0;
     rd::u32 ft_over25 = 0;
     rd::u32 ft_count = 0;
+    rd::ctr::GpuWaitWindow waits{};
+    ResultsEntry entry{};
+    rd::ctr::GpuScene previous_scene{};
     rd::u64 last_fps_ms = real_clock.real_ms();
     rd::u64 last_log_ms = last_fps_ms;
     rd::u64 last_shot_poll_ms = last_fps_ms;
@@ -445,6 +501,10 @@ int main(int, char**) {
             ft_over19 = 0;
             ft_over25 = 0;
             ft_count = 0;
+            waits = {};
+            entry = {};
+            board = {};
+            rebuild = reveal = reuse = {};
             enh_clock.reset_accumulator();
             interp.reset();
             audio.reset_clock();
@@ -518,9 +578,10 @@ int main(int, char**) {
         }
 
         const rd::u64 touch_now_ms = real_clock.real_ms();
-        const auto ui_actions = bottom_ui.handle_touch(
-            input.touch_down(), input.touch_held(), input.touch_x(), input.touch_y(),
-            touch_now_ms, in_race);
+        const auto ui_actions = autotest.tap_debug_tab()
+            ? bottom_ui.handle_touch(true, true, 26, 148, touch_now_ms, in_race)
+            : bottom_ui.handle_touch(input.touch_down(), input.touch_held(), input.touch_x(),
+                                     input.touch_y(), touch_now_ms, in_race);
         if (ui_actions.tab_changed) {
             rd::ctr::log_printf("UI", "tab -> %s", bottom_ui.active_tab_name());
         }
@@ -542,9 +603,10 @@ int main(int, char**) {
 
         if (input.quit_requested()) break;
 
+        const bool net_log = !autotest.active() && rd::ctr::log_net_connected();
         if (!autotest.active()) {
             bool net_shot_req = false;
-            if (rd::ctr::log_net_connected() && (touch_now_ms - last_shot_poll_ms >= 200)) {
+            if (net_log && (touch_now_ms - last_shot_poll_ms >= 200)) {
                 last_shot_poll_ms = touch_now_ms;
                 net_shot_req = rd::ctr::log_poll_screenshot_request();
             }
@@ -581,6 +643,12 @@ int main(int, char**) {
         const bool pica_race_active = pica_enabled && pica_ready && in_race &&
                                       ctx->world.timing.active &&
                                       !ctx->world.racers.empty() && !ctx->world.cameras.empty();
+        const bool test_log = autotest.debug_tab() || autotest.results_test();
+        const bool measure_race = pica_race_active && (net_log || test_log);
+        const bool consecutive = measure_race && was_pica_race && prev_present_ns != 0;
+        rd::ctr::GpuWait wait{};
+        rd::ctr::HudUpload overlay_upload{};
+        auto debug_pass = rd::ctr::BottomPass::skip;
 
         bool ok = true;
         bool presented = false;
@@ -603,6 +671,9 @@ int main(int, char**) {
             // The music getters acquire the decoder lock. Only Debug uses
             // those values, memory queries or detailed frame statistics.
             if (bottom_ui.active_tab() == rd::ctr::BottomUiTab::debug) {
+                // Only move last_ui_push_ms on a real refresh. Under load the
+                // one-second deadline must run from the last complete sample.
+                if (!bottom_ui.needs_debug_stats(telem, ui_now_ms)) return;
                 const auto& ui_pstats = pica_race.last_stats();
                 telem.fps = fps;
                 telem.tick_ms = last_tick_ms;
@@ -639,7 +710,8 @@ int main(int, char**) {
                 telem.music_muted = cd_audio.user_muted();
                 telem.profile_saves = profile.save_count();
             }
-            if (in_race && !ctx->world.racers.empty()) {
+            if (bottom_ui.active_tab() == rd::ctr::BottomUiTab::telemetry &&
+                in_race && !ctx->world.racers.empty()) {
                 const auto& r0 = ctx->world.racers[0];
                 telem.speed_phys =
                     !ctx->world.physics.empty() ? ctx->world.physics[0].speed : r0.speed_metric;
@@ -666,7 +738,8 @@ int main(int, char**) {
         rd::u32 draw_cmds = 0;
 
         if (pica_race_active) {
-            if (!was_pica_race) {
+            const bool first_race_frame = !was_pica_race;
+            if (first_race_frame) {
                 enh_clock.enter_race_mode();
                 interp.reset();
                 pacing.reset();
@@ -684,7 +757,9 @@ int main(int, char**) {
             int steps = 0;
             if (paused) {
                 steps = 1;
-                enh_clock.advance_realtime_ns(std::min<rd::u64>(dt_ns, 50'000'000ull));
+                // Keep screenshot I/O and VBlank timing out of scripted finish times.
+                if (autotest.fixed_steps()) enh_clock.advance_one_race_step();
+                else enh_clock.advance_realtime_ns(std::min<rd::u64>(dt_ns, 50'000'000ull));
             } else if (autotest.fixed_steps()) {
                 steps = 1;
             } else {
@@ -697,6 +772,7 @@ int main(int, char**) {
             double sum_rnd_step = 0.0;
             double sum_lisa_step = 0.0;
             double sum_hud_step = 0.0;
+            bool check_overlay = !was_race_overlay;
 
             ctx->services.skip_software_race_render = true;
 
@@ -708,10 +784,19 @@ int main(int, char**) {
 
                 render_start_ns = 0;
                 viewport_done_ns = 0;
+                if (w.raster.display_dirty) board = {};
                 const rd::u64 st0 = real_clock.monotonic_ns();
                 ok = engine.tick();
+                const auto pass = board.finish_tick(*ctx, ok);
                 const rd::u64 st1 = real_clock.monotonic_ns();
                 if (!ok) break;
+                using Pass = rd::ctr::ResultsBoardCache::Pass;
+                // A second step can reuse a board that the first step changed.
+                check_overlay |= pass != Pass::reuse;
+                if (measure_race && pass != Pass::bypass && viewport_done_ns) {
+                    auto& sample = pass == Pass::rebuild ? rebuild : pass == Pass::reveal ? reveal : reuse;
+                    sample.record(st1 - viewport_done_ns);
+                }
 
                 if (!paused && !pause_only_step && interp_active && ctx->game.in_race != 0 &&
                     ctx->world.timing.active && ctx->platform.race_paused == 0) {
@@ -759,8 +844,8 @@ int main(int, char**) {
                     (ctx->world.results.page != 0 && !ctx->world.results_fading());
                 const bool show_race_overlay = show_results_overlay || paused_now;
                 bool upload_overlay = false;
-                // Interpolation-only frames leave the indexed overlay unchanged.
-                if (show_race_overlay && (steps > 0 || !was_race_overlay)) {
+                // Interpolation and settled Results leave the indexed overlay unchanged.
+                if (show_race_overlay && check_overlay) {
                     const uint32_t h = fnv1a_pixels_hash(ctx->primary_surface.pixels);
                     if (!was_race_overlay || h != last_overlay_hash) {
                         upload_overlay = true;
@@ -785,7 +870,9 @@ int main(int, char**) {
                     run_bottom_ui_update(ui_now_ms);
                 }
                 bottom_ui_updated = true;
-                const bool redraw_bottom = hud_on_bottom || bottom_ui.needs_redraw();
+                const auto bottom = hud_on_bottom ? rd::ctr::BottomPass::redraw : bottom_ui.race_pass();
+                const bool redraw_bottom = bottom != rd::ctr::BottomPass::skip;
+                if (bottom_ui.active_tab() == rd::ctr::BottomUiTab::debug) debug_pass = bottom;
                 const bool stereo_now = (osGet3DSliderState() > 0.01f);
                 presented = track_ready && video.present_pica_race(
                     [&] {
@@ -795,12 +882,13 @@ int main(int, char**) {
                     },
                     [&] {
                         pica_race.commit_gpu_uploads(video.is_linear());
+                        if (first_race_frame) video.prepare_hud_overlay();
                         if (upload_overlay) {
                             const auto& surf = ctx->primary_surface;
-                            video.update_hud_overlay(
+                            overlay_upload = video.update_hud_overlay(
                                 {rd::u32(surf.width), rd::u32(surf.height), rd::u32(surf.width),
                                  surf.pixels, &surf.palette},
-                                ctx->world.raster.panel_lookup);
+                                ctx->world.raster.panel_lookup, pica_race.panel_colors(*ctx));
                         } else if (!show_race_overlay && was_race_overlay) {
                             video.clear_hud_overlay();
                         }
@@ -808,7 +896,7 @@ int main(int, char**) {
                     [&](float eye_slider, bool flip_vbo) {
                         pica_race.draw_prepared(eye_slider, flip_vbo);
                     },
-                    show_race_overlay, redraw_bottom, !video.is_wide(),
+                    show_race_overlay, bottom, !video.is_wide(),
                     [&] {
                         const rd::u64 aud_t0 = real_clock.monotonic_ns();
                         audio.fill_audio_budgeted(engine, pacing.target_blocks, pacing.refill_limit);
@@ -816,7 +904,8 @@ int main(int, char**) {
                         audio_filled = true;
                     },
                     hud_on_bottom ? std::function<void()>([&] { pica_race.draw_bottom_hud(); })
-                                  : std::function<void()>{});
+                                  : std::function<void()>{},
+                    consecutive ? &wait : nullptr);
                 was_race_overlay = show_race_overlay;
                 if (presented && redraw_bottom) bottom_ui.consume_redraw();
                 if (video.gpu_hung()) {
@@ -862,6 +951,7 @@ int main(int, char**) {
             gpu_sync_ms = presented ? video.last_sync_ms() : 0.0;
             draw_cmds = pica_race.last_stats().triangles;
         } else {
+            if (was_pica_race) board = {};
             was_pica_race = false;
             was_paused_pica = false;
             ctx->services.skip_software_race_render = false;
@@ -908,7 +998,7 @@ int main(int, char**) {
                     [&](float eye_slider, bool flip_vbo) {
                         pica_menu.draw_prepared(eye_slider, flip_vbo);
                     },
-                    false, redraw_bottom, true,
+                    false, redraw_bottom ? rd::ctr::BottomPass::redraw : rd::ctr::BottomPass::skip, true,
                     [&] {
                         const rd::u64 aud_t0 = real_clock.monotonic_ns();
                         audio.fill_audio(engine);
@@ -969,6 +1059,23 @@ int main(int, char**) {
                 if (dt_ms > 19.0) ++ft_over19;
                 if (dt_ms > 25.0) ++ft_over25;
                 ++ft_count;
+                if (consecutive) {
+                    const auto lap = w.racers.empty() ? 0 : w.racers[0].completed_laps + 1;
+                    waits.record(wait, previous_scene, dt_ms, debug_pass, sim_ms,
+                                 prev_pica_stats.cpu_build_ms, lap, describe_state(*ctx),
+                                 bottom_ui.active_tab_name());
+                    if (!page && w.results.page && !w.results_fading()) {
+                        entry = {dt_ms, sim_ms, hud_ms, prev_pica_stats.cpu_build_ms,
+                                 gpu_conv_ms, wait, overlay_upload};
+                    }
+                }
+            }
+            if (measure_race) {
+                // Preserve the predecessor across heartbeat boundaries. The
+                // next queue probe belongs to the scene just submitted.
+                previous_scene = {debug_pass, video.stereo_active(), prev_pica_stats.triangles,
+                                  prev_pica_stats.batches, prev_pica_stats.candidates,
+                                  prev_pica_stats.dyn_blend_tris, prev_pica_stats.line_blend_tris};
             }
             prev_present_ns = pres_now_ns;
         }
@@ -1153,6 +1260,27 @@ int main(int, char**) {
                     static_cast<unsigned long>(m.linear_total_kib),
                     static_cast<unsigned long>(m.vram_free_kib));
             }
+            if (net_log || test_log) {
+                log_gpu_waits(waits, test_log);
+                const auto write = test_log ? rd::ctr::log_printf : rd::ctr::log_net_printf;
+                if (entry.frame_ms > 0) {
+                    const auto& e = entry;
+                    write("ENTRY", "Results frame_ms=%.2f sim_ms=%.2f hud_ms=%.2f build_ms=%.2f "
+                          "vb_us=%u gx_us=%u guard_us=%u submit_us=%u overlay_us=%u upload=%d alloc=%d fit=%d",
+                          e.frame_ms, e.sim_ms, e.hud_ms, e.build_ms, us(e.wait.vblank_ticks),
+                          us(e.wait.queue_ticks), us(e.wait.guard_ticks), us(e.wait.submit_ticks),
+                          unsigned(e.overlay_ms * 1000.0 + 0.5), int(e.upload.uploaded),
+                          int(e.upload.allocated), int(e.upload.fitted));
+                }
+                if (rebuild.count || reveal.count || reuse.count) {
+                    write("BOARD", "rebuild=%u reveal=%u reuse=%u rebuild_us=%u reveal_us=%u reuse_us=%u",
+                          rebuild.count, reveal.count, reuse.count,
+                          rebuild.avg_us(), reveal.avg_us(), reuse.avg_us());
+                }
+            }
+            rebuild = reveal = reuse = {};
+            entry = {};
+            waits = {};
             ft_min_ms = 1e9;
             ft_max_ms = 0.0;
             ft_over19 = 0;

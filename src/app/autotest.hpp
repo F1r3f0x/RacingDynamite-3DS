@@ -12,6 +12,7 @@
 #include <rd/core/types.hpp>
 
 #include <string>
+#include <vector>
 
 namespace rd::ctr {
 
@@ -22,6 +23,11 @@ class CtrAutoTest {
 
     bool active() const noexcept { return active_; }
     bool fixed_steps() const noexcept { return active_ && !realtime_; }
+    bool debug_tab() const noexcept { return active_ && debug_tab_; }
+    bool results_test() const noexcept { return active_ && results_test_; }
+    bool tap_debug_tab() const noexcept {
+        return debug_tab() && stage_ == Stage::race_drive && stage_ticks_ == 0;
+    }
     bool finished() const noexcept { return finished_; }
     const std::string& out_dir() const noexcept { return out_dir_; }
     std::string profile_dir() const { return out_dir_ + "/profile"; }
@@ -49,6 +55,9 @@ class CtrAutoTest {
         wait_race_load,
         race_drive,
         pause,
+        check_race,
+        results,
+        results_live,
         done
     };
 
@@ -61,6 +70,9 @@ class CtrAutoTest {
 
     bool active_ = false;
     bool realtime_ = false;
+    bool debug_tab_ = false;
+    bool results_test_ = false;
+    std::vector<rd::u8> board_pixels_;
     bool stereo_active_ = false;
     int race_steps_ = 0;
     rd::u64 last_bottom_ms_ = 0;

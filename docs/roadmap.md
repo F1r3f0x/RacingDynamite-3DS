@@ -6,6 +6,22 @@ Current status and phased delivery plan for the Nintendo 3DS port. For system de
 
 ### Race rendering performance
 
+Debug now samples once per second, repaints changed text and reuses the resulting image for the second display transfer. Over the first 36 two-second windows with Debug open in two Old 3DS Snake Island races, submission intervals over 25 ms fell from 78 to 5 and extra VBlank waits fell from 79 to 3. The races followed different driving paths. The follow-up run averaged 59.7 presentations per second across full racing windows, with 11 of its 24 long intervals close to the finish.
+
+An Azahar Old 3DS run with `--track 2 --realtime --debug-tab --race-ticks 3000` completed 3,000 presentations and 1,791 physics steps. The maximum gap between bottom updates was 1,003 ms. The 25 `WAIT` summaries covered 2,937 intervals, with two full Debug draws, 48 partial redraws and 50 repeat transfers. The emulator recorded no tear guards.
+
+The same console's Results screen averaged 39.4 FPS over seven complete windows before board caching. The CPU time sampled after the viewport callback was 9.6–10.8 ms. The adapter now keeps the indexed standings between changes, runs the original reveal animation and leaves the PICA background live.
+
+An Old 3DS Azahar test with `--track 2 --results --race-ticks 260` rebuilt the board once per scripted finisher. All three Results captures matched an uncached reference pixel for pixel with the same fixed clock. The settled overlay stayed identical while the background changed. In a settled two-second window, all 120 simulated ticks reused the board and averaged 8 µs of CPU work after the viewport callback. Emulator timings do not predict the console frame rate.
+
+On the Old 3DS, the first seven complete Snake Island Results windows rose from 39.4 to 59.3 FPS after caching. Intervals over 25 ms fell from 184 to 5. The longer follow-up averaged 59.7 FPS over 56 seconds. Both runs used stereo, with different bottom tabs and driving paths.
+
+The transition window still peaked at 42.0 ms. Submission took 21.31 ms with no queue or tear-guard wait. The first 512 KiB overlay allocation appeared immediately before Results opened. The presenter now prepares that texture at race startup and reuses the native HUD's fitted colors when they match.
+
+In paired Old 3DS Azahar runs with `--track 2 --results --race-ticks 260`, the test skipped Pause and let the finish camera run. The first Results interval fell from 23.26 to 16.82 ms, including an overlay conversion drop from 6,745 to 359 µs. The race, reveal and both settled captures matched pixel for pixel. These are single emulator samples.
+
+**Hardware check pending.** Start Snake Island fresh with stereo and HUD selected. Finish without pausing, then leave Results open for at least ten seconds after the last row appears. Compare [ENTRY, BOARD and WAIT](architecture.md#reading-gpu-waits) with the previous transition and settled windows.
+
 Azahar in Old 3DS mode averaged **11.8% less CPU time preparing race scenes** across all seven tracks with `--realtime --all-tracks` (0.630 → 0.556 ms per frame). Each track ran for 353 race frames and 211 physics steps in both builds. The race and pause captures matched pixel for pixel. On New 3DS with the 3D slider at 80%, Track 4 took 0.795 → 0.724 ms per frame over 1,200 real-time frames and 717 steps.
 
 Longer runs let the 700-slot skid ring fill up. The renderer now shares vertices along each tire strip and skips groups outside both eyes' view. The table compares the working tree before and after the rendering changes with `./dev test-3ds --track N --race-ticks 2000` and fixed 28 ms steps. Repeats can differ in driving or animation, so each pair below matched on peak speed and race and pause captures, including both race views in stereo.

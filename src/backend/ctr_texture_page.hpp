@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <span>
 
 namespace rd::ctr {
@@ -56,6 +57,54 @@ void morton_swizzle_rect(std::span<const std::uint8_t> src, std::size_t src_w, s
             tile_row[(x / 8u) * 64u + offsets[x % 8u]] = lut[src[x]];
         }
         src = src.subspan(std::min(pitch, src.size()));
+    }
+}
+
+// Start with a texture cleared to lut[0] and one zero flag per active tile.
+// Index zero stays transparent across palette changes. Repaint every occupied
+// tile with the current palette and clear a vacated tile exactly once.
+inline void morton_swizzle_hud(std::span<const std::uint8_t> src, std::size_t width,
+                               std::size_t height, std::size_t pitch, const std::uint32_t* lut,
+                               std::uint32_t* dst, std::uint16_t tw, std::uint16_t th,
+                               std::span<std::uint8_t> tile_nonempty) noexcept {
+    const std::size_t cols = width / 8u;
+    const std::size_t rows = height / 8u;
+    if (width % 8u != 0 || height % 8u != 0 || width > tw || height > th ||
+        pitch < width || (height && pitch > src.size() / height) ||
+        tile_nonempty.size() < cols * rows) {
+        morton_swizzle_rect(src, width, height, pitch, lut, dst, tw, th);
+        // A full conversion leaves no occupancy information for the next update.
+        std::fill(tile_nonempty.begin(), tile_nonempty.end(), std::uint8_t{1});
+        return;
+    }
+
+    for (std::size_t ty = 0; ty < rows; ++ty) {
+        for (std::size_t tx = 0; tx < cols; ++tx) {
+            const auto* block = src.data() + ty * 8u * pitch + tx * 8u;
+            auto* tile = dst + (ty * (tw / 8u) + tx) * 64u;
+            auto& occupied = tile_nonempty[ty * cols + tx];
+            std::uint32_t any = 0;
+            for (std::size_t y = 0; y < 8u; ++y) {
+                const auto* row = block + y * pitch;
+                std::uint32_t lo, hi;
+                std::memcpy(&lo, row, 4);
+                std::memcpy(&hi, row + 4, 4);
+                any |= lo | hi;
+            }
+            if (any == 0) {
+                if (occupied) {
+                    std::fill_n(tile, 64u, lut[0]);
+                    occupied = 0;
+                }
+                continue;
+            }
+            for (std::size_t y = 0; y < 8u; ++y) {
+                const auto* row = block + y * pitch;
+                const auto* offsets = kMortonLut.data() + y * 8u;
+                for (std::size_t x = 0; x < 8u; ++x) tile[offsets[x]] = lut[row[x]];
+            }
+            occupied = 1;
+        }
     }
 }
 

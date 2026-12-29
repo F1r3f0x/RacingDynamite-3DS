@@ -82,10 +82,10 @@ class StorageTools(unittest.TestCase):
         self.assertEqual(self.extra.read_bytes(), b"old")
         self.assertFalse((self.data / "menubkg.dat").exists())
 
-    def launch(self, realtime=False):
+    def launch(self, realtime=False, debug_tab=False, results=False):
         result = runner.run_single_track(
             Path("dummy.3dsx"), Path("dummy"), self.root, self.app, self.root / "out",
-            0, 1, 20, 0, realtime,
+            0, 1, 20, 0, realtime, debug_tab, results,
         )
         self.assertFalse(result[0])
         return result[-1]
@@ -125,7 +125,71 @@ class StorageTools(unittest.TestCase):
             launch.side_effect = fake_start
             failures = self.launch(realtime=True)
             self.assertIn("missing screenshot 04_race_right.ppm", failures)
+            self.assertIn("missing screenshot 05_pause.ppm", failures)
+            self.assertIn("pause_reached is false", failures)
             self.assertIn("realtime=False != expected True", failures)
+
+    def test_debug_tab_requires_waits_and_changed_rows(self):
+        with patch.object(subprocess, "Popen") as launch:
+            def fake_start(*args, **kwargs):
+                self.assertIn("debug_tab=1", self.cfg.read_text())
+                output = self.app / "autotest"
+                (output / "report.json").write_text('{"race_ticks": 400, "debug_tab": true}')
+                (output / "debug.log").write_text(
+                    "[UI] tab -> Debug\n[WAIT] Race tab=Debug n=120 full=2 patch=0 copy=1\n"
+                )
+                return launch.return_value
+
+            launch.side_effect = fake_start
+            failures = self.launch(debug_tab=True)
+            self.assertIn("missing screenshot 04_race_bottom.ppm", failures)
+            self.assertIn("Missing nonzero patch in Debug GPU wait samples", failures)
+            self.assertNotIn("Missing nonzero copy in Debug GPU wait samples", failures)
+
+    def test_results_requires_cache_hits_and_live_background(self):
+        with patch.object(subprocess, "Popen") as launch, patch.object(runner, "convert_ppm_to_png"):
+            def fake_start(*args, **kwargs):
+                self.assertIn("results=1", self.cfg.read_text())
+                output = self.app / "autotest"
+                (output / "report.json").write_text('{"results": true, "pause_reached": false}')
+                (output / "debug.log").write_text(
+                    "[+0028.101][ENTRY] Results fit=0 frame_ms=42.00 upload=1 alloc=0\n"
+                    "[BOARD] rebuild=2 reveal=50 reuse=0\n"
+                )
+                for stem in ("07_results", "08_results_live"):
+                    (output / f"{stem}.ppm").write_bytes(b"P6\n4 4\n255\n" + bytes(range(48)))
+                return launch.return_value
+
+            launch.side_effect = fake_start
+            failures = self.launch(results=True)
+            self.assertNotIn("missing screenshot 05_pause.ppm", failures)
+            self.assertNotIn("Expected Results without Pause", failures)
+            self.assertNotIn("Expected first [ENTRY] Results sample with upload=1 alloc=0 fit=0", failures)
+            self.assertIn("missing screenshot 06_results_reveal.ppm", failures)
+            self.assertIn("Missing nonzero reuse in Results board samples", failures)
+            self.assertNotIn("Missing nonzero reveal in Results board samples", failures)
+            self.assertIn("Results background did not change", failures)
+
+    def test_results_requires_first_entry_without_setup(self):
+        with patch.object(subprocess, "Popen") as launch:
+            def fake_start(*args, **kwargs):
+                output = self.app / "autotest"
+                (output / "report.json").write_text('{"results": true, "pause_reached": true}')
+                (output / "debug.log").write_text(log)
+                return launch.return_value
+
+            launch.side_effect = fake_start
+            for log in (
+                "[ENTRY] Pause alloc=0 fit=0\n",
+                "[ENTRY] Results upload=1 alloc=1 fit=0\n[ENTRY] Results upload=1 alloc=0 fit=0\n",
+                "[ENTRY] Results upload=1 alloc=0 fit=1\n",
+                "[ENTRY] Results upload=0 alloc=0 fit=0\n",
+                "[ENTRY] Results upload=1 alloc=0\n[ENTRY] Results fit=0\n",
+            ):
+                with self.subTest(log=log):
+                    failures = self.launch(results=True)
+                    self.assertIn("Expected Results without Pause", failures)
+                    self.assertIn("Expected first [ENTRY] Results sample with upload=1 alloc=0 fit=0", failures)
 
     def test_termination_unwinds_runner(self):
         def interrupt(*args, **kwargs):

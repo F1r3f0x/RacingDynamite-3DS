@@ -9,8 +9,10 @@
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 
 #ifndef RD_GIT_COMMIT
 #define RD_GIT_COMMIT "unknown"
@@ -124,6 +126,7 @@ void draw_icon_credits(float cx, float cy, ::u32 col) {
 } // namespace
 
 struct CtrBottomUi::Impl {
+    static constexpr std::size_t kTextCapacity = 4096;
     bool initialized = false;
     C2D_TextBuf text_buf = nullptr;
 
@@ -197,6 +200,13 @@ struct CtrBottomUi::Impl {
 
     // Debug pane text.
     static constexpr std::size_t kDebugLines = 9;
+    static constexpr std::size_t kFpsRow = kDebugLines;
+    static constexpr std::size_t kLineBytes = 96;
+    static constexpr float kFpsScale = 0.42f;
+    static constexpr float kDebugScale = 0.38f;
+    std::array<std::array<char, kLineBytes>, kDebugLines + 1> debug_strings{};
+    std::bitset<kDebugLines + 1> debug_changes{};
+    bool patch_debug = false;
     std::array<C2D_Text, kDebugLines> debug_lines{};
     std::array<::u32, kDebugLines> debug_colors{};
     std::size_t debug_line_count = 0;
@@ -226,10 +236,29 @@ struct CtrBottomUi::Impl {
         C2D_TextOptimize(&out);
     }
 
-    void rebuild_text() {
+    bool state_changed(const BottomUiTelemetry& t) const noexcept {
+        return telemetry.in_race != t.in_race || telemetry.paused != t.paused ||
+               telemetry.splitscreen != t.splitscreen || telemetry.wide_aspect != t.wide_aspect ||
+               telemetry.linear_filter != t.linear_filter || telemetry.stereo_active != t.stereo_active ||
+               telemetry.interp_active != t.interp_active || telemetry.menu_page != t.menu_page ||
+               (active_tab == BottomUiTab::debug && telemetry.state_label != t.state_label);
+    }
+
+    void rebuild_text(bool incremental_debug = false) {
         if (!text_buf) return;
-        C2D_TextBufClear(text_buf);
-        if (save_warning_until) parse_text(save_warning, "Save failed. Check the SD card.");
+        // C2D text references the shared glyph buffer. Append changed rows until
+        // a worst-case update might not fit, then reparse the complete panel.
+        constexpr auto kMaxUpdate = (kDebugLines + 1) * kLineBytes;
+        const bool append = incremental_debug &&
+                            C2D_TextBufGetNumGlyphs(text_buf) + kMaxUpdate <= kTextCapacity;
+        if (!append) {
+            C2D_TextBufClear(text_buf);
+            if (save_warning_until) parse_text(save_warning, "Save failed. Check the SD card.");
+            parse_text(rail_labels[0], "HUD");
+            parse_text(rail_labels[1], "CAR");
+            parse_text(rail_labels[2], "DBG");
+            parse_text(rail_labels[3], "INFO");
+        }
 
         const ::u32 col_white = C2D_Color32(236, 240, 248, 255);
         const ::u32 col_muted = C2D_Color32(154, 170, 196, 255);
@@ -237,12 +266,7 @@ struct CtrBottomUi::Impl {
         const ::u32 col_amber = C2D_Color32(252, 186, 68, 255);
         const ::u32 col_green = C2D_Color32(110, 224, 146, 255);
 
-        parse_text(rail_labels[0], "HUD");
-        parse_text(rail_labels[1], "CAR");
-        parse_text(rail_labels[2], "DBG");
-        parse_text(rail_labels[3], "INFO");
-
-        char buf[96]{};
+        char buf[kLineBytes]{};
 
         switch (active_tab) {
             case BottomUiTab::swap_ui: {
@@ -304,15 +328,40 @@ struct CtrBottomUi::Impl {
             }
 
             case BottomUiTab::debug: {
-                parse_text(hdr_title, show_controls ? "CONTROLS REMAP" : "DEBUG SETTINGS");
-                parse_text(hdr_badge, telemetry.is_new_3ds ? "N3DS" : "O3DS");
+                if (!append) {
+                    parse_text(hdr_title, show_controls ? "CONTROLS REMAP" : "DEBUG SETTINGS");
+                    parse_text(hdr_badge, telemetry.is_new_3ds ? "N3DS" : "O3DS");
+                    parse_text(footer_title[0], "ASPECT");
+                    parse_text(footer_sub[0], telemetry.wide_aspect ? "Hor+" : "4:3");
+                    parse_text(footer_title[1], "FILTER");
+                    parse_text(footer_sub[1], telemetry.linear_filter ? "Linear" : "Near");
+                    parse_text(footer_title[2], "CONTROLS");
+                    parse_text(footer_sub[2], show_controls ? "Stats" : "Remap");
+                }
+
+                debug_changes.reset();
+                auto parse_row = [&](std::size_t row, C2D_Text& text) {
+                    auto& cached = debug_strings[row];
+                    const float old_width = text.width;
+                    if (std::strcmp(cached.data(), buf) != 0) {
+                        debug_changes[row] = true;
+                        std::memcpy(cached.data(), buf, sizeof(buf));
+                    }
+                    if (!append || debug_changes[row]) parse_text(text, buf);
+                    if (incremental_debug && debug_changes[row]) {
+                        // Oversized readings can extend beyond the patch rectangle.
+                        const float width = std::max(old_width, text.width);
+                        if (row == kFpsRow ? width * kFpsScale > 74.0f : width * kDebugScale > 249.0f)
+                            incremental_debug = false;
+                    }
+                };
                 std::snprintf(buf, sizeof(buf), "%4.1f FPS", telemetry.fps);
-                parse_text(hdr_right, buf);
+                parse_row(kFpsRow, hdr_right);
 
                 debug_line_count = 0;
-                auto push_line = [&](const char* text, ::u32 color) {
+                auto push_line = [&](::u32 color) {
                     if (debug_line_count >= kDebugLines) return;
-                    parse_text(debug_lines[debug_line_count], text);
+                    parse_row(debug_line_count, debug_lines[debug_line_count]);
                     debug_colors[debug_line_count] = color;
                     ++debug_line_count;
                 };
@@ -336,36 +385,36 @@ struct CtrBottomUi::Impl {
                     parse_text(remap_reset, "RESET");
                 } else {
                     std::snprintf(buf, sizeof(buf), "Commit: %s | %s", RD_GIT_COMMIT, __DATE__);
-                    push_line(buf, col_amber);
+                    push_line(col_amber);
 
                     std::snprintf(buf, sizeof(buf), "Built: %s | %s | Interp %s", __TIME__,
                                   telemetry.stereo_active ? "3D" : "2D",
                                   telemetry.interp_active ? "On" : "Off");
-                    push_line(buf, col_muted);
+                    push_line(col_muted);
 
                     std::snprintf(buf, sizeof(buf), "State: %s (p%ld) | %lux%lu",
                                   telemetry.state_label ? telemetry.state_label : "Menu",
                                   static_cast<long>(telemetry.menu_page),
                                   static_cast<unsigned long>(telemetry.mode_w),
                                   static_cast<unsigned long>(telemetry.mode_h));
-                    push_line(buf, col_white);
+                    push_line(col_white);
 
                     std::snprintf(buf, sizeof(buf), "Tick %4.1f | S %3.1f  R %4.1f  A %3.1f",
                                   telemetry.tick_ms, telemetry.sim_ms, telemetry.rnd_ms,
                                   telemetry.aud_ms);
-                    push_line(buf, col_white);
+                    push_line(col_white);
 
                     std::snprintf(buf, sizeof(buf), "PICA %3.1fms | GPU %4.1fms | %lut/%lub",
                                   telemetry.pica_build_ms,
                                   static_cast<double>(telemetry.gpu_draw_ms),
                                   static_cast<unsigned long>(telemetry.pica_tris),
                                   static_cast<unsigned long>(telemetry.pica_batches));
-                    push_line(buf, col_cyan);
+                    push_line(col_cyan);
 
                     std::snprintf(buf, sizeof(buf), "VRAM pg:%lu | Conv %3.1f Sync %4.1f",
                                   static_cast<unsigned long>(telemetry.pica_vram_pages),
                                   telemetry.gpu_conv_ms, telemetry.gpu_sync_ms);
-                    push_line(buf, col_cyan);
+                    push_line(col_cyan);
 
                     char aud_part[24]{};
                     if (telemetry.audio_available) {
@@ -386,26 +435,19 @@ struct CtrBottomUi::Impl {
                         std::snprintf(mus_part, sizeof(mus_part), "Idle");
                     }
                     std::snprintf(buf, sizeof(buf), "Audio: %s | Music: %s", aud_part, mus_part);
-                    push_line(buf, col_green);
+                    push_line(col_green);
 
                     std::snprintf(buf, sizeof(buf), "Heap: %lu/%luK | Lin: %luK",
                                   static_cast<unsigned long>(telemetry.heap_used_kib),
                                   static_cast<unsigned long>(telemetry.heap_total_kib),
                                   static_cast<unsigned long>(telemetry.linram_free_kib));
-                    push_line(buf, col_muted);
+                    push_line(col_muted);
 
                     std::snprintf(buf, sizeof(buf), "VRAM free: %luK | Saves: %lu",
                                   static_cast<unsigned long>(telemetry.vram_free_kib),
                                   static_cast<unsigned long>(telemetry.profile_saves));
-                    push_line(buf, col_muted);
+                    push_line(col_muted);
                 }
-
-                parse_text(footer_title[0], "ASPECT");
-                parse_text(footer_sub[0], telemetry.wide_aspect ? "Hor+" : "4:3");
-                parse_text(footer_title[1], "FILTER");
-                parse_text(footer_sub[1], telemetry.linear_filter ? "Linear" : "Near");
-                parse_text(footer_title[2], "CONTROLS");
-                parse_text(footer_sub[2], show_controls ? "Stats" : "Remap");
                 break;
             }
 
@@ -433,7 +475,37 @@ struct CtrBottomUi::Impl {
         }
 
         dirty = false;
+        patch_debug = incremental_debug;
+        if (patch_debug && debug_changes.none()) return;
         redraw_frames = 2;
+    }
+
+    void draw_debug_text(bool patch) const {
+        constexpr float y0 = 36.0f;
+        constexpr float step = 17.0f;
+        // Erase each entire changed row, including any trailing digits from the
+        // previous sample. Keep the card border, header badge and footer intact.
+        if (patch) {
+            if (debug_changes[kFpsRow]) {
+                C2D_DrawRectSolid(240.0f, 0.0f, 0.0f, 80.0f, 24.0f, C2D_Color32(20, 28, 44, 255));
+            }
+            for (std::size_t i = 0; i < debug_line_count; ++i) {
+                if (debug_changes[i]) {
+                    C2D_DrawRectSolid(59.0f, y0 + static_cast<float>(i) * step - 2.0f, 0.1f,
+                                      254.0f, step, C2D_Color32(20, 28, 42, 255));
+                }
+            }
+        }
+        if (!patch || debug_changes[kFpsRow]) {
+            C2D_DrawText(&hdr_right, C2D_WithColor | C2D_AlignRight, 314.0f, 5.0f, 0.5f,
+                         kFpsScale, kFpsScale, C2D_Color32(252, 186, 68, 255));
+        }
+        for (std::size_t i = 0; i < debug_line_count; ++i) {
+            if (!patch || debug_changes[i]) {
+                C2D_DrawText(&debug_lines[i], C2D_WithColor, 64.0f,
+                             y0 + static_cast<float>(i) * step, 0.5f, kDebugScale, kDebugScale, debug_colors[i]);
+            }
+        }
     }
 };
 
@@ -445,7 +517,7 @@ CtrBottomUi::~CtrBottomUi() {
 
 bool CtrBottomUi::init() {
     if (impl_->initialized) return true;
-    impl_->text_buf = C2D_TextBufNew(4096);
+    impl_->text_buf = C2D_TextBufNew(Impl::kTextCapacity);
     if (!impl_->text_buf) return false;
 
     impl_->icon_sheet = C2D_SpriteSheetLoadFromMem(rd_ui_icon_t3x, rd_ui_icon_t3x_size);
@@ -556,6 +628,16 @@ bool CtrBottomUi::needs_redraw() const noexcept {
     return impl_ && impl_->initialized && impl_->redraw_frames > 0;
 }
 
+BottomPass CtrBottomUi::race_pass() const noexcept {
+    if (!needs_redraw()) return BottomPass::skip;
+    if (impl_->active_tab != BottomUiTab::debug || !impl_->telemetry.in_race ||
+        impl_->telemetry.paused || impl_->dirty || impl_->show_controls || impl_->save_warning_until)
+        return BottomPass::redraw;
+    // Both LCD buffers receive the same image from the dedicated render target.
+    if (impl_->redraw_frames == 1) return BottomPass::transfer;
+    return impl_->patch_debug ? BottomPass::patch : BottomPass::redraw;
+}
+
 void CtrBottomUi::consume_redraw() noexcept {
     if (impl_ && impl_->redraw_frames > 0) {
         --impl_->redraw_frames;
@@ -604,13 +686,14 @@ BottomUiActions CtrBottomUi::handle_touch(bool down, bool held, rd::u16 x, rd::u
         impl_->pressed_rail = rail_hit;
         impl_->pressed_footer = footer_hit;
         impl_->pressed_tile = tile_hit;
+        impl_->patch_debug = false;
         impl_->redraw_frames = 2;
         actions.ui_dirty = true;
     }
 
     if (down && rail_hit >= 0) {
         const auto next_tab = static_cast<BottomUiTab>(rail_hit);
-        if (impl_->remapping_action >= 0) impl_->remapping_action = -1;
+        finish_remap();
         if (next_tab != BottomUiTab::debug) impl_->show_controls = false;
         if (impl_->active_tab != next_tab) {
             impl_->active_tab = next_tab;
@@ -658,6 +741,14 @@ BottomUiActions CtrBottomUi::handle_touch(bool down, bool held, rd::u16 x, rd::u
     return actions;
 }
 
+bool CtrBottomUi::needs_debug_stats(const BottomUiTelemetry& t, rd::u64 now_ms) const noexcept {
+    if (!impl_ || !impl_->initialized || impl_->active_tab != BottomUiTab::debug) return false;
+    const rd::u64 refresh_ms = t.in_race && !t.paused ? 1000u : 250u;
+    return impl_->dirty || impl_->state_changed(t) ||
+           (impl_->save_warning_until && now_ms >= impl_->save_warning_until) ||
+           now_ms - impl_->last_refresh_ms >= refresh_ms;
+}
+
 void CtrBottomUi::update_telemetry(const BottomUiTelemetry& t, rd::u64 now_ms) {
     if (!impl_->initialized) return;
     if (impl_->save_warning_until && now_ms >= impl_->save_warning_until) {
@@ -665,15 +756,18 @@ void CtrBottomUi::update_telemetry(const BottomUiTelemetry& t, rd::u64 now_ms) {
         impl_->dirty = true;
     }
 
-    const bool state_changed =
-        impl_->telemetry.in_race != t.in_race ||
-        impl_->telemetry.paused != t.paused ||
-        impl_->telemetry.splitscreen != t.splitscreen ||
-        impl_->telemetry.wide_aspect != t.wide_aspect ||
-        impl_->telemetry.linear_filter != t.linear_filter ||
-        impl_->telemetry.stereo_active != t.stereo_active ||
-        impl_->telemetry.interp_active != t.interp_active ||
-        impl_->telemetry.menu_page != t.menu_page;
+    const bool state_changed = impl_->state_changed(t);
+    if (impl_->active_tab == BottomUiTab::debug) {
+        // Keep the last complete snapshot when the caller skipped the costly queries.
+        if (!needs_debug_stats(t, now_ms)) return;
+        const bool incremental = t.in_race && !t.paused && !impl_->show_controls &&
+                                 !impl_->save_warning_until && !impl_->dirty &&
+                                 !state_changed && !needs_redraw();
+        impl_->telemetry = t;
+        impl_->last_refresh_ms = now_ms;
+        impl_->rebuild_text(incremental);
+        return;
+    }
 
     impl_->telemetry = t;
 
@@ -693,8 +787,6 @@ void CtrBottomUi::update_telemetry(const BottomUiTelemetry& t, rd::u64 now_ms) {
     rd::u64 refresh_ms = 500u;
     if (impl_->active_tab == BottomUiTab::telemetry) {
         refresh_ms = (t.in_race && !t.paused) ? 125u : 500u;
-    } else if (impl_->active_tab == BottomUiTab::debug) {
-        refresh_ms = (t.in_race && !t.paused) ? 500u : 250u;
     } else {
         // Swap UI idle and Credits have static text unless state changes.
         refresh_ms = 2000u;
@@ -744,8 +836,12 @@ void CtrBottomUi::update_telemetry(const BottomUiTelemetry& t, rd::u64 now_ms) {
     }
 }
 
-void CtrBottomUi::draw() const {
+void CtrBottomUi::draw(bool patch_debug) const {
     if (!impl_->initialized) return;
+    if (patch_debug) {
+        impl_->draw_debug_text(true);
+        return;
+    }
 
     // Left icon rail background + vertical separator.
     C2D_DrawRectSolid(0.0f, 0.0f, 0.0f, kRailWidth, 240.0f, C2D_Color32(15, 21, 33, 255));
@@ -947,12 +1043,11 @@ void CtrBottomUi::draw() const {
             C2D_DrawRectSolid(202.0f, 4.0f, 0.2f, 38.0f, 16.0f, badge_bg);
             C2D_DrawText(&impl_->hdr_badge, C2D_WithColor | C2D_AlignCenter, 221.0f, 5.5f, 0.5f,
                          0.38f, 0.38f, C2D_Color32(240, 246, 255, 255));
-            C2D_DrawText(&impl_->hdr_right, C2D_WithColor | C2D_AlignRight, 314.0f, 5.0f, 0.5f,
-                         0.42f, 0.42f, C2D_Color32(252, 186, 68, 255));
 
             // Main debug card (y = 30..192).
             draw_framed_box(58.0f, 30.0f, 256.0f, 162.0f, C2D_Color32(20, 28, 42, 255),
                             C2D_Color32(48, 66, 94, 255));
+            impl_->draw_debug_text(false);
 
             if (impl_->show_controls) {
                 for (std::size_t i = 0; i < kRemapTiles.size(); ++i) {
@@ -989,14 +1084,6 @@ void CtrBottomUi::draw() const {
                 C2D_DrawText(&impl_->remap_reset, C2D_WithColor | C2D_AlignCenter,
                              kResetBtn.x + kResetBtn.w * 0.5f, kResetBtn.y + 5.0f, 0.5f, 0.40f,
                              0.40f, C2D_Color32(248, 232, 234, 255));
-            } else {
-                const float y0 = 36.0f;
-                const float step = 17.0f;
-                for (std::size_t i = 0; i < impl_->debug_line_count; ++i) {
-                    C2D_DrawText(&impl_->debug_lines[i], C2D_WithColor, 64.0f,
-                                 y0 + static_cast<float>(i) * step, 0.5f, 0.38f, 0.38f,
-                                 impl_->debug_colors[i]);
-                }
             }
 
             // Compact footer buttons.

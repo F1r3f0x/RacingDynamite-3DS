@@ -69,6 +69,8 @@ cd RacingDynamite-3DS
 | `./dev logs` | Listen on TCP `17491` for live 3DS logs & screenshots without re-uploading (`build/3ds-device.log`, `build/3ds-screenshots/`) |
 | `./dev test-3ds` | Build `RacingDynamite.3dsx` and run the automated Azahar smoke/regression test (saves `build/test-3ds/{report.json,*.png}`) |
 | `./dev test-3ds --realtime --all-tracks` | Drive all seven tracks using normal race timing and check telemetry, audio queues and stereo captures when enabled |
+| `./dev test-3ds --track 2 --realtime --debug-tab --race-ticks 600` | Open Debug on Snake Island and check the bottom screen, partial redraws and GPU wait samples |
+| `./dev test-3ds --track 2 --results --race-ticks 260` | Finish without pausing, check the first Results frame, animate two rows and verify the live background |
 | `./dev test-host` | Run the upstream engine and 3DS adapter tests under ASan and UBSan in `build/host-tests/` with portable SoftExt80 |
 | `./dev prepare-assets <SRC> [--azahar \| --out DIR]` | Extract and validate retail Ignition `data/` and `music/` from a GOG install, `game.gog`/ISO, or `data/` folder |
 | `./dev update-upstream` | Pull the latest `master` into the `upstream/` submodule (refuses if dirty) |
@@ -108,6 +110,10 @@ Settings, ghosts and control bindings use a temporary file and a recoverable bac
 To measure rendering work later in a race, run `./dev test-3ds --track 4 --race-ticks 2000`. The renderer skips off-screen groups of skid marks and shares vertex calculations between stereo and depth bias. Compare CPU preparation time and triangle counts in `report.json` with the same track, model and 3D slider setting. See the [performance measurements](docs/roadmap.md#race-rendering-performance) for results and hardware limits.
 
 Automated runs use a separate test profile. The runner leaves an existing `autotest.cfg` untouched and stops if it finds one.
+
+For a console performance check, launch with `./dev send <3DS_IP> --log` and leave **DBG** open through a full race. The panel refreshes once per second while driving. Every two seconds the [GPU wait counters](docs/architecture.md#reading-gpu-waits) in `build/3ds-device.log` show which frames needed another display refresh and what the console was drawing. The next listener replaces this file, so save each run before comparing it with **HUD** under the same conditions.
+
+The Results screen caches the standings while the 3D race continues behind them. To test the transition, start a fresh race and finish without pausing. The next `[ENTRY] Results` line reports the first frame and whether it had to allocate the overlay or fit its colors. Leave Results open for about ten seconds after the last row appears so the log includes both animation and settled `BOARD` samples.
 
 ## Controls
 

@@ -2,6 +2,7 @@
 #define RD_CTR_BOTTOM_UI_HPP
 
 #include "backend/ctr_controls.hpp"
+#include "backend/ctr_gpu_wait.hpp"
 
 #include <rd/core/types.hpp>
 
@@ -98,6 +99,8 @@ class CtrBottomUi {
 
     BottomUiActions handle_touch(bool down, bool held, rd::u16 x, rd::u16 y, rd::u64 now_ms,
                                  bool in_race);
+    // Evaluate with the basic UI state populated, before collecting expensive timing/music data.
+    bool needs_debug_stats(const BottomUiTelemetry& t, rd::u64 now_ms) const noexcept;
     void update_telemetry(const BottomUiTelemetry& t, rd::u64 now_ms);
     void set_controls(const CtrControlMap& map) noexcept;
     bool is_remapping() const noexcept;
@@ -112,7 +115,8 @@ class CtrBottomUi {
     void show_save_error(rd::u64 now_ms) noexcept;
     bool needs_redraw() const noexcept;
     void consume_redraw() noexcept;
-    void draw() const;
+    BottomPass race_pass() const noexcept;
+    void draw(bool patch_debug = false) const;
 
   private:
     struct Impl;

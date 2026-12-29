@@ -4,6 +4,7 @@
 #include <rd/core/context.hpp>
 #include <rd/core/types.hpp>
 
+#include <array>
 #include <memory>
 
 namespace rd::enhanced {
@@ -48,6 +49,9 @@ class CtrRaceRendererPica {
     // Bake static track/car VBOs and pre-upload textures (including native HUD textures)
     // to VRAM with FCRAM fallback. Must be called OUTSIDE C3D_FrameBegin(...).
     bool ensure_track_ready(const rd::EngineContext& ctx, bool linear_filter);
+
+    // Share the native HUD's fitted .PAN colors only with a matching live overlay.
+    const std::array<rd::u32, 256>* panel_colors(const rd::EngineContext& ctx) const noexcept;
 
     // Build dynamic vertex batches and per-object MVP draw list (plus native PICA200 HUD,
     // circular wipe, and screen corners when draw_hud is true). When hud_on_bottom is true

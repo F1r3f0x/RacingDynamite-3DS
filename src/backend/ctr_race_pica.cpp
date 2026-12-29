@@ -971,6 +971,7 @@ struct CtrRaceRendererPica::Impl {
 
     rd::i32 cached_track_idx = -1;
     const rd::u8* cached_sheet0_ptr = nullptr;
+    const rd::u8* cached_panel_ptr = nullptr;
     rd::hal::Palette256 base_palette{};
     std::array<rd::enhanced::LutBlendEntry, 256> shd_blend{};
     std::array<std::array<uint8_t, 4>, 256> shd_blend_u8{};
@@ -1250,6 +1251,7 @@ struct CtrRaceRendererPica::Impl {
         last_page_id = -1;
         cached_track_idx = -1;
         cached_sheet0_ptr = nullptr;
+        cached_panel_ptr = nullptr;
         blends_valid = false;
         obj_is_weather.clear();
         obj_is_particle.clear();
@@ -2057,6 +2059,16 @@ void CtrRaceRendererPica::release_track_textures() {
     if (impl_ && impl_->cached_track_idx >= 0) impl_->clear_pages();
 }
 
+const std::array<rd::u32, 256>* CtrRaceRendererPica::panel_colors(const rd::EngineContext& ctx) const noexcept {
+    // The track's .PAN is immutable, but rain and lightning can change the
+    // surface palette. In that case let the overlay fit the current colors.
+    const auto& panel = ctx.world.raster.panel_lookup;
+    if (!impl_->blends_valid || panel.size() < 65536 || panel.data() != impl_->cached_panel_ptr ||
+        std::memcmp(impl_->base_palette.data(), ctx.primary_surface.palette.data(),
+                    sizeof(impl_->base_palette)) != 0) return nullptr;
+    return &impl_->pan_lut_rgba8;
+}
+
 bool CtrRaceRendererPica::ensure_track_ready(const rd::EngineContext& ctx, bool linear_filter) {
     if (!impl_->initialized || gpu::hung()) return false;
     const auto& w = ctx.world;
@@ -2088,6 +2100,7 @@ bool CtrRaceRendererPica::ensure_track_ready(const rd::EngineContext& ctx, bool 
         const auto& e = impl_->shd_blend[i];
         impl_->shd_blend_u8[i] = {pack_c8(e.add_r), pack_c8(e.add_g), pack_c8(e.add_b), pack_c8(e.mul)};
     }
+    impl_->cached_panel_ptr = w.raster.panel_lookup.data();
     rd::enhanced::fit_lut_blend_table(w.raster.panel_lookup, impl_->base_palette, impl_->pan_blend);
     impl_->pan_blend[0] = {0.0f, 0.0f, 0.0f, 1.0f};
     for (std::size_t i = 0; i < 256; ++i) {

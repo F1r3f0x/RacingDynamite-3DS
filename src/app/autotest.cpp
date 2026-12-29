@@ -61,6 +61,10 @@ bool CtrAutoTest::load_if_present(const char* cfg_path) {
             capture_enabled_ = (val != "0" && val != "false");
         } else if (key == "realtime") {
             realtime_ = val == "1" || val == "true";
+        } else if (key == "debug_tab") {
+            debug_tab_ = val == "1" || val == "true";
+        } else if (key == "results") {
+            results_test_ = val == "1" || val == "true";
         } else if (key == "out_dir" && !val.empty()) {
             out_dir_ = val;
         } else if (key == "track") {
@@ -89,6 +93,9 @@ const char* CtrAutoTest::stage_name() const noexcept {
         case Stage::wait_race_load: return "wait_race_load";
         case Stage::race_drive: return "race_drive";
         case Stage::pause: return "pause";
+        case Stage::check_race: return "check_race";
+        case Stage::results: return "results";
+        case Stage::results_live: return "results_live";
         case Stage::done: return "done";
     }
     return "unknown";
@@ -184,6 +191,14 @@ void CtrAutoTest::after_tick(rd::Engine& engine, const CtrVideoC3d& video, const
         write_report(ctx, video, audio, cd_audio, profile, false);
         finished_ = true;
         return;
+    }
+
+    if (ctx.platform.race_paused) {
+        pause_reached_ = true;
+        if (results_test_) {
+            write_failure(ctx, video, audio, cd_audio, profile, "Unexpected Pause before Results");
+            return;
+        }
     }
 
     // Let any active tap finish its release tick before advancing state machine.
@@ -349,10 +364,15 @@ void CtrAutoTest::after_tick(rd::Engine& engine, const CtrVideoC3d& video, const
                                 const auto path = out_dir_ + "/04_race_right.ppm";
                                 video.save_top_framebuffer_ppm(path.c_str(), true);
                             }
+                            if (debug_tab_ && capture_enabled_) {
+                                const auto path = out_dir_ + "/04_race_bottom.ppm";
+                                video.save_bottom_framebuffer_ppm(path.c_str());
+                            }
                             race_captured_ = true;
                         }
-                        queue_tap(KEY_START);
-                        stage_ = Stage::pause;
+                        // Pause would prepare the shared overlay before Results.
+                        if (!results_test_) queue_tap(KEY_START);
+                        stage_ = results_test_ ? Stage::check_race : Stage::pause;
                         stage_ticks_ = 0;
                     }
                 }
@@ -360,42 +380,105 @@ void CtrAutoTest::after_tick(rd::Engine& engine, const CtrVideoC3d& video, const
             break;
 
         case Stage::pause:
-            if (ctx.platform.race_paused != 0) {
-                pause_reached_ = true;
-                if (stage_ticks_ >= 5) {
-                    capture_frame(video, "05_pause.ppm", pica_enabled);
-                    profile_saved_ = profile.store(engine) && profile.verify_saved_settings();
-                    if (!audio.available() && cd_audio.audio_track_count() > 0 &&
-                        cd_audio.mixed_music_frames() == 0) {
-                        rd::hal::CdTrackInfo info{};
-                        if (cd_audio.query_track(2, info)) {
-                            const rd::i32 last = info.start_frame + info.length_frames - 1;
-                            const rd::i32 start = std::min(info.start_frame + 150, last);
-                            if (cd_audio.play_range(start, last)) {
-                                std::array<rd::i16, 4096> scratch{};
-                                for (int i = 0; i < 4; ++i) {
-                                    scratch.fill(0);
-                                    cd_audio.mix_into(scratch, audio.sample_rate());
-                                }
-                                cd_audio.stop();
-                            }
+            if (!ctx.platform.race_paused) {
+                if (stage_ticks_ >= 15 && stage_ticks_ % 15 == 0) queue_tap(KEY_START);
+                break;
+            }
+            if (stage_ticks_ < 5) break;
+            capture_frame(video, "05_pause.ppm", pica_enabled);
+            [[fallthrough]];
+
+        case Stage::check_race: {
+            profile_saved_ = profile.store(engine) && profile.verify_saved_settings();
+            if (!audio.available() && cd_audio.audio_track_count() > 0 &&
+                cd_audio.mixed_music_frames() == 0) {
+                rd::hal::CdTrackInfo info{};
+                if (cd_audio.query_track(2, info)) {
+                    const rd::i32 last = info.start_frame + info.length_frames - 1;
+                    const rd::i32 start = std::min(info.start_frame + 150, last);
+                    if (cd_audio.play_range(start, last)) {
+                        std::array<rd::i16, 4096> scratch{};
+                        for (int i = 0; i < 4; ++i) {
+                            scratch.fill(0);
+                            cd_audio.mix_into(scratch, audio.sample_rate());
                         }
+                        cd_audio.stop();
                     }
-                    if (!profile_saved_) {
-                        error_ = "Profile did not round-trip";
-                    } else if (realtime_ && (!pica_enabled_ || race_steps_ == 0 || bottom_draws_ < 2)) {
-                        error_ = "Race clock or bottom display did not advance";
-                    } else if (realtime_ && max_bottom_gap_ms_ > 500) {
-                        error_ = "Telemetry stalled for more than two refresh periods";
-                    } else if (realtime_ && audio.available() && min_sfx_blocks_ < 2) {
-                        error_ = "Low SFX queue after refill";
-                    }
-                    stage_ = Stage::done;
-                    write_report(ctx, video, audio, cd_audio, profile, error_.empty());
-                    finished_ = true;
                 }
-            } else if (stage_ticks_ >= 15 && stage_ticks_ % 15 == 0) {
-                queue_tap(KEY_START);
+            }
+            if (!profile_saved_) {
+                error_ = "Profile did not round-trip";
+            } else if (realtime_ && (!pica_enabled_ || race_steps_ == 0 || bottom_draws_ < 2)) {
+                error_ = "Race clock or bottom display did not advance";
+            } else if (realtime_ && max_bottom_gap_ms_ > (debug_tab_ ? 1200u : 500u)) {
+                error_ = debug_tab_ ? "Debug display stalled for more than 1200 ms"
+                                    : "Telemetry stalled for more than two refresh periods";
+            } else if (realtime_ && audio.available() && min_sfx_blocks_ < 2) {
+                error_ = "Low SFX queue after refill";
+            }
+            if (!results_test_ || !error_.empty()) {
+                stage_ = Stage::done;
+                write_report(ctx, video, audio, cd_audio, profile, error_.empty());
+                finished_ = true;
+                break;
+            }
+
+            auto& w = engine.context().world;
+            if (!pica_enabled || w.racers.size() < 2) {
+                write_failure(ctx, video, audio, cd_audio, profile, "Results test needs PICA and two racers");
+                break;
+            }
+            // Let the normal finish sequence run between capture/profile I/O
+            // and the first Results frame, including the camera and weather.
+            auto& first = w.racers[0];
+            first.completed_laps = 3;
+            first.has_quit_or_finished = 1;
+            first.finish_position = 1;
+            w.begin_finish();
+            w.finish_hud.age[0] = 0;
+            stage_ = Stage::results;
+            stage_ticks_ = 0;
+            break;
+        }
+
+        case Stage::results: {
+            const auto& board = ctx.world.results;
+            if (!presented || board.page != 1) break;
+            if (board.revealed == 0 && board.reveal_width == 319) {
+                // A later finisher must invalidate the already drawn board.
+                auto& second = engine.context().world.racers[1];
+                second.completed_laps = 3;
+                second.has_quit_or_finished = 1;
+                second.finish_position = 2;
+            } else if (board.revealed == 1 && board.reveal_width >= 140 && board.reveal_width < 240 &&
+                       board_pixels_.empty()) {
+                board_pixels_ = ctx.primary_surface.pixels;
+                capture_frame(video, "06_results_reveal.ppm", true);
+            } else if (board.revealed == 1 && board.reveal_width == 319) {
+                stage_ = Stage::results_live;
+                stage_ticks_ = 0;
+            }
+            break;
+        }
+
+        case Stage::results_live:
+            // Give both LCD buffers time to receive the settled overlay.
+            if (stage_ticks_ == 4) {
+                if (board_pixels_.empty() || board_pixels_ == ctx.primary_surface.pixels) {
+                    write_failure(ctx, video, audio, cd_audio, profile, "Second results row did not animate");
+                    break;
+                }
+                board_pixels_ = ctx.primary_surface.pixels;
+                capture_frame(video, "07_results.ppm", true);
+            } else if (stage_ticks_ == 180) {
+                if (board_pixels_ != ctx.primary_surface.pixels || !pica_enabled || !presented) {
+                    write_failure(ctx, video, audio, cd_audio, profile, "Results board did not stay stable");
+                    break;
+                }
+                capture_frame(video, "08_results_live.ppm", true);
+                stage_ = Stage::done;
+                write_report(ctx, video, audio, cd_audio, profile, true);
+                finished_ = true;
             }
             break;
 
@@ -458,6 +541,8 @@ void CtrAutoTest::write_report(const rd::EngineContext& ctx, const CtrVideoC3d& 
     std::fprintf(fp, "  \"track_index\": %ld,\n", static_cast<long>(ctx.world.track.index));
     std::fprintf(fp, "  \"race_ticks\": %d,\n", race_ticks_);
     std::fprintf(fp, "  \"realtime\": %s,\n", realtime_ ? "true" : "false");
+    std::fprintf(fp, "  \"debug_tab\": %s,\n", debug_tab_ ? "true" : "false");
+    std::fprintf(fp, "  \"results\": %s,\n", results_test_ ? "true" : "false");
     std::fprintf(fp, "  \"stereo_active\": %s,\n", stereo_active_ ? "true" : "false");
     std::fprintf(fp, "  \"race_steps\": %d,\n", race_steps_);
     std::fprintf(fp, "  \"bottom_draws\": %d,\n", bottom_draws_);

@@ -4,15 +4,25 @@
 #include <rd/core/hal/video.hpp>
 #include <rd/core/types.hpp>
 
+#include <array>
 #include <functional>
 #include <memory>
 #include <span>
 
 namespace rd::ctr {
 
+struct GpuWait;
+enum class BottomPass;
+
+struct HudUpload {
+    bool uploaded = false;
+    bool allocated = false;
+    bool fitted = false;
+};
+
 class CtrVideoC3d final : public rd::hal::IVideoOutput {
   public:
-    using BottomDrawFn = std::function<void()>;
+    using BottomDrawFn = std::function<void(bool patch)>;
 
     CtrVideoC3d();
     ~CtrVideoC3d() override;
@@ -30,21 +40,26 @@ class CtrVideoC3d final : public rd::hal::IVideoOutput {
     void set_bottom_drawer(BottomDrawFn fn);
     void set_suppress_present(bool suppress) noexcept;
     void clear_hud_overlay() noexcept;
-    void update_hud_overlay(const rd::hal::FrameView& frame, std::span<const rd::u8> panel_lookup);
+    // Both run during the synchronized race commit, after GPU work drains.
+    void prepare_hud_overlay();
+    HudUpload update_hud_overlay(const rd::hal::FrameView& frame, std::span<const rd::u8> panel_lookup,
+                                 const std::array<rd::u32, 256>* baked_colors);
     // False means there was no submission. Recover with software rendering
     // unless gpu_hung() is set, in which case all GPU work must stop.
     bool present_pica_race(const std::function<bool()>& prepare_async_fn,
                            const std::function<void()>& commit_sync_fn,
                            const std::function<void(float eye_slider, bool flip_vbo)>& draw_3d_fn,
-                           bool draw_hud, bool redraw_bottom = true, bool clear_color = true,
+                           bool draw_hud, BottomPass bottom, bool clear_color,
                            const std::function<void()>& post_submit_fn = {},
-                           const std::function<void()>& draw_bottom_hud_fn = {});
+                           const std::function<void()>& draw_bottom_hud_fn = {},
+                           GpuWait* wait = nullptr);
     void present_ui_only();
 
     void toggle_aspect() noexcept;
     void toggle_filter() noexcept;
     bool save_last_frame_ppm(const char* path) const;
     bool save_top_framebuffer_ppm(const char* path, bool right_eye = false) const;
+    bool save_bottom_framebuffer_ppm(const char* path) const;
     bool capture_framebuffers_to_log(const char* tag) const;
     bool last_frame_has_content() const noexcept;
 

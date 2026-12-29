@@ -43,6 +43,7 @@ RacingDynamite-3DS/
     │   ├── ctr_cd_audio.hpp/.cpp   # ICdAudio (ndsp Channel 1 + Core 1 Tremor OGG/WAV streamer)
     │   ├── ctr_cd_audio_stream.hpp # WAV checks and native PCM cursor
     │   ├── ctr_gpu_queue.hpp       # Shared GPU deadlines and texture transfers
+    │   ├── ctr_gpu_wait.hpp        # Bottom passes, tear guard reasons and timing summaries
     │   ├── ctr_log.hpp/.cpp        # Thread-safe, crash-safe SDMC logger + memory stats + terminate hook
     │   ├── ctr_menu_pica.hpp/.cpp  # PICA200 hardware 5-pass menu renderer (backdrop, panels, 3D cars, wipe)
     │   ├── ctr_profile.hpp/.cpp    # IGN_WIN.BTZ + GHOSTS/*.GST recoverable save/load
@@ -56,6 +57,7 @@ RacingDynamite-3DS/
     └── app/                        # 3DS entry point (mirrors upstream/port/apps/racing_dynamite)
         ├── autotest.hpp/.cpp       # Automated Azahar/3DS smoke & regression harness
         ├── race_pacing.hpp         # VBlank deltas and refill / redraw limits
+        ├── results_board.hpp       # Reuse indexed standings and replay row reveals
         └── main.cpp                # Startup checks, heap EngineContext, main loop, aptMainLoop()
 ```
 
@@ -88,6 +90,7 @@ RacingDynamite-3DS/
 - **PICA200 Hardware 3D Race Renderer + 60 FPS Interpolation (Phase 3C — Active)**: Reuses unmodified `rd::enhanced::{EnhancedClock, InterpolationState, TrackSeamStitcher, fit_lut_blend_table}` from `upstream/port/enhanced/src/` alongside `CtrRaceRendererPica` (`src/backend/ctr_race_pica.*` + `src/shaders/race3d.v.pica`). Sets `ctx->services.skip_software_race_render = true` (upstream `48a09f29` + `6a236ec0`) to skip software background/3D/HUD/wipe/corner/divider pixel work during races, Pause, and Results screens while keeping all HUD/RNG state updates bit-exact, coalesces immovable track chunks (unrotated and static rotated props, including seam stitches and static translucent `op == 19,20,23` geometry) into `2500×2500` spatial `WorldCell`s sharing one `world_mvp` uniform and bitmask-cached `frame_world_ibo[2]`, guards mutable core meshes (`skids`, `scenery_particles`, `weather.objects`) from baking, transforms instanced cars/props (including baked `op == 19,20,23` translucents) on the GPU via `mvp[4]` and the shared stereo and depth-bias uniform `clipOffset`, routes `op == 13` rain streaks and 1-vertex `op == 1,2,7` scenery particles through dedicated float fast paths, uploads race/translucent/HUD textures to VRAM (512 KiB reserve, linear FCRAM fallback), renders the authentic `.PAN`-blended race HUD, 60 FPS feathered elliptical wipe, and rounded corners natively on PICA200 (zero software HUD swizzle), composites Pause and Results `.PAN` overlays onto both Left & Right eyes over the 60 FPS Hor+ 3D scene, throttles bottom-screen redraws to dirty frames, and adapts `InterpolationState` snapshots by FPS on Old 3DS. If a menu or race cannot allocate resources or prepare a frame, request a software redraw on the next tick.
 - **Skid marks** use eight vertices per slot. The renderer tests groups of eight marks against both eyes and keeps the entire list for split-screen. It updates the visible index list in slot order only after the previous frame drains. The existing static buffer allocation covers all 700 marks.
 - **Frame pacing** — Use up to three VBlanks of elapsed time on both models. This allows at most two 28 ms physics steps. Refill up to three missing blocks toward four queued SFX blocks on every PICA race frame. Update telemetry within 250 ms and Debug within one second under load. Present pending changes independently of step count.
+- **Debug redraws** — Collect diagnostics once per second during active races. Reuse the bottom RGB565 target to repaint only changed text, then transfer the same target to the second LCD buffer. Touch, state changes, warnings and resume force full repaints. The detailed log works with any tab selected.
 - **GPU ownership** — Keep the private citro3d context layout in `ctr_video_c3d.cpp`. Bound GX completion and VBlank waits to three seconds. A timeout prevents submission and teardown from reusing in-flight GPU memory. Apply live texture filtering only during the synchronized commit. Ordinary frames rely on the single linear-heap flush in `C3D_FrameEnd(0)` before the queue runs. Separate DMA uploads still flush their staging buffers explicitly. Shared texture conversion pads an incomplete row with palette index zero.
 
 ---
@@ -129,6 +132,30 @@ All 6 racing actions can be remapped live via **Debug → Controls** on the bott
 ## 7. Verification
 
 Host CTest includes the engine and 3DS adapter tests. Azahar runs default to deterministic race stepping. Use `./dev test-3ds --realtime` to exercise VBlank pacing, interpolation, SFX queue depth and bottom redraws. Stereo mode requires distinct left and right captures. See [test intent](../src/md/app/autotest.md) for the isolated SD layout, asset staging and recovery rules.
+
+### Results board
+
+The 3DS adapter checks the current standings after the last camera update. On a change, the engine renders the complete board into its own indexed layer. During animation the adapter runs the original row blit against that layer. When the rows stop changing, the existing overlay remains ready for both eyes without another clear, CPU draw, hash or upload. Camera changes and physics continue independently. See the [rendering hook and invalidation rules](../src/md/app/runtime.md#results-board).
+
+The first synchronized race commit prepares the shared 512 KiB Pause and Results texture after the track has loaded. If linear memory is tight or allocation fails, the presenter retries on first use. The overlay borrows the native HUD's fitted colors when the track's panel lookup and live palette match. A weather change can require a separate fit. Each eye sees the same overlay through the existing frame-end cache flush.
+
+Run `./dev test-3ds --track 2 --results --race-ticks 260` for a scripted finish. Add `--realtime --debug-tab` to exercise the normal scheduler alongside bottom-screen updates. The test stages two finishers and runs the finish camera without opening Pause first. Omit `--results` to test Pause separately.
+
+### Reading GPU waits
+
+`./dev send <3DS_IP> --log` streams `STAT` and a companion `WAIT` line every two seconds during PICA races. The SD log skips both during normal play. `STAT` reports intervals between submissions in `ft`, the latest short FPS sample and recent frame costs. `WAIT` uses consecutive race submissions only. The state, tab and lap identify the longest interval, so counts can span a tab or state change.
+
+| Fields | Meaning |
+| --- | --- |
+| `n`, `past`, `busy`, `late` | Sample count, arrivals past VBlank, guards for a busy queue, and guards for an idle queue after a late arrival with a prior draw over 14.5 ms. `busy` takes precedence. Their two guard counts sum to `STAT`'s `tg` in uninterrupted race windows. |
+| `vb_us`, `gx_us`, `guard_us`, `max_gd` | Total microseconds in the normal VBlank wait and probe, draining a busy queue and waiting for an extra VBlank. Maximum GPU draw time is in milliseconds. Ordinary VBlank time includes spare frame budget. |
+| `full`, `patch`, `copy`, `dbg19`, `dbg25`, `after_dbg` | Full Debug repaints, changed-row passes and transfer-only frames. The next two fields count intervals over 19 and 25 ms ending with any of those passes. The last counts guards immediately following one. |
+| `peak`, `reason`, `peak_past`, `peak_*_us`, `submit_us`, `dbg`, `sim`, `build` | Longest interval in ms, guard reason, late arrival flag, individual waits and time from frame begin through commit and submission. The Debug pass, simulation and scene preparation (ms) belong to the current frame. |
+| `prev_gd`, `prev_dbg`, `stereo`, `t`, `b`, `c`, `db`, `lb` | Previous frame at that peak, whose GPU work was being checked. Draw time (ms), Debug pass, stereo flag, scene triangles, batches, candidate objects, dynamic blend and line blend triangles. |
+
+During a standings display, `BOARD` counts simulation ticks that rebuilt the layer (`rebuild`), animated the existing layer (`reveal`) or retained the settled overlay (`reuse`). Each corresponding `_us` field is the mean CPU time from the last viewport callback through tick completion for that category. It includes any remaining HUD work and excludes GPU upload and waits. Interpolation-only frames have no simulation tick, so these counts can differ from `WAIT n`.
+
+`[ENTRY] Results` records the first submission that opens Results, even when another frame sets the `WAIT` peak. The next heartbeat reports its submission interval (`frame_ms`), simulation, post-viewport HUD work, scene preparation and individual waits. `overlay_us` is part of `submit_us` and includes any first-use setup. On a normal Snake Island finish, look for `upload=1 alloc=0 fit=0`. This means the presenter converted the overlay using existing texture storage and colors.
 
 ## 8. Status & Roadmap
 

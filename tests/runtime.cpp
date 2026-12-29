@@ -1,6 +1,8 @@
 #include "app/race_pacing.hpp"
+#include "app/results_board.hpp"
 #include "backend/ctr_backend.hpp"
 #include "backend/ctr_bottom_ui.hpp"
+#include "backend/ctr_gpu_wait.hpp"
 #include "race/race_display.h"
 
 #include <3ds.h>
@@ -140,6 +142,138 @@ void test_pacing(unsigned periods) {
     assert(RacePacing::refresh_ui(2, true, false, 0));
 }
 
+void test_results_board() {
+    using Cache = rd::ctr::ResultsBoardCache;
+    using Pass = Cache::Pass;
+    Cache cache;
+    auto ctx = std::make_unique<rd::EngineContext>();
+    auto& w = ctx->world;
+    auto& r = w.results;
+    auto& pixels = ctx->primary_surface.pixels;
+    ctx->services.skip_software_race_render = true;
+    ctx->primary_surface.resize(320, 200);
+    w.settings.screen_size = 0;
+    w.raster.view_count = 1;
+    w.raster.result_layer.assign(320 * 480, 33);
+    std::vector<rd::u8> lut(65536);
+    for (unsigned i = 0; i < lut.size(); ++i) lut[i] = i >> 8;
+    ctx->renderer_2d.set_render_lookup(lut.data());
+    w.players.resize(2);
+    w.racers.resize(2);
+    w.racers[0].has_quit_or_finished = 1;
+    w.racers[0].finish_position = 1;
+    r.page = 1;
+
+    auto step = [&](Pass expected, bool ok = true) {
+        const int page = r.page;
+        for (int view = 0; view < w.raster.view_count; ++view) {
+            assert(r.page == page);
+            cache.on_viewport(*ctx, view);
+        }
+        const bool hit = expected == Pass::reveal || expected == Pass::reuse;
+        assert(r.page == (hit ? 0 : page));
+        assert(cache.finish_tick(*ctx, ok) == (ok ? expected : Pass::bypass));
+        assert(r.page == page);
+    };
+    auto check_reveal = [&](unsigned mask, int position) {
+        std::vector<rd::u8> expected(320 * 200);
+        rd_results_blit(w.raster.result_layer.data(), expected.data(), lut.data(), 320, 200,
+                        r.page, w.settings.game_mode, mask, position, r.reveal_width);
+        step(Pass::reveal);
+        assert(pixels == expected);
+    };
+    step(Pass::rebuild);
+    w.racers[1].race_time_snapshot += 1;
+    w.racers[1].finish_position = 2;
+    r.cycle_camera();
+    r.reveal_width = 150;
+    check_reveal(1, 0);
+    const auto first = pixels;
+    step(Pass::reuse);
+    assert(pixels == first);
+    w.racers[1].has_quit_or_finished = 1;
+    w.racers[1].finish_position = 2;
+    step(Pass::rebuild);
+    r.revealed = 1;
+    check_reveal(3, 1);
+    assert(pixels != first);
+    w.racers[1].race_time_snapshot += 1;
+    step(Pass::rebuild);
+    w.players[0].driver_name[0] = 'A';
+    step(Pass::rebuild);
+    w.settings.language_id = 2;
+    step(Pass::rebuild);
+    r.page = 3;
+    step(Pass::rebuild);
+    r.page = 5;
+    step(Pass::rebuild);
+    ++r.scores[0];
+    step(Pass::rebuild);
+    w.raster.view_count = 2;
+    step(Pass::reuse, false);
+    step(Pass::rebuild);
+    w.timing.merged_view = true;
+    w.raster.view_count = 1;
+    step(Pass::rebuild);
+    r.visible = false;
+    step(Pass::bypass);
+    r.visible = true;
+    step(Pass::rebuild);
+    ctx->platform.race_paused = 1;
+    step(Pass::bypass);
+    ctx->platform.race_paused = 0;
+    r.page = 7;
+    step(Pass::bypass);
+    r.page = 1;
+    w.settings.game_mode = 3;
+    step(Pass::rebuild);
+    r.revealed = 4;
+    check_reveal(3, 1);
+    w.settings.game_mode = 1;
+    w.racers.resize(1);
+    w.replay.opponent.records.resize(1);
+    w.replay.opponent.centiseconds = 800;
+    r.revealed = 1;
+    w.timing.seconds = 7;
+    step(Pass::rebuild);
+    w.timing.seconds = 8;
+    check_reveal(3, 1);
+    r.exit = rd::RaceWorldState::Results::quit;
+    step(Pass::bypass);
+}
+
+void test_gpu_waits() {
+    using namespace rd::ctr;
+    // A busy queue wins even if the CPU was late too. Keep the threshold strict.
+    assert(classify_guard(false, false, 0.0f) == TearGuard::busy);
+    assert(classify_guard(false, true, 20.0f) == TearGuard::busy);
+    assert(classify_guard(true, false, 20.0f) == TearGuard::none);
+    assert(classify_guard(true, true, 14.5f) == TearGuard::none);
+    assert(classify_guard(true, true, 14.51f) == TearGuard::late);
+
+    GpuWaitWindow w{};
+    const GpuScene debug{BottomPass::redraw, true, 5100, 83, 47, 120, 2};
+    w.record({false, TearGuard::none, 6.1f, 100}, {}, 19.0, BottomPass::redraw, 0, 1, 1, "Race", "Debug");
+    w.record({true, TearGuard::busy, 16.2f, 0, 75, 200, 33},
+             debug, 33.5, BottomPass::skip, 8, 3, 2, "Race", "SwapUI");
+    w.record({true, TearGuard::late, 17.5f, 0, 0, 220}, {}, 25.0, BottomPass::patch, 7, 2, 3, "Race", "Debug");
+    w.record({true, TearGuard::none, 9.0f}, debug, 26.0, BottomPass::transfer, 4, 1, 3, "Paused", "Debug");
+    assert(w.count == 4 && w.past_vblank == 3);
+    assert(w.busy_guards == 1 && w.late_guards == 1 && w.guards_after_debug == 1);
+    assert(w.debug_full == 1 && w.debug_patches == 1 && w.debug_copies == 1);
+    assert(w.debug_over19 == 2 && w.debug_over25 == 1);
+    assert(w.vblank_ticks == 100 && w.queue_ticks == 75 && w.guard_ticks == 420);
+    assert(w.peak_ms == 33.5 && w.lap == 2 && w.sim_ms == 8 && w.build_ms == 3);
+    assert(w.peak.guard == TearGuard::busy && w.peak.submit_ticks == 33);
+    assert(w.peak.draw_ms == 16.2f && w.max_draw_ms == 17.5f);
+    assert(w.previous.debug == BottomPass::redraw && w.previous.stereo && w.previous.candidates == 47);
+    assert(w.debug == BottomPass::skip && !std::strcmp(w.tab, "SwapUI") && !std::strcmp(w.state, "Race"));
+    w = {};
+    w.record({}, debug, 16.7, BottomPass::skip, 0, 1, 3, "Race", "Debug");
+    assert(w.count == 1 && !w.busy_guards && !w.late_guards && !w.debug_full);
+    assert(w.previous.debug == BottomPass::redraw && w.peak_ms == 16.7 && w.guard_ticks == 0);
+}
+
 } // namespace
 
 int main() {
@@ -152,6 +286,8 @@ int main() {
     test_keyboard(true);
     test_keyboard(false);
     test_touch();
+    test_results_board();
+    test_gpu_waits();
     for (unsigned periods : {0u, 1u, 2u, 3u}) test_pacing(periods);
     rd::ctr::BottomUiTelemetry t{};
     for (int rank : {0, 1, 2, 8}) {

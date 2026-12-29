@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -114,6 +115,8 @@ def run_single_track(
     max_ticks: int,
     timeout: int,
     realtime: bool = False,
+    debug_tab: bool = False,
+    results: bool = False,
 ) -> tuple[bool, dict, dict[str, dict[str, float | int]], list[str]]:
     cfg_path = app_dir / "autotest.cfg"
     sd_out = app_dir / "autotest"
@@ -136,6 +139,8 @@ def run_single_track(
                 f"race_ticks={race_ticks}\n"
                 f"max_ticks={max_ticks}\n"
                 f"realtime={int(realtime)}\n"
+                f"debug_tab={int(debug_tab)}\n"
+                f"results={int(results)}\n"
                 "capture=1\n"
                 "out_dir=sdmc:/3ds/RacingDynamite/autotest\n"
             )
@@ -177,12 +182,38 @@ def run_single_track(
     if debug_log_sd.is_file():
         shutil.copy2(debug_log_sd, out_dir / "debug.log")
 
-    expected_shots = ["01_lang", "02_intro", "03_menu", "04_race", "05_pause"]
+    expected_shots = ["01_lang", "02_intro", "03_menu", "04_race"]
     if report.get("stereo_active"):
         expected_shots.append("04_race_right")
+    if debug_tab:
+        expected_shots.append("04_race_bottom")
+    if results:
+        expected_shots.extend(("06_results_reveal", "07_results", "08_results_live"))
+    else:
+        expected_shots.append("05_pause")
     optional_shots = ["03b_car_select"]
     shot_stats: dict[str, dict[str, float | int]] = {}
     failures: list[str] = []
+    if debug_tab or results:
+        log = debug_log_sd.read_text(encoding="utf-8", errors="replace") if debug_log_sd.is_file() else ""
+    if debug_tab:
+        if "[UI] tab -> Debug" not in log:
+            failures.append("Debug tab selection missing from debug.log")
+        # At least two full seconds must elapse after the first scheduled update.
+        if report.get("race_ticks", 0) >= 300:
+            waits = [line for line in log.splitlines() if "[WAIT] Race tab=Debug " in line]
+            for key in ("n", "patch", "copy"):
+                if not any(re.search(rf"\b{key}=[1-9]\d*\b", line) for line in waits):
+                    failures.append(f"Missing nonzero {key} in Debug GPU wait samples")
+    if results:
+        # Only the first entry can prove that first use avoided setup work.
+        entry = next((line for line in log.splitlines() if "[ENTRY] Results " in line), "")
+        if not {"upload=1", "alloc=0", "fit=0"}.issubset(entry.split()):
+            failures.append("Expected first [ENTRY] Results sample with upload=1 alloc=0 fit=0")
+        boards = [line for line in log.splitlines() if "[BOARD]" in line]
+        for key in ("rebuild", "reveal", "reuse"):
+            if not any(re.search(rf"\b{key}=[1-9]\d*\b", line) for line in boards):
+                failures.append(f"Missing nonzero {key} in Results board samples")
 
     for stem in expected_shots:
         ppm = sd_out / f"{stem}.ppm"
@@ -191,6 +222,8 @@ def run_single_track(
             continue
         stats = inspect_ppm(ppm)
         shot_stats[stem] = stats
+        if stem == "04_race_bottom" and (stats["width"], stats["height"]) != (320, 240):
+            failures.append(f"{stem} has dimensions {stats['width']}x{stats['height']} (expected 320x240)")
         png = out_dir / f"{stem}.png"
         convert_ppm_to_png(ppm, png)
         if stats["mean_rgb"] <= 2.0 or stats["unique_colors"] <= 8:
@@ -209,11 +242,19 @@ def run_single_track(
     if "04_race_right" in shot_stats and "04_race" in shot_stats:
         if (sd_out / "04_race_right.ppm").read_bytes() == (sd_out / "04_race.ppm").read_bytes():
             failures.append("stereo race captures have identical left and right eyes")
+    if "07_results" in shot_stats and "08_results_live" in shot_stats:
+        # The 3DS checks that the indexed overlay stayed identical across these two shots.
+        if (sd_out / "07_results.ppm").read_bytes() == (sd_out / "08_results_live.ppm").read_bytes():
+            failures.append("Results background did not change")
 
     if not report.get("boot_ok"):
         failures.append("boot_ok is false")
     if report.get("realtime", False) != realtime:
         failures.append(f"realtime={report.get('realtime')} != expected {realtime}")
+    if report.get("debug_tab", False) != debug_tab:
+        failures.append(f"debug_tab={report.get('debug_tab')} != expected {debug_tab}")
+    if report.get("results", False) != results:
+        failures.append(f"results={report.get('results')} != expected {results}")
     if not report.get("passed"):
         failures.append(f"autotest reported passed=false (stage={report.get('stage')}, error={report.get('error')})")
     if report.get("load_error"):
@@ -232,7 +273,9 @@ def run_single_track(
         failures.append(f"race_ticks={report.get('race_ticks')} < {race_ticks}")
     if float(report.get("peak_speed", 0.0)) <= 5.0:
         failures.append(f"peak_speed={report.get('peak_speed')} (expected > 5.0)")
-    if not report.get("pause_reached"):
+    if results and report.get("pause_reached") is not False:
+        failures.append("Expected Results without Pause")
+    elif not results and not report.get("pause_reached"):
         failures.append("pause_reached is false")
     if int(report.get("presents", 0)) < 20:
         failures.append(f"presents={report.get('presents')} (expected >= 20)")
@@ -336,10 +379,20 @@ def main(argv: list[str]) -> int:
         help="Exercise normal race frame pacing and interpolation during scripted play",
     )
     parser.add_argument(
+        "--debug-tab",
+        action="store_true",
+        help="Tap Debug at race start and verify its bottom-screen capture",
+    )
+    parser.add_argument(
+        "--results",
+        action="store_true",
+        help="Skip Pause and check Results entry, two scripted finishes, row animation and live background",
+    )
+    parser.add_argument(
         "--race-ticks",
         type=int,
         default=60,
-        help="Number of race ticks to drive before pausing (default: 60)",
+        help="Number of race ticks to drive before Pause or the scripted finish (default: 60)",
     )
     parser.add_argument(
         "--max-ticks",
@@ -386,7 +439,7 @@ def main(argv: list[str]) -> int:
     if not args.all_tracks:
         ok, _report, _shots, failures = run_single_track(
             rom, azahar, sdmc, app_dir, args.out, args.track,
-            args.race_ticks, args.max_ticks, args.timeout, args.realtime,
+            args.race_ticks, args.max_ticks, args.timeout, args.realtime, args.debug_tab, args.results,
         )
         if not ok:
             print("\nRESULT: FAIL", file=sys.stderr)
@@ -401,7 +454,7 @@ def main(argv: list[str]) -> int:
     for t in range(7):
         ok, report, _shots, failures = run_single_track(
             rom, azahar, sdmc, app_dir, args.out / f"track_{t}", t,
-            args.race_ticks, args.max_ticks, args.timeout, args.realtime,
+            args.race_ticks, args.max_ticks, args.timeout, args.realtime, args.debug_tab, args.results,
         )
         summary_rows.append((t, ok, report, failures))
         if not ok:
