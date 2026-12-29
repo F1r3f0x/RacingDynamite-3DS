@@ -41,7 +41,8 @@ cd RacingDynamite-3DS
 | `./dev send <3DS_IP> [--log]` | Build `RacingDynamite.3dsx` and send it over Wi-Fi via `3dslink` (`--log` streams live logs to `build/3ds-device.log` and `SELECT+X` / `'s'+Enter` screenshots to `build/3ds-screenshots/`) |
 | `./dev logs` | Listen on TCP `17491` for live 3DS logs & screenshots without re-uploading (`build/3ds-device.log`, `build/3ds-screenshots/`) |
 | `./dev test-3ds` | Build `RacingDynamite.3dsx` and run the automated Azahar smoke/regression test (saves `build/test-3ds/{report.json,*.png}`) |
-| `./dev test-host` | Build `upstream/port` natively with `-DRD_SOFT_EXT80=ON -DRD_FORCE_PORTABLE_U128=1` and run asset-free CTest suites |
+| `./dev test-3ds --realtime --all-tracks` | Drive all seven tracks using normal race timing and check telemetry, audio queues and stereo captures when enabled |
+| `./dev test-host` | Run the upstream engine and 3DS adapter tests under ASan and UBSan in `build/host-tests/` with portable SoftExt80 |
 | `./dev prepare-assets <SRC> [--azahar \| --out DIR]` | Extract and validate retail Ignition `data/` and `music/` from a GOG install, `game.gog`/ISO, or `data/` folder |
 | `./dev update-upstream` | Pull the latest `master` into the `upstream/` submodule (refuses if dirty) |
 | `./dev editor` | Copy `devkitARM` and `libctru` from the container into `.editor-sdk/` for IDE IntelliSense |
@@ -59,6 +60,8 @@ Use `./dev prepare-assets` to extract and validate retail game data (and OGG/WAV
 ./dev prepare-assets "/path/to/GOG/Ignition" --out /run/media/$USER/3DS/3ds/RacingDynamite
 ```
 
+Keep the source separate from the destination. The importer needs room for a temporary copy of the game data and any music it imports. It validates the staged data before switching directories. Use `--force` to drop extra files from the installed `data/` directory. If an installation is interrupted, check for `.data.previous` or `.music.previous` before retrying.
+
 Target directory layout:
 
 ```text
@@ -73,9 +76,15 @@ sdmc:/3ds/RacingDynamite/
 - **Audio**: Requires `sdmc:/3ds/dspfirm.cdc` (dumped from real 3DS hardware via Rosalina/DSP1) for `ndsp` SFX and music playback on both real hardware and Azahar; the app falls back to silent mode automatically if absent.
 - **Testing targets**: Both real 3DS hardware (SD card or Homebrew Launcher network loader via `3dslink`) and Linux emulators (**Azahar** / **Citra**).
 
+Settings, ghosts and control bindings use a temporary file and a recoverable backup. Leave any `.bak` files in place so the game can recover a missing save on the next launch. Check the SD card and free space if a save warning appears.
+
+To measure rendering work later in a race, run `./dev test-3ds --track 4 --race-ticks 2000`. The renderer skips off-screen groups of skid marks and shares vertex calculations between stereo and depth bias. Compare CPU preparation time and triangle counts in `report.json` with the same track, model and 3D slider setting. See the [performance measurements](docs/roadmap.md#race-rendering-performance) for results and hardware limits.
+
+Automated runs use a separate test profile. The runner leaves an existing `autotest.cfg` untouched and stops if it finds one.
+
 ## Controls
 
-Default profile uses Ignition's analog **Joystick Mode 1** so menus, triggers, and driving work out of the box:
+Fresh profiles use **Joystick Mode 1**. Release A or B before answering a confirmation prompt. Holding the button that opened Restart or Quit can no longer confirm it.
 
 | 3DS Input | Racing (Default — Remappable) | Menus / Pause / Results |
 | :--- | :--- | :--- |

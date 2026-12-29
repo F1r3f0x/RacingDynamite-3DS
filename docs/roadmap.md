@@ -4,22 +4,49 @@ Current status and phased delivery plan for the Nintendo 3DS port. For system de
 
 ## Current State
 
+### Race rendering performance
+
+Azahar in Old 3DS mode averaged **11.8% less CPU time preparing race scenes** across all seven tracks with `--realtime --all-tracks` (0.630 → 0.556 ms per frame). Each track ran for 353 race frames and 211 physics steps in both builds. The race and pause captures matched pixel for pixel. On New 3DS with the 3D slider at 80%, Track 4 took 0.795 → 0.724 ms per frame over 1,200 real-time frames and 717 steps.
+
+Longer runs let the 700-slot skid ring fill up. The renderer now shares vertices along each tire strip and skips groups outside both eyes' view. The table compares the working tree before and after the rendering changes with `./dev test-3ds --track N --race-ticks 2000` and fixed 28 ms steps. Repeats can differ in driving or animation, so each pair below matched on peak speed and race and pause captures, including both race views in stereo.
+
+| Azahar model | Track | CPU preparation (ms/frame) | Triangles per scene | Reduction in triangles |
+| --- | ---: | ---: | ---: | ---: |
+| Old 3DS | 0 | 0.495 → 0.430 | 2,906 → 2,083 | 28.3% |
+| Old 3DS | 2 | 0.515 → 0.451 | 4,521 → 3,796 | 16.0% |
+| Old 3DS | 4 | 0.586 → 0.527 | 3,674 → 2,355 | 35.9% |
+| New 3DS, stereo | 4 | 0.591 → 0.531 | 3,844 → 2,525 | 34.3% |
+
+`race_avg_pica_ms` now includes the CPU work to commit staged geometry after the GPU drains. The earlier timer ended after preparation. `race_avg_pica_tris` counts the scene once, even when both eyes replay it. In the 2,000-step runs, average frame times stayed within 0.01 ms of the baseline under VBlank pacing. Physical consoles still need a full-race check for missed frames, skid visibility after the ring wraps and texture updates under heavy weather.
+
+### Reliability and regression coverage
+
+- Saves, ghost files, controls and texture-cache entries now use checked replacement with backup recovery. The asset importer rejects overlapping paths and validates a staged installation before switching trees.
+- The input adapter samples once per outer frame. New confirmation prompts require a fresh press. Keyboard confirmation commits a distinct Enter event. Bottom-screen position uses the same rank as the top HUD.
+- Both models preserve a full two-VBlank interval with bounded 28 ms physics catch-up. PICA races top up the SFX queue every frame and submit changed telemetry even during catch-up. CD playback advances at the file's native rate. Shutdown detaches the music worker before closing ndsp.
+- Menu and race preparation failures trigger software fallback. A shared three-second deadline protects GPU waits. Partial texture rows are padded, and cached menu textures follow live filter changes.
+- `./dev test-host` runs 18 asset-independent upstream suites and six 3DS port suites. CI builds the port tests alongside its selected engine suites. The 3DS application now keeps the requested `-O3` after inherited options.
+- Use `./dev test-3ds --realtime --all-tracks` to check normal pacing. The report includes tick and presentation counts, the maximum bottom-screen gap and minimum SFX queue depth after refilling. Stereo races require distinct left and right images. The default remains deterministic stepping.
+- **Hardware follow-up** — Check Old 3DS frame times and battery impact of bounded GPU polling, audio continuity under load, HOME and lid-close resume, SD recovery, remapping and 3D slider transitions. Run a full race through results and a second race in the same process.
+
+### Port milestones
+
 - **Upstream submodule (`upstream/`)**: Tracks `https://github.com/F1r3f0x/RacingDynamite.git` (`master` @ `851b613a`). Contains the unmodified Windows C89 oracle (`upstream/decomp/`), OS-free C++20 `rd_core` (with ARM32/newlib portability fixes, portable 64-bit-limb `u128` fallback for `SoftExt80`, bit-exact ground/wheel/spatial-scan optimizations, opt-in `skip_software_race_render` — including Pause & Results overlays — `skip_software_menu_3d`, `MenuState::locked_graphics_mask`, `LisaSystem::set_skip_render_only_grid_links()` synced automatically with `skip_software_race_render`, single-pass zero-callback `publish_particle()`, zero-copy in-place `weather_c` particle updates, stripped redundant non-FP `volatile` across hot generated C units, hoisted/16-bit software audio mixer loop, incremental `InterpolationState::capture_snapshot()` with `832ab4ba` 2-tick lag fix, and `AudioEngine::advance_voices()` + read-only voice accessors for hardware DSP mixers), and test suite (`upstream/tests/`, `upstream/port/tests/`).
-- **Phase 0**: Complete (`librd_core.a` cross-compiles cleanly for 3DS; `18/18` asset-free host CTest suites pass).
+- **Phase 0**: Complete (`librd_core.a` cross-compiles cleanly for 3DS; `18/18` asset-free upstream suites and six port suites pass).
 - **Phase 1**: Verified (`build/3ds/RacingDynamite.3dsx` passes `./dev test-3ds` end-to-end across Language Select, Intro, 3D Menu, Single Race Canada, and Pause; verified on real Old 3DS hardware at 10–20 FPS). With native ARM11 VFPv2 hardware `double` (`-DRD_SOFT_EXT80=OFF`, `RD_USE_SOFT_EXT80=0`), `-O3 -flto=auto`, and upstream bit-exact `Sim` optimizations (`2cd90e7a`), emulated New 3DS race tick time dropped from `684.1 ms` (~1.5 FPS) to **`32.99 ms` (~30.3 FPS, max `35.16 ms`)**: `Sim=2.70 ms`, `Rnd=17.97 ms`, `GPU=12.32 ms`, `29865 KiB` min LinRAM free.
-- **Phase 2**: Complete & pushed (`ea029bf`) — verified in Azahar (New 3DS and Old 3DS) with hardware-mixed dual-channel `ndsp` audio (`CtrAudio` Channel `0` SFX + `CtrCdAudio` Channel `1` Core 1 Tremor/WAV music streamer via `APT_SetAppCpuTimeLimit(30)`), `CtrProfile` (`IGN_WIN.BTZ` + `GHOSTS/*.GST`), and `texture_cache` VFS. Offloading music to Core 1 + Channel `1` cut Old 3DS Core 0 audio time by **10.7×** (`7.66 ms` → **`0.71 ms`**).
+- **Phase 2**: Complete & pushed (`ea029bf`) — verified in Azahar (New 3DS and Old 3DS) with dual-channel `ndsp` audio (`CtrAudio` Channel `0` SFX + `CtrCdAudio` Channel `1` Core 1 Tremor/WAV music streamer via `APT_SetAppCpuTimeLimit(30)`), `CtrProfile` (`IGN_WIN.BTZ` + `GHOSTS/*.GST`), and `texture_cache` VFS. Offloading music to Core 1 + Channel `1` cut Old 3DS Core 0 audio time by **10.7×** (`7.66 ms` → **`0.71 ms`**).
 - **Phase 3 (Complete & Verified in Azahar Old 3DS; ready for real hardware playtest)**:
   - **3A (GPU Upload Optimization & Split Profiling)**: Optimized `CtrVideoC3d` (palette caching, 32-bit packed 4-pixel RGB565 conversion, full power-of-2 height `C3D_SyncDisplayTransfer` matching Phase 1's hardware-verified path) and split `GPU` (`Conv` vs `Sync`) and `Rnd` (`Lisa` vs `HUD`).
   - **3B (`citro2d` Touch Companion UI, Native Bottom HUD & Branding)**: Replaced the monochrome bottom console with `CtrBottomUi` featuring a 4-icon left sidebar (**Swap UI** moving Ignition's native PICA200 race HUD to the bottom screen while keeping the rally turn sign on top, **Telemetry** showing live speed/RPM/gear/lap times and forcing HUD to top, **Debug** with git commit/compile date, expanded stats, Aspect/Filter toggles, and interactive Controls Remapper, and **Credits** with embedded port icon, GitHub/author links, and thanks to UDS & Virgin Interactive), plus `.smdh` Homebrew Launcher icon (`assets/icon48.png`), embedded `.t3x` art (`assets/icon64.png`, `assets/logo_banner.png`), and native `swkbd` for driver name entry.
-  - **3C (PICA200 Hardware 3D Race Renderer + 60 FPS `EnhancedClock`/`InterpolationState` + Hardware `ndsp` SFX + Diagnostics)**: Implemented `CtrRaceRendererPica` (`src/backend/ctr_race_pica.*`, `src/shaders/race3d.v.pica`) reusing unmodified `upstream/port/enhanced/src/{enhanced_clock,interpolation,lut_blend,track_seam_stitcher}.cpp` with GPU-side `mvp[4]` + `zBias` vertex shader transforms, coarse `2500×2500` spatial `WorldCell`s coalescing static opaque/cutout/stitch/translucent (`op == 19,20,23`) geometry under one shared `world_mvp`, instanced `BakedMesh` for cars/props (`static_vbo` ~3 MiB + shrunk `dyn_vbo` 320 KiB × 2), VRAM race/translucent/HUD textures (512 KiB reserve, FCRAM fallback), native PICA200 `.PAN`-blended race HUD + 60 FPS feathered elliptical wipe + rounded corners, upstream `skip_software_race_render` (`48a09f29`), true hardware `ndsp` multi-channel SFX on channels `2..9` @ `44100 Hz` via upstream `AudioEngine::advance_voices()` (`55e75074`), throttled bottom-screen redraws, adaptive Old 3DS interpolation skip, GPU-idle-first `prepare_fn()` + 3 s `[GPU_HANG]` watchdog, and crash-safe `CtrLog` diagnostics (`tools/send_3ds.py` / `./dev send <3DS_IP> --log`). Real Old 3DS full-lap run prior to world-cell/translucent/hw-SFX reached **25.9–55.3 FPS** with zero hangs (`3,068` presents); on emulated **Old 3DS** after world cells + baked translucents + hardware `ndsp` SFX, `PICA200 build` dropped to **`0.98 ms`** (`181–282` batches, `24/24` pages in VRAM), `Rnd=0.014 ms`, `GPU Conv=0.00 ms`, `Aud=0.102 ms` (`max=1.163 ms`, **44.1 kHz**), `Min LinRAM=8147 KiB free`.
+  - **3C (PICA200 rendering, interpolation and diagnostics)** — Menu and race renderers use double-buffered dynamic geometry and shared stereo depth. Static track meshes are grouped into world cells. Frame preparation overlaps the previous GPU submission. Channel 0 carries the software-mixed SFX stream at 22.05 kHz on Old 3DS and 44.1 kHz on New 3DS. Channel 1 uses a 12-buffer music ring. The measurements below document successive implementations, including the earlier per-voice DSP experiment.
 
-## Phases
+## Phase history
 
 ### Phase 0 — Core Cross-Compile *(Complete)*
 - `upstream/` submodule linked to `F1r3f0x/RacingDynamite` (`7245fb85`).
 - ARM32/newlib portability fixes, portable 64-bit-limb `u128` fallback in `SoftExt80`, and `RD_BUILD_CORE_ONLY` upstreamed cleanly.
 - `build/3ds/upstream/port/librd_core.a` builds (`ELF32` `ARM` `v6K`, `VFPv2` hard-float, `devkitARM` 16.1.0, `RD_SOFT_EXT80=ON`) via `./dev build-core`.
-- Host tests pass **18/18** asset-free CTest suites with `-DRD_SOFT_EXT80=ON -DRD_FORCE_PORTABLE_U128=1` via `./dev test-host`.
+- Host tests pass **18/18** asset-free upstream CTest suites with `-DRD_SOFT_EXT80=ON -DRD_FORCE_PORTABLE_U128=1` via `./dev test-host`.
 
 ### Phase 1 — Bootable `.3dsx` & Core Bring-Up *(Verified)*
 - Added `RacingDynamite` executable + `ctr_generate_smdh` + `ctr_create_3dsx` targets to root `CMakeLists.txt` and `./dev build` / `./dev emu` / `./dev send <3DS_IP>` / `./dev test-3ds`.

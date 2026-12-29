@@ -11,7 +11,7 @@ Key subtleties across this module:
 Formal design and status live in [docs/architecture.md](../../docs/architecture.md) and [docs/roadmap.md](../../docs/roadmap.md).
 
 ## File Index
-- [app/autotest.md](app/autotest.md): automated Azahar/3DS smoke & regression harness (`autotest.cfg`)
-- [app/runtime.md](app/runtime.md): entry point, memory/stack rules, main loop, and profile saves
-- [backend/hal.md](backend/hal.md): libctru HAL implementations (clock, VFS, input, ndsp audio, music, debug logging)
-- [backend/video.md](backend/video.md): dual-screen citro3d presentation, PICA200 3D race renderer, and GPU menu renderer (`ctr_menu_pica.*`)
+- [app/autotest.md](app/autotest.md): automated Azahar/3DS harness, host tests under `tests/` including `renderer_skid.cpp`, and asset staging
+- [app/runtime.md](app/runtime.md): entry point, memory/stack rules, `race_pacing.hpp`, main loop and profile saves
+- [backend/hal.md](backend/hal.md): libctru HAL implementations (clock, VFS, input, ndsp audio, `ctr_cd_audio_stream.hpp`, `ctr_save.*`, debug logging)
+- [backend/video.md](backend/video.md): dual-screen citro3d presentation, PICA200 3D race renderer, and GPU menu renderer, `ctr_gpu_queue.hpp`, `ctr_skid_ring.hpp` and `ctr_texture_page.hpp`

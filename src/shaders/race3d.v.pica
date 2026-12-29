@@ -3,8 +3,8 @@
 ; Uniforms
 .fvec tintClr
 .fvec mvp[4]
-.fvec zBias
-.fvec stereo
+; (stereo slope, stereo constant, signed depth bias, zero)
+.fvec clipOffset
 
 ; Constants (0, 1, 1/1024, 0)
 .constf myconst(0.0, 1.0, 0.0009765625, 0.0)
@@ -24,12 +24,11 @@
 	dp4 r0.y, mvp[1], inpos
 	dp4 r0.z, mvp[2], inpos
 	dp4 r0.w, mvp[3], inpos
-	mul r1.x, zBias.x, r0.w
-	add r0.z, r0.z, r1.x
-	mul r1.y, stereo.x, r0.w
-	add r0.y, r0.y, r1.y
-	add r0.y, stereo.y, r0.y
-	mov outpos, r0
+	; Scale the eye shift and depth bias by W together. Add the focus
+	; correction last to preserve the original stereo rounding order.
+	mul r1, clipOffset.wxzw, r0.wwww
+	add r0.yz, r0, r1
+	add outpos, clipOffset.wyww, r0
 	mul outtc0.xy, myconst.zz, intex
 	mov outtc0.zw, myconst.xy
 	mul outclr, tintClr, inclr

@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   test-host:
-    name: Host Core Tests
+    name: Host Core and 3DS Adapter Tests
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -32,11 +32,11 @@ jobs:
 
       - name: Build & run asset-free CTest suites
         run: |
-          cmake -S upstream/port -B build/host -G Ninja \
+          cmake -S . -B build/host -G Ninja \
             -DRD_SOFT_EXT80=ON \
             -DRD_FORCE_PORTABLE_U128=1
           cmake --build build/host -j"$(nproc)" --target \
-            rd_core_tests rd_ext80_tests rd_phase4_tests rd_phase5b_tests \
+            ctr_host_tests rd_core_tests rd_ext80_tests rd_phase4_tests rd_phase5b_tests \
             rd_raster_tests rd_audio_tests rd_input_tests rd_road_tests \
             rd_vehicle_tests rd_scene_tests rd_ground_tests rd_timing_tests \
             rd_dynamics_tests rd_ai_tests rd_ui_tests rd_mod_tools_tests

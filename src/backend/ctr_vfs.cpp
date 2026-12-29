@@ -1,8 +1,8 @@
 #include "backend/ctr_vfs.hpp"
+#include "backend/ctr_save.hpp"
 
 #include <algorithm>
 #include <cctype>
-#include <cerrno>
 #include <cstdio>
 #include <dirent.h>
 #include <sys/stat.h>
@@ -51,35 +51,6 @@ std::string join_path(const std::string& base, std::string_view child) {
     if (base.empty()) return std::string(child);
     if (base.back() == '/') return base + std::string(child);
     return base + "/" + std::string(child);
-}
-
-bool make_dirs_recursive(const std::string& dir) {
-    if (dir.empty()) return false;
-    struct stat st{};
-    if (stat(dir.c_str(), &st) == 0) return S_ISDIR(st.st_mode);
-
-    std::size_t pos = 0;
-    const std::size_t colon = dir.find(":/");
-    if (colon != std::string::npos) {
-        pos = colon + 2;
-    } else if (dir[0] == '/') {
-        pos = 1;
-    }
-
-    while (pos <= dir.size()) {
-        const std::size_t slash = dir.find('/', pos);
-        const std::string prefix = (slash == std::string::npos) ? dir : dir.substr(0, slash);
-        if (!prefix.empty()) {
-            if (mkdir(prefix.c_str(), 0755) != 0 && errno != EEXIST) {
-                if (stat(prefix.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
-                    return false;
-                }
-            }
-        }
-        if (slash == std::string::npos) break;
-        pos = slash + 1;
-    }
-    return true;
 }
 
 } // namespace
@@ -135,7 +106,8 @@ std::string CtrVfs::resolve_path(const std::string& root, std::string_view rel_p
     std::vector<std::string> parts;
     if (!split_dos_path(rel_path, parts)) return {};
     std::string cur = root;
-    for (const auto& part : parts) {
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        const auto& part = parts[i];
         const auto& entries = cached_dir(cur);
         const std::string needle = to_lower_ascii(part);
         bool matched = false;
@@ -150,7 +122,21 @@ std::string CtrVfs::resolve_path(const std::string& root, std::string_view rel_p
             // Fallback direct stat in case FAT32 entry was created externally.
             const std::string direct = join_path(cur, part);
             struct stat st{};
-            if (stat(direct.c_str(), &st) != 0) return {};
+            if (stat(direct.c_str(), &st) != 0) {
+                // Only the texture cache uses a shared read/write root.
+                if (root == user_root_ && i + 1 == parts.size()) {
+                    const std::string backup = needle + ".bak";
+                    for (const auto& entry : entries) {
+                        if (to_lower_ascii(entry.name) == backup) {
+                            const auto saved = recover_save(
+                                join_path(cur, entry.name.substr(0, entry.name.size() - 4)));
+                            dir_cache_.erase(cur);
+                            return saved;
+                        }
+                    }
+                }
+                return {};
+            }
             cur = direct;
         }
     }
@@ -206,26 +192,9 @@ bool CtrVfs::write_user_file(std::string_view rel_path, std::span<const rd::u8> 
     for (std::size_t i = 0; i + 1 < parts.size(); ++i) {
         target = join_path(target, parts[i]);
     }
-    if (!make_dirs_recursive(target)) return false;
-
-    const std::string full = join_path(target, parts.back());
-    const std::string tmp = full + ".tmp";
-    std::FILE* fp = std::fopen(tmp.c_str(), "wb");
-    if (!fp) return false;
-    const std::size_t written =
-        data.empty() ? 0 : std::fwrite(data.data(), 1, data.size(), fp);
-    const int closed = std::fclose(fp);
-    if (closed != 0 || written != data.size()) {
-        std::remove(tmp.c_str());
-        return false;
-    }
-    std::remove(full.c_str());
-    if (std::rename(tmp.c_str(), full.c_str()) != 0) {
-        std::remove(tmp.c_str());
-        return false;
-    }
+    const bool saved = write_save(join_path(target, parts.back()), data);
     invalidate_dir(target);
-    return true;
+    return saved;
 }
 
 std::vector<std::string> CtrVfs::list_dir(std::string_view rel_dir) const {

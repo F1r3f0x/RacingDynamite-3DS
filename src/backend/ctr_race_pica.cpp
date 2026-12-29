@@ -1,6 +1,9 @@
 #include "backend/ctr_race_pica.hpp"
 
+#include "backend/ctr_gpu_queue.hpp"
 #include "backend/ctr_log.hpp"
+#include "backend/ctr_skid_ring.hpp"
+#include "backend/ctr_texture_page.hpp"
 #include "rd_pica_race3d_vsh_shbin.h"
 
 #include <rd/core/gfx/finish_hud.h>
@@ -26,11 +29,6 @@
 #include <string_view>
 #include <unordered_map>
 #include <vector>
-
-extern "C" {
-// Offset 0 of citro3d's C3D_Context is gxCmdQueue_s (verified from libcitro3d renderqueue.o).
-extern gxCmdQueue_s __C3D_Context;
-}
 
 namespace rd::ctr {
 namespace {
@@ -58,7 +56,6 @@ constexpr std::size_t kMaxStaticVerts = 57344;  // 20 B/vert -> 1120 KiB (< 6553
 constexpr std::size_t kMaxStaticIndices = 81920; // 2 B/idx -> 160 KiB contiguous right after static_vbo
 constexpr std::size_t kMaxWorldFrameIndices = 32768; // 2 B/idx -> 64 KiB x2 coalesced frame WorldCell IBO
 constexpr float kInv255 = 1.0f / 255.0f;
-constexpr std::size_t kVramReserveBytes = 512u * 1024u;
 constexpr std::size_t kStagingBytes = 256u * 256u * 4u; // 256 KiB temp upload staging
 
 constexpr std::array<float, 8> kZbBuckets = {
@@ -77,19 +74,6 @@ constexpr rd::i32 kWorldCellSize = 2500;
 inline rd::i32 floor_div_i32(rd::i32 x, rd::i32 cell) noexcept {
     return (x >= 0) ? (x / cell) : -((-x + cell - 1) / cell);
 }
-
-// PICA200 8x8 tile Morton (Z-order) index table:
-// For a pixel at local (lx, ly) inside an 8x8 tile, its linear offset in the tile is kMortonLut[ly * 8 + lx].
-constexpr std::array<rd::u8, 64> kMortonLut = {
-    0x00, 0x01, 0x04, 0x05, 0x10, 0x11, 0x14, 0x15,
-    0x02, 0x03, 0x06, 0x07, 0x12, 0x13, 0x16, 0x17,
-    0x08, 0x09, 0x0C, 0x0D, 0x18, 0x19, 0x1C, 0x1D,
-    0x0A, 0x0B, 0x0E, 0x0F, 0x1A, 0x1B, 0x1E, 0x1F,
-    0x20, 0x21, 0x24, 0x25, 0x30, 0x31, 0x34, 0x35,
-    0x22, 0x23, 0x26, 0x27, 0x32, 0x33, 0x36, 0x37,
-    0x28, 0x29, 0x2C, 0x2D, 0x38, 0x39, 0x3C, 0x3D,
-    0x2A, 0x2B, 0x2E, 0x2F, 0x3A, 0x3B, 0x3E, 0x3F,
-};
 
 inline uint16_t next_pow2_tex(rd::u32 v) noexcept {
     rd::u32 p = 64;
@@ -939,90 +923,6 @@ inline PicaDynVert make_hud_vert(float canvas_w, float canvas_h, float sx, float
     };
 }
 
-template <typename PixelT>
-void morton_swizzle_rect(const rd::u8* src, rd::u32 src_w, rd::u32 src_h, rd::u32 src_pitch,
-                         const PixelT* lut, PixelT* dst, uint16_t tw, uint16_t th) noexcept {
-    const std::size_t tiles_x = std::size_t(tw) >> 3;
-    const std::size_t tiles_y = std::size_t(th) >> 3;
-    const PixelT clear_px = lut[0];
-    if (src_w == tw && src_h == th && src_pitch == tw) {
-        for (std::size_t ty = 0; ty < tiles_y; ++ty) {
-            PixelT* tile_row = dst + ty * tiles_x * 64u;
-            const std::size_t sy_base = ty * 8u;
-            for (std::size_t tx = 0; tx < tiles_x; ++tx) {
-                PixelT* tile = tile_row + tx * 64u;
-                const std::size_t sx_base = tx * 8u;
-                for (std::size_t ly = 0; ly < 8u; ++ly) {
-                    const rd::u8* srow = src + (sy_base + ly) * src_pitch + sx_base;
-                    const rd::u8* mrow = kMortonLut.data() + ly * 8u;
-                    for (std::size_t lx = 0; lx < 8u; ++lx) {
-                        tile[mrow[lx]] = lut[srow[lx]];
-                    }
-                }
-            }
-        }
-        return;
-    }
-
-    for (std::size_t ty = 0; ty < tiles_y; ++ty) {
-        PixelT* tile_row = dst + ty * tiles_x * 64u;
-        const std::size_t sy_base = ty * 8u;
-        for (std::size_t tx = 0; tx < tiles_x; ++tx) {
-            PixelT* tile = tile_row + tx * 64u;
-            const std::size_t sx_base = tx * 8u;
-            if (sy_base >= src_h || sx_base >= src_w) {
-                std::fill_n(tile, 64u, clear_px);
-                continue;
-            }
-            for (std::size_t ly = 0; ly < 8u; ++ly) {
-                const std::size_t sy = sy_base + ly;
-                const rd::u8* mrow = kMortonLut.data() + ly * 8u;
-                if (sy >= src_h) {
-                    for (std::size_t lx = 0; lx < 8u; ++lx) tile[mrow[lx]] = clear_px;
-                    continue;
-                }
-                const rd::u8* srow = src + sy * src_pitch + sx_base;
-                for (std::size_t lx = 0; lx < 8u; ++lx) {
-                    tile[mrow[lx]] = (sx_base + lx < src_w) ? lut[srow[lx]] : clear_px;
-                }
-            }
-        }
-    }
-}
-
-bool upload_tex_2d(C3D_Tex& tex, uint16_t tw, uint16_t th, GPU_TEXCOLOR fmt,
-                   const void* morton_src, std::size_t bytes,
-                   GPU_TEXTURE_WRAP_PARAM wrap, GPU_TEXTURE_FILTER_PARAM filter,
-                   bool allow_vram, bool& out_in_vram) {
-    out_in_vram = false;
-    const bool try_vram = allow_vram && (vramSpaceFree() >= bytes + kVramReserveBytes);
-    if (try_vram && C3D_TexInitVRAM(&tex, tw, th, fmt)) {
-        C3D_TexSetWrap(&tex, wrap, wrap);
-        C3D_TexSetFilter(&tex, filter, filter);
-        GSPGPU_FlushDataCache(const_cast<void*>(morton_src), static_cast<::u32>(bytes));
-        C3D_TexLoadImage(&tex, morton_src, GPU_TEXFACE_2D, 0);
-        // C3D_SyncTextureCopy ends with gspWaitForEvent(PPF, false), which returns immediately
-        // if PPF was already latched; wait on the GX queue before the caller overwrites staging.
-        gxCmdQueueWait(&__C3D_Context, -1);
-        out_in_vram = true;
-        return true;
-    }
-    if (!C3D_TexInit(&tex, tw, th, fmt)) {
-        return false;
-    }
-    C3D_TexSetWrap(&tex, wrap, wrap);
-    C3D_TexSetFilter(&tex, filter, filter);
-    std::memcpy(tex.data, morton_src, bytes);
-    GSPGPU_FlushDataCache(tex.data, static_cast<::u32>(bytes));
-    return true;
-}
-
-inline void wait_gpu_idle() noexcept {
-    if (C3D_FrameBegin(0)) {
-        C3D_FrameEnd(0);
-    }
-}
-
 inline void set_identity_mvp(int uLoc_mvp) noexcept {
     C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_mvp + 0, 1.0f, 0.0f, 0.0f, 0.0f);
     C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_mvp + 1, 0.0f, 1.0f, 0.0f, 0.0f);
@@ -1038,8 +938,7 @@ struct CtrRaceRendererPica::Impl {
     shaderProgram_s program{};
     int uLoc_tintClr = -1;
     int uLoc_mvp = -1;
-    int uLoc_zBias = -1;
-    int uLoc_stereo = -1;
+    int uLoc_clipOffset = -1;
     float stereo_focus_w = 1500.0f;
 
     C3D_AttrInfo dyn_attr_info{};
@@ -1099,6 +998,7 @@ struct CtrRaceRendererPica::Impl {
     std::vector<uint8_t> obj_in_world_cell;
     std::vector<uint8_t> obj_world_has_dyn;
     std::vector<rd::u32> active_obj_indices;
+    rd::u32 first_unused_obj = 0;
     std::unordered_map<BakedMeshKey, rd::i32, BakedMeshKeyHash> baked_mesh_map;
     std::vector<BakedMesh> baked_meshes;
     std::vector<rd::i32> obj_baked_mesh;
@@ -1177,9 +1077,10 @@ struct CtrRaceRendererPica::Impl {
     std::vector<uint16_t> bake_local_indices;
     struct PendingSkidPatch {
         std::size_t slot = 0;
-        std::array<PicaStaticVert, 12> verts{};
+        std::array<PicaStaticVert, SkidRing::kVerts> verts{};
     };
     std::vector<PendingSkidPatch> pending_skids;
+    SkidRing skid_ring;
     rd::u32 skid_vbo_base = 0;
     rd::u32 skid_ibo_base = 0;
     rd::u32 skid_ring_cap = 0;
@@ -1250,7 +1151,7 @@ struct CtrRaceRendererPica::Impl {
     bool has_bottom_hud_pass = false;
     PicaRaceStats stats{};
     bool vbo_overflow_logged = false;
-    bool page_alloc_fail_logged = false;
+    bool texture_upload_failed = false;
 
     void clear_hud_textures_unlocked() {
         auto del = [](HudTexEntry& e) {
@@ -1278,8 +1179,8 @@ struct CtrRaceRendererPica::Impl {
         if (had_gpu_res) {
             const std::size_t count = pages.size();
             const rd::i32 trk = cached_track_idx;
+            if (!gpu::wait_idle()) return;
             C3D_TexBind(0, nullptr);
-            wait_gpu_idle();
             for (auto& p : pages) {
                 C3D_TexDelete(&p.tex);
             }
@@ -1306,6 +1207,7 @@ struct CtrRaceRendererPica::Impl {
         obj_in_world_cell.clear();
         obj_world_has_dyn.clear();
         active_obj_indices.clear();
+        first_unused_obj = 0;
         baked_mesh_map.clear();
         baked_meshes.clear();
         obj_baked_mesh.clear();
@@ -1318,6 +1220,7 @@ struct CtrRaceRendererPica::Impl {
         skid_vbo_base = 0;
         skid_ibo_base = 0;
         skid_ring_cap = 0;
+        skid_ring.reset(0);
         skid_active_count = 0;
         last_skid_cursor = 0;
         rain_vbo_base = 0;
@@ -1359,7 +1262,7 @@ struct CtrRaceRendererPica::Impl {
         fade_palette_valid = false;
         seam_stitcher.clear();
         vbo_overflow_logged = false;
-        page_alloc_fail_logged = false;
+        texture_upload_failed = false;
     }
 
     void update_filter_all(bool linear) {
@@ -1401,6 +1304,7 @@ struct CtrRaceRendererPica::Impl {
     rd::i32 get_or_upload_page(const rd::gfx::LisaTextures& textures, rd::u16 sheet_idx,
                                rd::u32 page_offset, rd::u8 kind,
                                void* staging = nullptr, bool allow_vram = false) {
+        if (staging && gpu::hung()) return -1;
         if (last_page_id >= 0 && last_page_sheet == sheet_idx &&
             last_page_offset == page_offset && last_page_kind == kind) {
             return last_page_id;
@@ -1420,7 +1324,7 @@ struct CtrRaceRendererPica::Impl {
         if (page_offset >= pixels.size()) return -1;
 
         const std::size_t avail = std::min<std::size_t>(65536, pixels.size() - page_offset);
-        const rd::u8* src = pixels.data() + page_offset;
+        const auto src = pixels.subspan(page_offset, avail);
         const GPU_TEXCOLOR gpu_fmt = (kind == 0) ? GPU_RGBA5551 : GPU_RGBA4;
         const GPU_TEXTURE_FILTER_PARAM f = last_linear_filter ? GPU_LINEAR : GPU_NEAREST;
 
@@ -1445,12 +1349,11 @@ struct CtrRaceRendererPica::Impl {
 
         if (allow_vram && staging != nullptr) {
             uint16_t* dst = static_cast<uint16_t*>(staging);
-            const rd::u32 src_h = static_cast<rd::u32>(std::min<std::size_t>(256, (avail + 255u) / 256u));
-            morton_swizzle_rect(src, 256u, src_h, 256u, lut.data(), dst, 256u, 256u);
-            if (!upload_tex_2d(entry.tex, 256u, 256u, gpu_fmt, dst, kBytes,
-                               GPU_REPEAT, f, true, entry.in_vram)) {
-                if (!page_alloc_fail_logged) {
-                    page_alloc_fail_logged = true;
+            morton_swizzle_rect(src, 256u, 256u, 256u, lut.data(), dst, 256u, 256u);
+            if (!gpu::upload_tex_2d(entry.tex, 256u, 256u, gpu_fmt, dst, kBytes,
+                                    GPU_REPEAT, f, entry.in_vram)) {
+                if (!texture_upload_failed) {
+                    texture_upload_failed = true;
                     log_printf("PICA", "ERROR: page alloc(256x256, kind=%u) failed at %lu pages",
                                static_cast<unsigned>(kind), static_cast<unsigned long>(pages.size()));
                 }
@@ -1458,8 +1361,8 @@ struct CtrRaceRendererPica::Impl {
             }
         } else {
             if (!C3D_TexInit(&entry.tex, 256, 256, gpu_fmt)) {
-                if (!page_alloc_fail_logged) {
-                    page_alloc_fail_logged = true;
+                if (!texture_upload_failed) {
+                    texture_upload_failed = true;
                     log_printf("PICA",
                                "ERROR: C3D_TexInit(256x256, kind=%u) failed at %lu pages (lin_free=%lu KiB)",
                                static_cast<unsigned>(kind), static_cast<unsigned long>(pages.size()),
@@ -1470,8 +1373,7 @@ struct CtrRaceRendererPica::Impl {
             C3D_TexSetWrap(&entry.tex, GPU_REPEAT, GPU_REPEAT);
             C3D_TexSetFilter(&entry.tex, f, f);
             uint16_t* dst = static_cast<uint16_t*>(entry.tex.data);
-            const rd::u32 src_h = static_cast<rd::u32>(std::min<std::size_t>(256, (avail + 255u) / 256u));
-            morton_swizzle_rect(src, 256u, src_h, 256u, lut.data(), dst, 256u, 256u);
+            morton_swizzle_rect(src, 256u, 256u, 256u, lut.data(), dst, 256u, 256u);
             GSPGPU_FlushDataCache(dst, kBytes);
             entry.in_vram = false;
         }
@@ -1494,6 +1396,7 @@ struct CtrRaceRendererPica::Impl {
 
     HudTexEntry* get_or_upload_hud_sprite_tex(const rd::gfx::SpriteImageEntry& img,
                                               void* staging, bool allow_vram) {
+        if (staging && gpu::hung()) return nullptr;
         const rd::u8* key = img.atlas_page ? img.atlas_page : img.standalone_pixels.data();
         if (!key) return nullptr;
         for (auto& e : hud_sprite_tex) {
@@ -1504,7 +1407,7 @@ struct CtrRaceRendererPica::Impl {
         rd::u32 sw = 256, sh = 256, spitch = 256;
         if (!img.atlas_page) {
             if (img.width <= 0 || img.height <= 0 || img.stride < img.width ||
-                img.standalone_pixels.size() < std::size_t(img.stride) * img.height) {
+                img.standalone_pixels.size() / img.stride < std::size_t(img.height)) {
                 return nullptr;
             }
             sw = static_cast<rd::u32>(img.width);
@@ -1517,6 +1420,7 @@ struct CtrRaceRendererPica::Impl {
         const std::size_t bytes = std::size_t(tw) * std::size_t(th) * sizeof(uint32_t);
         const GPU_TEXTURE_FILTER_PARAM f = last_linear_filter ? GPU_LINEAR : GPU_NEAREST;
 
+        const std::span<const rd::u8> pixels{key, img.atlas_page ? 65536u : img.standalone_pixels.size()};
         HudTexEntry entry{};
         entry.key = key;
         entry.tw = tw;
@@ -1524,17 +1428,21 @@ struct CtrRaceRendererPica::Impl {
 
         if (allow_vram && staging != nullptr && bytes <= kStagingBytes) {
             uint32_t* dst = static_cast<uint32_t*>(staging);
-            morton_swizzle_rect(key, sw, sh, spitch, pan_lut_rgba8.data(), dst, tw, th);
-            if (!upload_tex_2d(entry.tex, tw, th, GPU_RGBA8, dst, bytes,
-                               GPU_CLAMP_TO_EDGE, f, true, entry.in_vram)) {
+            morton_swizzle_rect(pixels, sw, sh, spitch, pan_lut_rgba8.data(), dst, tw, th);
+            if (!gpu::upload_tex_2d(entry.tex, tw, th, GPU_RGBA8, dst, bytes,
+                                    GPU_CLAMP_TO_EDGE, f, entry.in_vram)) {
+                texture_upload_failed = true;
                 return nullptr;
             }
         } else {
-            if (!C3D_TexInit(&entry.tex, tw, th, GPU_RGBA8)) return nullptr;
+            if (!C3D_TexInit(&entry.tex, tw, th, GPU_RGBA8)) {
+                texture_upload_failed = true;
+                return nullptr;
+            }
             C3D_TexSetWrap(&entry.tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
             C3D_TexSetFilter(&entry.tex, f, f);
             uint32_t* dst = static_cast<uint32_t*>(entry.tex.data);
-            morton_swizzle_rect(key, sw, sh, spitch, pan_lut_rgba8.data(), dst, tw, th);
+            morton_swizzle_rect(pixels, sw, sh, spitch, pan_lut_rgba8.data(), dst, tw, th);
             GSPGPU_FlushDataCache(dst, static_cast<::u32>(bytes));
             entry.in_vram = false;
         }
@@ -1542,9 +1450,9 @@ struct CtrRaceRendererPica::Impl {
         return &hud_sprite_tex.back();
     }
 
-    void upload_hud_sheet(HudTexEntry& out, const rd::u8* src, rd::u32 sw, rd::u32 sh,
+    void upload_hud_sheet(HudTexEntry& out, std::span<const rd::u8> src, rd::u32 sw, rd::u32 sh,
                           rd::u32 spitch, void* staging) {
-        if (!src || sw == 0 || sh == 0) return;
+        if (gpu::hung() || src.empty() || sw == 0 || sh == 0) return;
         const uint16_t tw = next_pow2_tex(sw);
         const uint16_t th = next_pow2_tex(sh);
         const std::size_t bytes = std::size_t(tw) * std::size_t(th) * sizeof(uint32_t);
@@ -1552,11 +1460,14 @@ struct CtrRaceRendererPica::Impl {
         const GPU_TEXTURE_FILTER_PARAM f = last_linear_filter ? GPU_LINEAR : GPU_NEAREST;
         uint32_t* dst = static_cast<uint32_t*>(staging);
         morton_swizzle_rect(src, sw, sh, spitch, pan_lut_rgba8.data(), dst, tw, th);
-        out.key = src;
+        out.key = src.data();
         out.tw = tw;
         out.th = th;
-        upload_tex_2d(out.tex, tw, th, GPU_RGBA8, dst, bytes,
-                      GPU_CLAMP_TO_EDGE, f, true, out.in_vram);
+        if (!gpu::upload_tex_2d(out.tex, tw, th, GPU_RGBA8, dst, bytes,
+                                GPU_CLAMP_TO_EDGE, f, out.in_vram)) {
+            texture_upload_failed = true;
+            log_printf("PICA", "HUD texture upload failed");
+        }
     }
 
     void push_blend_tri(rd::i32 bucket, DrawState state, rd::i32 page_id,
@@ -1637,9 +1548,13 @@ struct CtrRaceRendererPica::Impl {
         if (vert_count + 6 > kMaxDynVerts) return;
         auto& batches = dst_batches ? *dst_batches : hud_batches;
         const PicaDynVert q0 = make_hud_vert(canvas_w, canvas_h, x0, y0, u0, v0, r, g, b, a);
-        const PicaDynVert q1 = make_hud_vert(canvas_w, canvas_h, x1, y0, u1, v0, r, g, b, a);
         const PicaDynVert q2 = make_hud_vert(canvas_w, canvas_h, x1, y1, u1, v1, r, g, b, a);
-        const PicaDynVert q3 = make_hud_vert(canvas_w, canvas_h, x0, y1, u0, v1, r, g, b, a);
+        // The LCD is rotated. Screen X maps to clip Y, and V follows clip X.
+        PicaDynVert q1 = q0, q3 = q2;
+        q1.y = q2.y;
+        q1.u = q2.u;
+        q3.y = q0.y;
+        q3.u = q0.u;
         if (!batches.empty() && batches.back().tex == tex) {
             batches.back().count += 6;
         } else {
@@ -1750,60 +1665,45 @@ struct CtrRaceRendererPica::Impl {
         }
     }
 
-    void bake_skid_verts(const rd::gfx::LisaSpatialObject& obj, PicaStaticVert* dst) noexcept {
-        if (!obj.linked || obj.released || obj.binding.mesh.empty()) {
-            std::memset(dst, 0, 12u * sizeof(PicaStaticVert));
-            return;
-        }
-        const rd::u8* cur = obj.binding.mesh.data();
-        const rd::u8* end = cur + obj.binding.mesh.size();
+    bool bake_skid_verts(const rd::gfx::LisaSpatialObject& obj, PicaStaticVert* dst) noexcept {
+        const auto mesh = obj.binding.mesh;
+        // Eight points, then four op 20 triangles. Validate the shared strip
+        // topology before relying on the fixed index pattern.
+        constexpr unsigned point_bytes = SkidRing::kVerts * 12u;
+        if (!obj.linked || obj.released || mesh.size() < 8u + point_bytes + 4u * 20u) return false;
+        const rd::u8* cur = mesh.data();
+        const rd::u8* end = cur + mesh.size();
         rd::u32 vcount = 0, pcount = 0;
-        if (!read_u32_ptr(cur, end, vcount) || !read_u32_ptr(cur, end, pcount) ||
-            vcount > 8u || vcount > static_cast<rd::u32>(end - cur) / 12u) {
-            std::memset(dst, 0, 12u * sizeof(PicaStaticVert));
-            return;
+        read_u32_ptr(cur, end, vcount);
+        read_u32_ptr(cur, end, pcount);
+        if (vcount != SkidRing::kVerts || pcount != 4u) return false;
+        const rd::u8* poly = cur + point_bytes;
+        rd::u32 color = 0;
+        for (unsigned i = 0; i < 4u; ++i) {
+            rd::u32 op = 0, index = 0, payload = 0;
+            read_u32_ptr(poly, end, op);
+            if (op != 20u) return false;
+            for (unsigned k = 0; k < 3; ++k) {
+                read_u32_ptr(poly, end, index);
+                if (index != SkidRing::kIndices[i * 3u + k]) return false;
+            }
+            read_u32_ptr(poly, end, payload);
+            if (i && color != payload) return false;
+            color = payload;
         }
-        const float ox_rel = static_cast<float>(obj.position[0] - world_origin[0]);
-        const float oy_rel = static_cast<float>(obj.position[1] - world_origin[1]);
-        const float oz_rel = static_cast<float>(obj.position[2] - world_origin[2]);
-        std::array<std::array<float, 3>, 8> wverts{};
-        for (rd::u32 vi = 0; vi < vcount; ++vi) {
+
+        const auto& e = shd_blend_u8[color & 255u];
+        const float ox = static_cast<float>(obj.position[0] - world_origin[0]);
+        const float oy = static_cast<float>(obj.position[1] - world_origin[1]);
+        const float oz = static_cast<float>(obj.position[2] - world_origin[2]);
+        for (unsigned i = 0; i < SkidRing::kVerts; ++i) {
             rd::i32 vx = 0, vy = 0, vz = 0;
             read_i32_ptr(cur, end, vx);
             read_i32_ptr(cur, end, vy);
             read_i32_ptr(cur, end, vz);
-            wverts[vi] = {
-                ox_rel + static_cast<float>(vx),
-                oy_rel - static_cast<float>(vy),
-                oz_rel + static_cast<float>(vz),
-            };
+            dst[i] = {ox + vx, oy - vy, oz + vz, 0, 0, e[0], e[1], e[2], e[3]};
         }
-        std::size_t out_v = 0;
-        for (rd::u32 pi = 0; pi < pcount && out_v + 3u <= 12u; ++pi) {
-            rd::u32 header = 0;
-            if (!read_u32_ptr(cur, end, header)) break;
-            const rd::u8 op = static_cast<rd::u8>(header);
-            if (op != 20u) break;
-            rd::u32 vi[3]{}, payload = 0;
-            if (!read_u32_ptr(cur, end, vi[0]) || !read_u32_ptr(cur, end, vi[1]) ||
-                !read_u32_ptr(cur, end, vi[2]) || !read_u32_ptr(cur, end, payload)) {
-                break;
-            }
-            if (vi[0] >= vcount || vi[1] >= vcount || vi[2] >= vcount) break;
-            const auto& e = shd_blend_u8[static_cast<rd::u8>(payload & 255u)];
-            for (int k = 0; k < 3; ++k) {
-                const auto& p = wverts[vi[k]];
-                dst[out_v++] = PicaStaticVert{p[0], p[1], p[2], 0, 0, e[0], e[1], e[2], e[3]};
-            }
-        }
-        if (out_v < 12u) {
-            std::memset(dst + out_v, 0, (12u - out_v) * sizeof(PicaStaticVert));
-        }
-    }
-
-    void bake_skid_slot(std::size_t slot, const rd::gfx::LisaSpatialObject& obj) noexcept {
-        if (!static_vbo || slot >= skid_ring_cap) return;
-        bake_skid_verts(obj, static_vbo + skid_vbo_base + slot * 12u);
+        return true;
     }
 
     rd::i32 bake_mesh(const rd::gfx::LisaTextures& textures,
@@ -2045,12 +1945,19 @@ bool CtrRaceRendererPica::init() {
         rd_pica_race3d_vsh_shbin_size);
     if (!impl_->vsh_dvlb) return false;
 
-    shaderProgramInit(&impl_->program);
-    shaderProgramSetVsh(&impl_->program, &impl_->vsh_dvlb->DVLE[0]);
+    if (R_FAILED(shaderProgramInit(&impl_->program)) ||
+        R_FAILED(shaderProgramSetVsh(&impl_->program, &impl_->vsh_dvlb->DVLE[0])) ||
+        !impl_->program.vertexShader) {
+        shutdown();
+        return false;
+    }
     impl_->uLoc_tintClr = shaderInstanceGetUniformLocation(impl_->program.vertexShader, "tintClr");
     impl_->uLoc_mvp = shaderInstanceGetUniformLocation(impl_->program.vertexShader, "mvp");
-    impl_->uLoc_zBias = shaderInstanceGetUniformLocation(impl_->program.vertexShader, "zBias");
-    impl_->uLoc_stereo = shaderInstanceGetUniformLocation(impl_->program.vertexShader, "stereo");
+    impl_->uLoc_clipOffset = shaderInstanceGetUniformLocation(impl_->program.vertexShader, "clipOffset");
+    if (impl_->uLoc_tintClr < 0 || impl_->uLoc_mvp < 0 || impl_->uLoc_clipOffset < 0) {
+        shutdown();
+        return false;
+    }
 
     AttrInfo_Init(&impl_->dyn_attr_info);
     AttrInfo_AddLoader(&impl_->dyn_attr_info, 0, GPU_FLOAT, 4);         // v0: clip pos (x,y,z,w)
@@ -2121,7 +2028,7 @@ bool CtrRaceRendererPica::init() {
 void CtrRaceRendererPica::shutdown() {
     if (!impl_) return;
     if (!impl_->pages.empty() || impl_->dyn_vbo[0] || impl_->dyn_vbo[1] || impl_->static_mem) {
-        wait_gpu_idle();
+        if (!gpu::wait_idle()) return;
     }
     impl_->clear_pages();
     for (int i = 0; i < 2; ++i) {
@@ -2147,11 +2054,11 @@ void CtrRaceRendererPica::shutdown() {
 }
 
 void CtrRaceRendererPica::release_track_textures() {
-    if (impl_) impl_->clear_pages();
+    if (impl_ && impl_->cached_track_idx >= 0) impl_->clear_pages();
 }
 
 bool CtrRaceRendererPica::ensure_track_ready(const rd::EngineContext& ctx, bool linear_filter) {
-    if (!impl_->initialized) return false;
+    if (!impl_->initialized || gpu::hung()) return false;
     const auto& w = ctx.world;
     const auto& lisa = ctx.lisa;
     if (w.racers.empty() || w.cameras.empty() || lisa.textures.sheets.empty()) return false;
@@ -2160,12 +2067,13 @@ bool CtrRaceRendererPica::ensure_track_ready(const rd::EngineContext& ctx, bool 
     const rd::u8* sheet0_ptr = lisa.textures.sheets[0].mip_level(0).data();
     if (impl_->cached_track_idx == track_idx && impl_->cached_sheet0_ptr == sheet0_ptr &&
         impl_->blends_valid) {
-        impl_->update_filter_all(linear_filter);
-        return true;
+        // Live filter changes wait for commit_gpu_uploads.
+        return impl_->hud_tex_ready && !impl_->texture_upload_failed;
     }
 
     const ::u64 t0 = svcGetSystemTick();
     impl_->clear_pages();
+    if (gpu::hung()) return false;
     impl_->last_linear_filter = linear_filter;
     impl_->cached_track_idx = track_idx;
     impl_->cached_sheet0_ptr = sheet0_ptr;
@@ -2603,29 +2511,31 @@ bool CtrRaceRendererPica::ensure_track_ready(const rd::EngineContext& ctx, bool 
     const std::size_t world_verts = impl_->static_vert_count;
     const std::size_t world_indices = impl_->static_index_count;
 
-    // Reserve persistent GPU world-space skid ring inside static_vbo + static_ibo (zero extra LinRAM).
-    if (impl_->static_vbo && have_origin && !w.scene.skids.empty()) {
-        const rd::u32 need_skid_verts = static_cast<rd::u32>(w.scene.skids.size()) * 12u;
+    // Store each skid point only once. The compact visible index list reuses
+    // the original ring's IBO reservation. Fall back to normal dynamic objects
+    // if there is no shared world transform or insufficient buffer space.
+    if (impl_->static_vbo && !impl_->world_cells.empty() && !w.scene.skids.empty()) {
+        const std::size_t need_skid_verts = w.scene.skids.size() * SkidRing::kVerts;
+        const std::size_t need_skid_indices = w.scene.skids.size() * SkidRing::kIndices.size();
         if (impl_->static_vert_count + need_skid_verts <= kMaxStaticVerts &&
-            impl_->static_index_count + need_skid_verts <= kMaxStaticIndices) {
+            impl_->static_index_count + need_skid_indices <= kMaxStaticIndices) {
             impl_->skid_vbo_base = static_cast<rd::u32>(impl_->static_vert_count);
             impl_->skid_ibo_base = static_cast<rd::u32>(impl_->static_index_count);
             impl_->skid_ring_cap = static_cast<rd::u32>(w.scene.skids.size());
-            std::memset(impl_->static_vbo + impl_->skid_vbo_base, 0,
-                        static_cast<std::size_t>(need_skid_verts) * sizeof(PicaStaticVert));
-            for (rd::u32 k = 0; k < need_skid_verts; ++k) {
-                impl_->static_ibo[impl_->skid_ibo_base + k] = static_cast<uint16_t>(impl_->skid_vbo_base + k);
-            }
+            impl_->skid_ring.reset(impl_->skid_ring_cap);
             impl_->static_vert_count += need_skid_verts;
-            impl_->static_index_count += need_skid_verts;
+            impl_->static_index_count += need_skid_indices;
             impl_->skid_active_count = 0;
             for (std::size_t si = 0; si < w.scene.skids.size(); ++si) {
                 const rd::u32 oi = w.scene.skids[si].object.value;
                 if (oi < impl_->obj_in_skid_ring.size()) impl_->obj_in_skid_ring[oi] = 1;
-                if (oi < objs.size() && objs[oi].linked && !objs[oi].released && !objs[oi].binding.mesh.empty()) {
-                    impl_->bake_skid_slot(si, objs[oi]);
+                auto* dst = impl_->static_vbo + impl_->skid_vbo_base + si * SkidRing::kVerts;
+                if (oi < objs.size() && impl_->bake_skid_verts(objs[oi], dst)) {
+                    impl_->skid_ring.record(si, dst);
                     impl_->skid_active_count = std::max<rd::u32>(impl_->skid_active_count,
                                                                  static_cast<rd::u32>(si + 1));
+                } else {
+                    std::fill_n(dst, SkidRing::kVerts, PicaStaticVert{});
                 }
             }
             impl_->last_skid_cursor = w.scene.skid_cursor % w.scene.skids.size();
@@ -2672,7 +2582,13 @@ bool CtrRaceRendererPica::ensure_track_ready(const rd::EngineContext& ctx, bool 
     // Phase 2 of bake: instanced meshes for cars, animated props, and any overflow.
     rd::gfx::LisaObjectDescriptor dummy_desc{};
     impl_->active_obj_indices.clear();
-    for (rd::u32 oi = 0; oi < objs.size(); ++oi) {
+    // Lisa assigns handles in order and keeps self valid on release. Trim
+    // only the never-allocated tail so dormant particles stay in the list.
+    impl_->first_unused_obj = static_cast<rd::u32>(objs.size());
+    while (impl_->first_unused_obj && !objs[impl_->first_unused_obj - 1].self.valid()) {
+        --impl_->first_unused_obj;
+    }
+    for (rd::u32 oi = 0; oi < impl_->first_unused_obj; ++oi) {
         const auto& obj = objs[oi];
         const bool in_cell = impl_->obj_in_world_cell[oi] != 0;
         const bool in_skid_ring = impl_->obj_in_skid_ring[oi] != 0;
@@ -2829,17 +2745,17 @@ bool CtrRaceRendererPica::ensure_track_ready(const rd::EngineContext& ctx, bool 
         if (use_tier1) {
             // Rows 0..255 cover all non-start-light rects (0..32) of normal_panel in one 256x256 RGBA8 texture;
             // start lights (rect 33) are uploaded separately into hud_start_tex below.
-            impl_->upload_hud_sheet(impl_->hud_panel_tex, w.raster.normal_panel.data(),
+            impl_->upload_hud_sheet(impl_->hud_panel_tex, w.raster.normal_panel,
                                     227u, 256u, 227u, staging);
-            impl_->upload_hud_sheet(impl_->hud_signs_tex, w.raster.signs[1].data(),
+            impl_->upload_hud_sheet(impl_->hud_signs_tex, w.raster.signs[1],
                                     112u, 112u, 112u, staging);
         } else {
             if (w.raster.small_panel.size() >= 123u * 139u) {
-                impl_->upload_hud_sheet(impl_->hud_panel_tex, w.raster.small_panel.data(),
+                impl_->upload_hud_sheet(impl_->hud_panel_tex, w.raster.small_panel,
                                         123u, 139u, 123u, staging);
             }
             if (w.raster.signs[0].size() >= 56u * 56u) {
-                impl_->upload_hud_sheet(impl_->hud_signs_tex, w.raster.signs[0].data(),
+                impl_->upload_hud_sheet(impl_->hud_signs_tex, w.raster.signs[0],
                                         56u, 56u, 56u, staging);
             }
         }
@@ -2853,7 +2769,8 @@ bool CtrRaceRendererPica::ensure_track_ready(const rd::EngineContext& ctx, bool 
                 srect[0] + sw <= npitch &&
                 std::size_t(srect[1] + sh_all) * npitch <= w.raster.normal_panel.size()) {
                 impl_->upload_hud_sheet(impl_->hud_start_tex,
-                                        w.raster.normal_panel.data() + std::size_t(srect[1]) * npitch + srect[0],
+                                        std::span<const rd::u8>(w.raster.normal_panel).subspan(
+                                            std::size_t(srect[1]) * npitch + srect[0]),
                                         static_cast<rd::u32>(sw), static_cast<rd::u32>(sh_all),
                                         static_cast<rd::u32>(npitch), staging);
             }
@@ -2885,9 +2802,13 @@ bool CtrRaceRendererPica::ensure_track_ready(const rd::EngineContext& ctx, bool 
                 impl_->get_or_upload_hud_sprite_tex(img, staging, true);
             }
         }
+        if (gpu::hung()) return false; // DMA may still reference staging.
         impl_->hud_tex_ready = true;
         linearFree(staging);
     }
+    // Without staging there was no native HUD upload. A complete software
+    // frame is preferable to a race without instruments or start lights.
+    if (impl_->texture_upload_failed || !impl_->hud_tex_ready) return false;
 
     const double bake_ms =
         static_cast<double>(svcGetSystemTick() - t0) * 1000.0 / static_cast<double>(SYSCLOCK_ARM11);
@@ -3001,12 +2922,10 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
         while (impl_->last_skid_cursor != cur) {
             const std::size_t slot = impl_->last_skid_cursor;
             const rd::u32 oi = w.scene.skids[slot].object.value;
-            if (oi < objs.size()) {
-                Impl::PendingSkidPatch patch{};
-                patch.slot = slot;
-                impl_->bake_skid_verts(objs[oi], patch.verts.data());
-                impl_->pending_skids.push_back(patch);
-            }
+            auto& patch = impl_->pending_skids.emplace_back();
+            patch.slot = slot;
+            if (oi < objs.size()) impl_->bake_skid_verts(objs[oi], patch.verts.data());
+            impl_->skid_ring.record(slot, patch.verts.data());
             impl_->last_skid_cursor = (slot + 1) % cap;
             impl_->skid_active_count = std::min<rd::u32>(impl_->skid_active_count + 1u, impl_->skid_ring_cap);
         }
@@ -3293,14 +3212,6 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                     coalesce_cached(impl_->cached_world_opaque);
                     coalesce_cached(impl_->cached_world_cutout);
 
-                    if (fibo_used > 0 && dst_fibo) {
-                        const std::size_t raw_bytes = fibo_used * sizeof(uint16_t);
-                        const std::size_t flush_bytes =
-                            std::min<std::size_t>((raw_bytes + 31u) & ~std::size_t{31u},
-                                                  kMaxWorldFrameIndices * sizeof(uint16_t));
-                        GSPGPU_FlushDataCache(dst_fibo, static_cast<::u32>(flush_bytes));
-                    }
-
                     impl_->cached_world_tri_count = tri_sum;
                     impl_->cached_world_mask = vis_mask;
                     impl_->cached_world_mirrored = basis.mirrored;
@@ -3315,12 +3226,16 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                                                   impl_->cached_world_cutout.end());
                 static_tri_count += impl_->cached_world_tri_count;
             }
-            if (impl_->skid_active_count > 0 && impl_->skid_ring_cap > 0) {
-                impl_->static_draws_blend.push_back(
-                    StaticDrawCmd{DrawState::solid_blend, -1, 6u, basis.mirrored, 0u,
-                                  world_mvp_idx, impl_->skid_ibo_base,
-                                  impl_->skid_active_count * 12u, 0.0f});
-                static_tri_count += impl_->skid_active_count * 4u;
+            if (impl_->skid_active_count > 0) {
+                const rd::u32 count = impl_->skid_ring.prepare(
+                    impl_->frame_mvps[world_mvp_idx].rows, impl_->stereo_focus_w,
+                    impl_->skid_active_count, impl_->last_skid_cursor, split);
+                if (count) {
+                    impl_->static_draws_blend.push_back(
+                        StaticDrawCmd{DrawState::solid_blend, -1, 6u, basis.mirrored, 0u,
+                                      world_mvp_idx, impl_->skid_ibo_base, count, 0.0f});
+                    static_tri_count += count / 3u;
+                }
             }
         }
 
@@ -3352,7 +3267,8 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
         for (rd::u32 i : impl_->active_obj_indices) {
             if (i < objs.size()) consider_obj(i);
         }
-        for (rd::u32 i = static_cast<rd::u32>(impl_->obj_in_world_cell.size()); i < objs.size(); ++i) {
+        // Pick up any objects allocated after the track bake.
+        for (rd::u32 i = impl_->first_unused_obj; i < objs.size() && objs[i].self.valid(); ++i) {
             consider_obj(i);
         }
 
@@ -3613,11 +3529,12 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                             const float v0 = static_cast<float>(static_cast<rd::i32>(pl[1])) * kInv256;
                             const float u1 = static_cast<float>(static_cast<rd::i32>(pl[2])) * kInv256;
                             const float v1 = static_cast<float>(static_cast<rd::i32>(pl[3])) * kInv256;
-                            const float factor = 4.0f / dl;
-                            const float half_w = std::abs((u1 - u0) * (factor * (static_cast<float>(static_cast<rd::i32>(pl[5])) * f_proj_norm_w) * kInv65536)) * 0.5f;
-                            const float half_h = std::abs((v1 - v0) * (factor * (static_cast<float>(static_cast<rd::i32>(pl[6])) * f_proj_norm_h) * kInv65536)) * 0.5f;
+                            // Above the depth clamp dl is exactly 4 * wv. Reuse
+                            // the same reciprocal for billboard size and position.
+                            const float inv_w = 1.0f / wv;
+                            const float half_w = std::abs((u1 - u0) * (inv_w * (static_cast<float>(static_cast<rd::i32>(pl[5])) * f_proj_norm_w) * kInv65536)) * 0.5f;
+                            const float half_h = std::abs((v1 - v0) * (inv_w * (static_cast<float>(static_cast<rd::i32>(pl[6])) * f_proj_norm_h) * kInv65536)) * 0.5f;
                             if (half_w >= 0.1f && half_h >= 0.1f) {
-                                const float inv_w = 1.0f / wv;
                                 const float sx = pp.half_vp_w + pp.scale_x * xc * inv_w;
                                 const float sy = pp.half_vp_h + pp.scale_y * yc * inv_w;
                                 const float raw_x0 = sx - half_w;
@@ -4954,14 +4871,6 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
         impl_->has_bottom_hud_pass = !impl_->bottom_hud_batches.empty();
     }
 
-    if (vert_count > 0) {
-        const std::size_t raw_bytes = vert_count * sizeof(PicaDynVert);
-        const std::size_t flush_bytes =
-            std::min<std::size_t>((raw_bytes + 31u) & ~std::size_t{31u},
-                                  kMaxDynVerts * sizeof(PicaDynVert));
-        GSPGPU_FlushDataCache(vbo_dst, static_cast<::u32>(flush_bytes));
-    }
-
     const ::u64 t1 = svcGetSystemTick();
     impl_->stats.triangles = static_tri_count + static_cast<rd::u32>(vert_count / 3u);
     impl_->stats.batches = static_cast<rd::u32>(
@@ -4984,71 +4893,36 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
     impl_->stats.max_abs_uv = 1.0f;
     impl_->stats.cpu_build_ms =
         static_cast<double>(t1 - t0) * 1000.0 / static_cast<double>(SYSCLOCK_ARM11);
-    return true;
+    return !impl_->passes.empty() && !impl_->texture_upload_failed;
 }
 
 void CtrRaceRendererPica::commit_gpu_uploads(bool linear_filter) {
     if (!impl_ || !impl_->initialized) return;
+    const ::u64 t0 = svcGetSystemTick();
     impl_->update_filter_all(linear_filter);
     if (impl_->rain_upload_pending && impl_->static_vbo && !impl_->pending_rain_verts.empty()) {
         const std::size_t bytes = impl_->pending_rain_verts.size() * sizeof(PicaStaticVert);
         std::memcpy(impl_->static_vbo + impl_->rain_vbo_base,
                     impl_->pending_rain_verts.data(), bytes);
-        const std::size_t byte_off = static_cast<std::size_t>(impl_->rain_vbo_base) * sizeof(PicaStaticVert);
-        const std::size_t byte_end = byte_off + bytes;
-        const std::size_t aligned_off = byte_off & ~std::size_t{31u};
-        const std::size_t max_bytes = kMaxStaticVerts * sizeof(PicaStaticVert);
-        const std::size_t aligned_end = std::min<std::size_t>((byte_end + 31u) & ~std::size_t{31u}, max_bytes);
-        if (aligned_end > aligned_off) {
-            GSPGPU_FlushDataCache(reinterpret_cast<rd::u8*>(impl_->static_vbo) + aligned_off,
-                                  static_cast<::u32>(aligned_end - aligned_off));
-        }
         impl_->rain_upload_pending = false;
     }
-    if (impl_->pending_skids.empty() || !impl_->static_vbo) {
+    if (impl_->skid_ring_cap) {
+        for (const auto& patch : impl_->pending_skids) {
+            std::memcpy(impl_->static_vbo + impl_->skid_vbo_base + patch.slot * SkidRing::kVerts,
+                        patch.verts.data(), sizeof(patch.verts));
+        }
         impl_->pending_skids.clear();
-        return;
+        impl_->skid_ring.commit(impl_->static_ibo + impl_->skid_ibo_base, impl_->skid_vbo_base);
     }
-    const std::size_t cap = impl_->skid_ring_cap;
-    std::size_t flush_a_start = cap, flush_a_end = 0;
-    std::size_t flush_b_start = cap, flush_b_end = 0;
-    for (const auto& patch : impl_->pending_skids) {
-        if (patch.slot >= cap) continue;
-        std::memcpy(impl_->static_vbo + impl_->skid_vbo_base + patch.slot * 12u,
-                    patch.verts.data(), sizeof(patch.verts));
-        if (flush_a_start == cap) {
-            flush_a_start = patch.slot;
-            flush_a_end = patch.slot + 1;
-        } else if (patch.slot == flush_a_end) {
-            flush_a_end = patch.slot + 1;
-        } else if (flush_b_start == cap) {
-            flush_b_start = patch.slot;
-            flush_b_end = patch.slot + 1;
-        } else {
-            flush_b_end = patch.slot + 1;
-        }
-    }
-    auto flush_slots = [&](std::size_t s0, std::size_t s1) {
-        if (s0 >= s1) return;
-        const std::size_t byte_off = (static_cast<std::size_t>(impl_->skid_vbo_base) + s0 * 12u) * sizeof(PicaStaticVert);
-        const std::size_t byte_end = (static_cast<std::size_t>(impl_->skid_vbo_base) + s1 * 12u) * sizeof(PicaStaticVert);
-        const std::size_t aligned_off = byte_off & ~std::size_t{31u};
-        const std::size_t max_bytes = kMaxStaticVerts * sizeof(PicaStaticVert);
-        const std::size_t aligned_end = std::min<std::size_t>((byte_end + 31u) & ~std::size_t{31u}, max_bytes);
-        if (aligned_end > aligned_off) {
-            GSPGPU_FlushDataCache(reinterpret_cast<rd::u8*>(impl_->static_vbo) + aligned_off,
-                                  static_cast<::u32>(aligned_end - aligned_off));
-        }
-    };
-    flush_slots(flush_a_start, flush_a_end);
-    flush_slots(flush_b_start, flush_b_end);
-    impl_->pending_skids.clear();
+    // Like the menu renderer, count the synchronized CPU work in build time.
+    impl_->stats.cpu_build_ms +=
+        static_cast<double>(svcGetSystemTick() - t0) * 1000.0 / static_cast<double>(SYSCLOCK_ARM11);
 }
 
 void CtrRaceRendererPica::draw_prepared(float eye_slider, bool flip_vbo) {
     if (!impl_->initialized || impl_->passes.empty()) return;
 
-    constexpr float kRaceMaxParallaxNdc = 0.032f;
+    const bool stereo_active = eye_slider != 0.0f;
     const float stereo_x = -eye_slider * kRaceMaxParallaxNdc;
     const float stereo_y = +eye_slider * kRaceMaxParallaxNdc * impl_->stereo_focus_w;
 
@@ -5058,8 +4932,6 @@ void CtrRaceRendererPica::draw_prepared(float eye_slider, bool flip_vbo) {
     C3D_FVUnifSet(GPU_VERTEX_SHADER, impl_->uLoc_tintClr,
                   impl_->fade_r * kInv255, impl_->fade_g * kInv255,
                   impl_->fade_b * kInv255, kInv255);
-    C3D_FVUnifSet(GPU_VERTEX_SHADER, impl_->uLoc_zBias, 0.0f, 0.0f, 0.0f, 0.0f);
-    C3D_FVUnifSet(GPU_VERTEX_SHADER, impl_->uLoc_stereo, stereo_x, stereo_y, 0.0f, 0.0f);
     set_identity_mvp(impl_->uLoc_mvp);
 
     for (int stage = 1; stage < 6; ++stage) {
@@ -5135,6 +5007,7 @@ void CtrRaceRendererPica::draw_prepared(float eye_slider, bool flip_vbo) {
     DrawState cur_state = DrawState::sky_solid;
     rd::i32 cur_page = -2;
     rd::u8 cur_zb = 0xFF;
+    bool cur_stereo = false;
     rd::i32 cur_mvp = -2; // -1 = identity
     int cur_buf = -1;     // 0 = dyn, 1 = static
     GPU_CULLMODE cur_cull = static_cast<GPU_CULLMODE>(-1);
@@ -5168,11 +5041,13 @@ void CtrRaceRendererPica::draw_prepared(float eye_slider, bool flip_vbo) {
         }
         cur_mvp = idx;
     };
-    auto bind_zb = [&](rd::u8 zb) {
-        if (cur_zb == zb) return;
-        // Shader computes r0.z += zBias.x * r0.w; negate so positive bias moves toward near (-w).
-        C3D_FVUnifSet(GPU_VERTEX_SHADER, impl_->uLoc_zBias, -kZbBuckets[zb], 0.0f, 0.0f, 0.0f);
+    auto bind_offset = [&](rd::u8 zb, bool stereo) {
+        if (cur_zb == zb && cur_stereo == stereo) return;
+        // Negate the bias so positive buckets move toward the near plane (-w).
+        C3D_FVUnifSet(GPU_VERTEX_SHADER, impl_->uLoc_clipOffset,
+                      stereo ? stereo_x : 0.0f, stereo ? stereo_y : 0.0f, -kZbBuckets[zb], 0.0f);
         cur_zb = zb;
+        cur_stereo = stereo;
     };
 
     auto draw_static_list = [&](const std::vector<StaticDrawCmd>& list, rd::u32 begin, rd::u32 end) {
@@ -5192,7 +5067,7 @@ void CtrRaceRendererPica::draw_prepared(float eye_slider, bool flip_vbo) {
             bind_cull((c.zb_bucket == 4u || c.zb_bucket == 7u)
                           ? GPU_CULL_NONE
                           : (c.mirrored ? GPU_CULL_FRONT_CCW : GPU_CULL_BACK_CCW));
-            bind_zb(c.zb_bucket);
+            bind_offset(c.zb_bucket, stereo_active);
             bind_mvp(static_cast<rd::i32>(c.mvp_idx));
             const uint16_t* ibo_base =
                 (c.ibo_src == 1u) ? impl_->frame_world_ibo[0]
@@ -5202,11 +5077,11 @@ void CtrRaceRendererPica::draw_prepared(float eye_slider, bool flip_vbo) {
         }
     };
 
-    auto draw_dyn_range = [&](rd::u32 begin, rd::u32 end) {
+    auto draw_dyn_range = [&](rd::u32 begin, rd::u32 end, bool shift_eye = true) {
         if (begin >= end) return;
         bind_buf(0);
         bind_cull(GPU_CULL_NONE);
-        bind_zb(0);
+        bind_offset(0, shift_eye && stereo_active);
         bind_mvp(-1);
         for (rd::u32 i = begin; i < end; ++i) {
             const auto& b = impl_->dyn_batches[i];
@@ -5232,13 +5107,10 @@ void CtrRaceRendererPica::draw_prepared(float eye_slider, bool flip_vbo) {
         } else {
             C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
         }
-        C3D_FVUnifSet(GPU_VERTEX_SHADER, impl_->uLoc_stereo, stereo_x, stereo_y, 0.0f, 0.0f);
         draw_static_list(impl_->static_draws_opaque, pass.static_opaque_begin, pass.static_opaque_end);
         draw_dyn_range(pass.dyn_opaque_begin, pass.dyn_opaque_end);
-        C3D_FVUnifSet(GPU_VERTEX_SHADER, impl_->uLoc_stereo, 0.0f, 0.0f, 0.0f, 0.0f);
-        draw_dyn_range(pass.dyn_sky_begin, pass.dyn_sky_end);
+        draw_dyn_range(pass.dyn_sky_begin, pass.dyn_sky_end, false);
     }
-    C3D_FVUnifSet(GPU_VERTEX_SHADER, impl_->uLoc_stereo, stereo_x, stereo_y, 0.0f, 0.0f);
 
     // Phase 1: Cutout (alpha test).
     bool any_cutout = false;
@@ -5293,12 +5165,11 @@ void CtrRaceRendererPica::draw_prepared(float eye_slider, bool flip_vbo) {
 
     // Phase 3: Native PICA200 HUD + 60 FPS feathered wipe + rounded screen corners.
     if (impl_->has_hud_pass && !impl_->hud_batches.empty()) {
-        C3D_FVUnifSet(GPU_VERTEX_SHADER, impl_->uLoc_stereo, 0.0f, 0.0f, 0.0f, 0.0f);
         C3D_SetViewport(impl_->hud_vp_px, impl_->hud_vp_py, impl_->hud_vp_pw, impl_->hud_vp_ph);
         C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
         bind_buf(0);
         bind_cull(GPU_CULL_NONE);
-        bind_zb(0);
+        bind_offset(0, false);
         bind_mvp(-1);
         C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
         C3D_AlphaTest(false, GPU_ALWAYS, 0);
@@ -5359,8 +5230,7 @@ void CtrRaceRendererPica::draw_bottom_hud() {
     C3D_FVUnifSet(GPU_VERTEX_SHADER, impl_->uLoc_tintClr,
                   impl_->fade_r * kInv255, impl_->fade_g * kInv255,
                   impl_->fade_b * kInv255, kInv255);
-    C3D_FVUnifSet(GPU_VERTEX_SHADER, impl_->uLoc_zBias, 0.0f, 0.0f, 0.0f, 0.0f);
-    C3D_FVUnifSet(GPU_VERTEX_SHADER, impl_->uLoc_stereo, 0.0f, 0.0f, 0.0f, 0.0f);
+    C3D_FVUnifSet(GPU_VERTEX_SHADER, impl_->uLoc_clipOffset, 0.0f, 0.0f, 0.0f, 0.0f);
     set_identity_mvp(impl_->uLoc_mvp);
 
     C3D_SetViewport(0, 0, 240, 320);

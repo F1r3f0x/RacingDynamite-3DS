@@ -7,6 +7,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 if(NINTENDO_3DS)
     set(RD_SOFT_EXT80 OFF CACHE BOOL "Use portable software IEEE-754 binary80 extended precision")
+else()
+    enable_testing()
 endif()
 
 add_subdirectory(upstream/port)
@@ -16,6 +18,11 @@ if(NINTENDO_3DS)
         target_compile_definitions(rd_core PUBLIC RD_USE_SOFT_EXT80=0)
     endif()
     target_compile_options(rd_core PRIVATE -O3 -flto=auto)
+    # Upstream exports its host optimization level after the consuming target's flags.
+    # Keep its ABI and math options without overriding the 3DS application's -O3.
+    get_target_property(rd_core_options rd_core INTERFACE_COMPILE_OPTIONS)
+    list(REMOVE_ITEM rd_core_options -O2)
+    set_property(TARGET rd_core PROPERTY INTERFACE_COMPILE_OPTIONS "${rd_core_options}")
 
     execute_process(
         COMMAND git -c safe.directory=* rev-parse --short HEAD
@@ -53,6 +60,7 @@ if(NINTENDO_3DS)
         src/backend/ctr_menu_pica.cpp
         src/backend/ctr_profile.cpp
         src/backend/ctr_race_pica.cpp
+        src/backend/ctr_save.cpp
         src/backend/ctr_swkbd.cpp
         src/backend/ctr_vfs.cpp
         src/backend/ctr_video_c3d.cpp
@@ -88,4 +96,6 @@ if(NINTENDO_3DS)
     ctr_create_3dsx(RacingDynamite
         SMDH "${CMAKE_CURRENT_BINARY_DIR}/RacingDynamite.smdh"
     )
+else()
+    add_subdirectory(tests)
 endif()

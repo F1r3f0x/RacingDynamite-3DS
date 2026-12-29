@@ -30,6 +30,7 @@ class CtrProfile {
     std::string ghost_path(std::size_t track_index) const;
 
     std::string root_;
+    rd::MenuState::SettingsImage last_saved_settings_{};
     rd::u32 save_count_ = 0;
     rd::u32 ghost_save_count_ = 0;
     std::string last_error_;

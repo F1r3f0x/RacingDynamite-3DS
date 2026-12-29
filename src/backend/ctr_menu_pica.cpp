@@ -1,6 +1,8 @@
 #include "backend/ctr_menu_pica.hpp"
 
+#include "backend/ctr_gpu_queue.hpp"
 #include "backend/ctr_log.hpp"
+#include "backend/ctr_texture_page.hpp"
 #include "rd_pica_race3d_vsh_shbin.h"
 
 #include <rd/core/gfx/lisa/lisa_packets.h>
@@ -21,11 +23,6 @@
 #include <span>
 #include <vector>
 
-extern "C" {
-// Offset 0 of citro3d's C3D_Context is gxCmdQueue_s (verified from libcitro3d renderqueue.o).
-extern gxCmdQueue_s __C3D_Context;
-}
-
 namespace rd::ctr {
 namespace {
 
@@ -37,19 +34,7 @@ constexpr double kMenuFarW = 24000.0;
 constexpr double kAngleScale = -0.0017453292519943333; // -pi / 1800
 constexpr std::size_t kMaxMenuDynVerts = 8192;         // 24 B/vert -> 192 KiB x2 LinRAM while in menu
 constexpr float kInv255 = 1.0f / 255.0f;
-constexpr std::size_t kVramReserveBytes = 512u * 1024u;
 constexpr std::size_t kStagingBytes = 256u * 256u * 2u; // 128 KiB temp RGBA5551/RGBA4 upload staging
-
-constexpr std::array<rd::u8, 64> kMortonLut = {
-    0x00, 0x01, 0x04, 0x05, 0x10, 0x11, 0x14, 0x15,
-    0x02, 0x03, 0x06, 0x07, 0x12, 0x13, 0x16, 0x17,
-    0x08, 0x09, 0x0C, 0x0D, 0x18, 0x19, 0x1C, 0x1D,
-    0x0A, 0x0B, 0x0E, 0x0F, 0x1A, 0x1B, 0x1E, 0x1F,
-    0x20, 0x21, 0x24, 0x25, 0x30, 0x31, 0x34, 0x35,
-    0x22, 0x23, 0x26, 0x27, 0x32, 0x33, 0x36, 0x37,
-    0x28, 0x29, 0x2C, 0x2D, 0x38, 0x39, 0x3C, 0x3D,
-    0x2A, 0x2B, 0x2E, 0x2F, 0x3A, 0x3B, 0x3E, 0x3F,
-};
 
 inline bool read_u32_ptr(const rd::u8*& cur, const rd::u8* end, rd::u32& out) noexcept {
     if (cur + 4 > end) return false;
@@ -176,56 +161,6 @@ inline uint32_t pack_rgba8_blend(const rd::enhanced::LutBlendEntry& e) noexcept 
            (uint32_t(pack_c8(e.add_b)) << 8) | uint32_t(pack_c8(e.mul));
 }
 
-template <typename PixelT>
-void morton_swizzle_rect(const rd::u8* src, rd::u32 src_w, rd::u32 src_h, rd::u32 src_pitch,
-                         const PixelT* lut, PixelT* dst, uint16_t tw, uint16_t th) noexcept {
-    const std::size_t tiles_x = std::size_t(tw) >> 3;
-    const std::size_t tiles_y = std::size_t(th) >> 3;
-    const PixelT clear_px = lut[0];
-    if (src_w == tw && src_h == th && src_pitch == tw) {
-        for (std::size_t ty = 0; ty < tiles_y; ++ty) {
-            PixelT* tile_row = dst + ty * tiles_x * 64u;
-            const std::size_t sy_base = ty * 8u;
-            for (std::size_t tx = 0; tx < tiles_x; ++tx) {
-                PixelT* tile = tile_row + tx * 64u;
-                const std::size_t sx_base = tx * 8u;
-                for (std::size_t ly = 0; ly < 8u; ++ly) {
-                    const rd::u8* srow = src + (sy_base + ly) * src_pitch + sx_base;
-                    const rd::u8* mrow = kMortonLut.data() + ly * 8u;
-                    for (std::size_t lx = 0; lx < 8u; ++lx) {
-                        tile[mrow[lx]] = lut[srow[lx]];
-                    }
-                }
-            }
-        }
-        return;
-    }
-    for (std::size_t ty = 0; ty < tiles_y; ++ty) {
-        PixelT* tile_row = dst + ty * tiles_x * 64u;
-        const std::size_t sy_base = ty * 8u;
-        for (std::size_t tx = 0; tx < tiles_x; ++tx) {
-            PixelT* tile = tile_row + tx * 64u;
-            const std::size_t sx_base = tx * 8u;
-            if (sy_base >= src_h || sx_base >= src_w) {
-                std::fill_n(tile, 64u, clear_px);
-                continue;
-            }
-            for (std::size_t ly = 0; ly < 8u; ++ly) {
-                const std::size_t sy = sy_base + ly;
-                const rd::u8* mrow = kMortonLut.data() + ly * 8u;
-                if (sy >= src_h) {
-                    for (std::size_t lx = 0; lx < 8u; ++lx) tile[mrow[lx]] = clear_px;
-                    continue;
-                }
-                const rd::u8* srow = src + sy * src_pitch + sx_base;
-                for (std::size_t lx = 0; lx < 8u; ++lx) {
-                    tile[mrow[lx]] = (sx_base + lx < src_w) ? lut[srow[lx]] : clear_px;
-                }
-            }
-        }
-    }
-}
-
 // Fast dirty-tile 8x8 Morton swizzle for 320x200 indexed layers into 512x256 textures.
 // Padding tiles (tx >= 40 or ty >= 25) remain permanently cleared from ensure_ready().
 template <typename PixelT>
@@ -236,13 +171,9 @@ void morton_swizzle_320x200_dirty(const rd::u8* src, rd::u8* prev_buf, bool& pre
     constexpr std::size_t kTilesYAct = 25u;  // 200 / 8
     constexpr std::size_t kTilesXTex = 64u;  // 512 / 8
 
-    std::size_t dirty_ty_min = kTilesYAct;
-    std::size_t dirty_ty_max = 0u;
-
     for (std::size_t ty = 0; ty < kTilesYAct; ++ty) {
         PixelT* tile_row = dst + ty * kTilesXTex * 64u;
         const std::size_t sy_base = ty * 8u;
-        bool row_dirty = false;
         for (std::size_t tx = 0; tx < kTilesXAct; ++tx) {
             const std::size_t sx_base = tx * 8u;
             if (prev_valid) {
@@ -268,54 +199,9 @@ void morton_swizzle_320x200_dirty(const rd::u8* src, rd::u8* prev_buf, bool& pre
                     tile[mrow[lx]] = lut[srow[lx]];
                 }
             }
-            row_dirty = true;
-        }
-        if (row_dirty) {
-            if (ty < dirty_ty_min) dirty_ty_min = ty;
-            dirty_ty_max = ty;
         }
     }
     prev_valid = true;
-
-    if (dirty_ty_min <= dirty_ty_max) {
-        PixelT* flush_ptr = dst + dirty_ty_min * kTilesXTex * 64u;
-        const std::size_t flush_bytes =
-            (dirty_ty_max - dirty_ty_min + 1u) * kTilesXTex * 64u * sizeof(PixelT);
-        GSPGPU_FlushDataCache(flush_ptr, static_cast<::u32>(flush_bytes));
-    }
-}
-
-bool upload_tex_2d(C3D_Tex& tex, uint16_t tw, uint16_t th, GPU_TEXCOLOR fmt,
-                   const void* morton_src, std::size_t bytes,
-                   GPU_TEXTURE_WRAP_PARAM wrap, GPU_TEXTURE_FILTER_PARAM filter,
-                   bool allow_vram, bool& out_in_vram) {
-    out_in_vram = false;
-    const bool try_vram = allow_vram && (vramSpaceFree() >= bytes + kVramReserveBytes);
-    if (try_vram && C3D_TexInitVRAM(&tex, tw, th, fmt)) {
-        C3D_TexSetWrap(&tex, wrap, wrap);
-        C3D_TexSetFilter(&tex, filter, filter);
-        GSPGPU_FlushDataCache(const_cast<void*>(morton_src), static_cast<::u32>(bytes));
-        C3D_TexLoadImage(&tex, morton_src, GPU_TEXFACE_2D, 0);
-        // C3D_SyncTextureCopy ends with gspWaitForEvent(PPF, false), which returns immediately
-        // if PPF was already latched; wait on the GX queue before the caller overwrites staging.
-        gxCmdQueueWait(&__C3D_Context, -1);
-        out_in_vram = true;
-        return true;
-    }
-    if (!C3D_TexInit(&tex, tw, th, fmt)) {
-        return false;
-    }
-    C3D_TexSetWrap(&tex, wrap, wrap);
-    C3D_TexSetFilter(&tex, filter, filter);
-    std::memcpy(tex.data, morton_src, bytes);
-    GSPGPU_FlushDataCache(tex.data, static_cast<::u32>(bytes));
-    return true;
-}
-
-inline void wait_gpu_idle() noexcept {
-    if (C3D_FrameBegin(0)) {
-        C3D_FrameEnd(0);
-    }
 }
 
 inline void set_identity_mvp(int uLoc_mvp) noexcept {
@@ -557,8 +443,7 @@ struct CtrMenuRendererPica::Impl {
     shaderProgram_s program{};
     int uLoc_tintClr = -1;
     int uLoc_mvp = -1;
-    int uLoc_zBias = -1;
-    int uLoc_stereo = -1;
+    int uLoc_clipOffset = -1;
     C3D_AttrInfo attr_info{};
 
     // Lazily allocated while menu is active; freed before entering a race.
@@ -619,6 +504,7 @@ struct CtrMenuRendererPica::Impl {
     bool cached_bd_wide = false;
     bool cached_bd_stereo = false;
     bool cached_bd_valid = false;
+    std::array<bool, 2> backdrop_in_vbo{};
     std::vector<BakedMenuCar> baked_cars;
     std::vector<ObjectMvp> car_mvps;
     std::vector<float> car_focus_w;
@@ -633,8 +519,8 @@ struct CtrMenuRendererPica::Impl {
         const bool had = resources_ready || dyn_vbo[0] || dyn_vbo[1] ||
                          panel_tex.data || overlay_tex[0].data || overlay_tex[1].data || !pages.empty();
         if (had) {
+            if (!gpu::wait_idle()) return;
             C3D_TexBind(0, nullptr);
-            wait_gpu_idle();
             for (auto& p : pages) {
                 if (p.tex.data) C3D_TexDelete(&p.tex);
             }
@@ -807,7 +693,7 @@ struct CtrMenuRendererPica::Impl {
         if (page_offset >= pixels.size()) return nullptr;
 
         const std::size_t avail = std::min<std::size_t>(65536, pixels.size() - page_offset);
-        const rd::u8* src = pixels.data() + page_offset;
+        const auto src = pixels.subspan(page_offset, avail);
         const GPU_TEXCOLOR gpu_fmt = (kind == 0) ? GPU_RGBA5551 : GPU_RGBA4;
         const GPU_TEXTURE_FILTER_PARAM f = last_linear_filter ? GPU_LINEAR : GPU_NEAREST;
 
@@ -824,13 +710,12 @@ struct CtrMenuRendererPica::Impl {
         entry.page_offset = page_offset;
         entry.kind = kind;
         constexpr std::size_t kBytes = 256u * 256u * sizeof(uint16_t);
-        const rd::u32 src_h = static_cast<rd::u32>(std::min<std::size_t>(256, (avail + 255u) / 256u));
 
         if (allow_vram && staging != nullptr) {
             uint16_t* dst = static_cast<uint16_t*>(staging);
-            morton_swizzle_rect(src, 256u, src_h, 256u, lut, dst, 256u, 256u);
-            if (!upload_tex_2d(entry.tex, 256u, 256u, gpu_fmt, dst, kBytes,
-                               GPU_REPEAT, f, true, entry.in_vram)) {
+            morton_swizzle_rect(src, 256u, 256u, 256u, lut, dst, 256u, 256u);
+            if (!gpu::upload_tex_2d(entry.tex, 256u, 256u, gpu_fmt, dst, kBytes,
+                                    GPU_REPEAT, f, entry.in_vram)) {
                 return nullptr;
             }
         } else {
@@ -838,7 +723,7 @@ struct CtrMenuRendererPica::Impl {
             C3D_TexSetWrap(&entry.tex, GPU_REPEAT, GPU_REPEAT);
             C3D_TexSetFilter(&entry.tex, f, f);
             uint16_t* dst = static_cast<uint16_t*>(entry.tex.data);
-            morton_swizzle_rect(src, 256u, src_h, 256u, lut, dst, 256u, 256u);
+            morton_swizzle_rect(src, 256u, 256u, 256u, lut, dst, 256u, 256u);
             GSPGPU_FlushDataCache(dst, static_cast<::u32>(kBytes));
             entry.in_vram = false;
         }
@@ -953,12 +838,19 @@ bool CtrMenuRendererPica::init() {
         const_cast<::u32*>(reinterpret_cast<const ::u32*>(rd_pica_race3d_vsh_shbin)),
         rd_pica_race3d_vsh_shbin_size);
     if (!impl_->vsh_dvlb) return false;
-    shaderProgramInit(&impl_->program);
-    shaderProgramSetVsh(&impl_->program, &impl_->vsh_dvlb->DVLE[0]);
+    if (R_FAILED(shaderProgramInit(&impl_->program)) ||
+        R_FAILED(shaderProgramSetVsh(&impl_->program, &impl_->vsh_dvlb->DVLE[0])) ||
+        !impl_->program.vertexShader) {
+        shutdown();
+        return false;
+    }
     impl_->uLoc_tintClr = shaderInstanceGetUniformLocation(impl_->program.vertexShader, "tintClr");
     impl_->uLoc_mvp = shaderInstanceGetUniformLocation(impl_->program.vertexShader, "mvp");
-    impl_->uLoc_zBias = shaderInstanceGetUniformLocation(impl_->program.vertexShader, "zBias");
-    impl_->uLoc_stereo = shaderInstanceGetUniformLocation(impl_->program.vertexShader, "stereo");
+    impl_->uLoc_clipOffset = shaderInstanceGetUniformLocation(impl_->program.vertexShader, "clipOffset");
+    if (impl_->uLoc_tintClr < 0 || impl_->uLoc_mvp < 0 || impl_->uLoc_clipOffset < 0) {
+        shutdown();
+        return false;
+    }
     AttrInfo_Init(&impl_->attr_info);
     AttrInfo_AddLoader(&impl_->attr_info, 0, GPU_FLOAT, 4);
     AttrInfo_AddLoader(&impl_->attr_info, 1, GPU_SHORT, 2);
@@ -973,6 +865,7 @@ bool CtrMenuRendererPica::init() {
 void CtrMenuRendererPica::shutdown() {
     if (!impl_) return;
     impl_->release_resources_internal();
+    if (gpu::hung()) return;
     if (impl_->vsh_dvlb) {
         shaderProgramFree(&impl_->program);
         DVLB_Free(impl_->vsh_dvlb);
@@ -982,21 +875,19 @@ void CtrMenuRendererPica::shutdown() {
 }
 
 void CtrMenuRendererPica::release_resources() {
-    if (impl_) impl_->release_resources_internal();
+    if (impl_ && impl_->resources_ready) impl_->release_resources_internal();
 }
 
 bool CtrMenuRendererPica::ensure_ready(const rd::EngineContext& ctx, bool linear_filter) {
-    if (!impl_->initialized) return false;
+    if (!impl_->initialized || gpu::hung()) return false;
     const auto& g = ctx.menu_graphics;
     if (!g.backdrop) return false;
 
-    impl_->last_linear_filter = linear_filter;
+    // Only commit_gpu_uploads changes filters on live textures. Recording a
+    // new value here would mask that change before the previous frame drains.
+    if (impl_->resources_ready) return true;
     impl_->ensure_tables(ctx);
-
-    if (impl_->resources_ready) {
-        impl_->update_filter_all(linear_filter);
-        return true;
-    }
+    impl_->last_linear_filter = linear_filter;
 
     const std::size_t dyn_bytes = kMaxMenuDynVerts * sizeof(PicaVert);
     for (int i = 0; i < 2; ++i) {
@@ -1036,21 +927,27 @@ bool CtrMenuRendererPica::ensure_ready(const rd::EngineContext& ctx, bool linear
 
     // Pre-upload backdrop & car model textures into VRAM (with FCRAM fallback).
     void* staging = linearAlloc(kStagingBytes);
-    const auto& bd_tex = g.backdrop->textures();
-    for (std::size_t si = 0; si < bd_tex.sheets.size(); ++si) {
-        impl_->get_or_upload_page(bd_tex, 0, static_cast<rd::u16>(si), 0, 0, staging, true);
-    }
-    if (g.models) {
-        const auto& car_tex = g.models->scene.textures;
-        for (std::size_t si = 0; si < car_tex.sheets.size(); ++si) {
-            const auto pixels = car_tex.sheets[si].mip_level(0);
-            for (std::size_t off = 0; off < pixels.size(); off += 65536u) {
-                impl_->get_or_upload_page(car_tex, 1, static_cast<rd::u16>(si),
-                                          static_cast<rd::u32>(off), 0, staging, true);
+    auto preload = [&](const rd::gfx::LisaTextures& textures, rd::u8 group) {
+        for (std::size_t si = 0; si < textures.sheets.size(); ++si) {
+            const auto size = textures.sheets[si].mip_level(0).size();
+            for (std::size_t off = 0; off < size; off += 65536u) {
+                if (!impl_->get_or_upload_page(textures, group, static_cast<rd::u16>(si),
+                                               static_cast<rd::u32>(off), 0, staging, true)) {
+                    return false;
+                }
+                if (group == 0) break; // Backdrops reference only the first page.
             }
         }
-    }
+        return true;
+    };
+    const bool loaded = preload(g.backdrop->textures(), 0) &&
+                        (!g.models || preload(g.models->scene.textures, 1));
+    if (gpu::hung()) return false; // The transfer may still reference staging.
     if (staging) linearFree(staging);
+    if (!loaded) {
+        impl_->release_resources_internal();
+        return false;
+    }
 
     impl_->resources_ready = true;
     log_printf("MENU_PICA", "ready (pages=%lu/%lu vram, lin_free=%lu KiB, vram_free=%lu KiB)",
@@ -1065,7 +962,7 @@ bool CtrMenuRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                                         bool linear_filter, bool stereo_active) {
     if (!impl_->initialized || !impl_->resources_ready) return false;
     const auto& g = ctx.menu_graphics;
-    if (!g.backdrop) return false;
+    if (!g.backdrop || ctx.primary_surface.pixels.size() < 320u * 200u) return false;
 
     const ::u64 t0 = svcGetSystemTick();
     (void)linear_filter; // Applied in commit_gpu_uploads() once PICA200 is idle.
@@ -1108,6 +1005,7 @@ bool CtrMenuRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
         wide_aspect != impl_->cached_bd_wide || stereo_active != impl_->cached_bd_stereo) {
         impl_->cached_bd_verts.clear();
         impl_->cached_bd_batches.clear();
+        impl_->backdrop_in_vbo.fill(false);
         impl_->bd_opaque_tris.clear();
         impl_->bd_blend_tris.clear();
 
@@ -1161,7 +1059,7 @@ bool CtrMenuRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
             } else if (cmd.opcode == 17) {
                 C3D_Tex* tex = impl_->get_or_upload_page(bd_tex, 0, static_cast<rd::u16>(cmd.sheet),
                                                          cmd.page_offset, 0);
-                if (!tex) continue;
+                if (!tex) return false;
                 const PicaVert v0 = make_2d_vert_uv16(cmd.vertices[0].x * kInv256, cmd.vertices[0].y * kInv256,
                                                       pack_uv_fp16_s16(cmd.uv[0]), pack_uv_fp16_s16(65536 - cmd.uv[1]),
                                                       255, 255, 255, 255, bg_x_scale, bg_y_scale, z_k);
@@ -1176,7 +1074,7 @@ bool CtrMenuRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                 const rd::u8 kind = (cmd.lookup == rd::gfx::LisaLookup::transparency) ? 2u : 1u;
                 C3D_Tex* tex = impl_->get_or_upload_page(bd_tex, 0, static_cast<rd::u16>(cmd.sheet),
                                                          cmd.page_offset, kind);
-                if (!tex) continue;
+                if (!tex) return false;
                 const PicaVert v0 = make_2d_vert_uv16(cmd.vertices[0].x * kInv256, cmd.vertices[0].y * kInv256,
                                                       pack_uv_fp16_s16(cmd.uv[0]), pack_uv_fp16_s16(65536 - cmd.uv[1]),
                                                       255, 255, 255, 255, bg_x_scale, bg_y_scale, z_k);
@@ -1191,7 +1089,7 @@ bool CtrMenuRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                 const rd::u8 kind = (cmd.lookup == rd::gfx::LisaLookup::transparency) ? 2u : 1u;
                 C3D_Tex* tex = impl_->get_or_upload_page(bd_tex, 0, static_cast<rd::u16>(cmd.sheet),
                                                          cmd.page_offset, kind);
-                if (!tex) continue;
+                if (!tex) return false;
                 RdQuadCorner pts[6]{};
                 rd_quad_triangles(cmd.vertices[0].x, cmd.vertices[0].y, cmd.half_u, cmd.half_v,
                                   cmd.uv.data(), cmd.width, cmd.u_axis_y, cmd.v_axis_x, cmd.height, pts);
@@ -1230,7 +1128,12 @@ bool CtrMenuRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
     if (!impl_->cached_bd_verts.empty() && vert_count < kMaxMenuDynVerts) {
         const std::size_t avail_verts = kMaxMenuDynVerts - vert_count;
         const std::size_t copy_verts = std::min(impl_->cached_bd_verts.size(), avail_verts);
-        std::memcpy(vbo_dst + vert_count, impl_->cached_bd_verts.data(), copy_verts * sizeof(PicaVert));
+        // Pass 0 always owns the prefix, untouched by the later passes. Each
+        // idle VBO needs that prefix copied only once per backdrop change.
+        if (!impl_->backdrop_in_vbo[impl_->vbo_idx]) {
+            std::memcpy(vbo_dst, impl_->cached_bd_verts.data(), copy_verts * sizeof(PicaVert));
+            impl_->backdrop_in_vbo[impl_->vbo_idx] = true;
+        }
         const rd::u32 base_v = static_cast<rd::u32>(vert_count);
         for (const auto& b : impl_->cached_bd_batches) {
             if (b.first >= copy_verts) break;
@@ -1243,7 +1146,9 @@ bool CtrMenuRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
 
     // Pass 1: panel_layer (hash-cached 512x256 GPU_RGBA4).
     const auto& pr = g.panel_rect;
-    if (pr[3] > pr[1] && pr[2] >= pr[0] && g.panel_layer.size() >= 320u * 200u) {
+    if (pr[3] > pr[1] && pr[2] >= pr[0]) {
+        if (g.panel_layer.size() < 320u * 200u || !impl_->panel_tex.data ||
+            impl_->prev_panel_pixels.size() != 320u * 200u) return false;
         const rd::i32 py0 = std::clamp<rd::i32>(pr[1], 0, 200);
         const rd::i32 py1 = std::clamp<rd::i32>(pr[3], 0, 200);
         const std::size_t hash_off = static_cast<std::size_t>(py0) * 320u;
@@ -1273,19 +1178,18 @@ bool CtrMenuRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
 
     // Pass 2: primary_surface.pixels overlay (logo, flags, previews, selection, corners, notices).
     // Double-buffered so dirty-tile Morton swizzling runs inside prepare_frame() overlapping Frame N-1.
-    if (ctx.primary_surface.pixels.size() >= 320u * 200u) {
+    {
         const uint32_t oh = fnv1a_hash_u32(ctx.primary_surface.pixels.data(), 320u * 200u);
         if (!impl_->overlay_hash_valid || oh != impl_->last_overlay_hash) {
             const int dst_idx = impl_->overlay_draw_idx ^ 1;
-            if (impl_->overlay_tex[dst_idx].data &&
-                impl_->prev_overlay_pixels[dst_idx].size() == 320u * 200u) {
-                morton_swizzle_320x200_dirty(ctx.primary_surface.pixels.data(),
-                                             impl_->prev_overlay_pixels[dst_idx].data(),
-                                             impl_->prev_overlay_valid[dst_idx],
-                                             impl_->menu_shade_lut_rgba8.data(),
-                                             static_cast<uint32_t*>(impl_->overlay_tex[dst_idx].data));
-                impl_->overlay_draw_idx = dst_idx;
-            }
+            if (!impl_->overlay_tex[dst_idx].data ||
+                impl_->prev_overlay_pixels[dst_idx].size() != 320u * 200u) return false;
+            morton_swizzle_320x200_dirty(ctx.primary_surface.pixels.data(),
+                                         impl_->prev_overlay_pixels[dst_idx].data(),
+                                         impl_->prev_overlay_valid[dst_idx],
+                                         impl_->menu_shade_lut_rgba8.data(),
+                                         static_cast<uint32_t*>(impl_->overlay_tex[dst_idx].data));
+            impl_->overlay_draw_idx = dst_idx;
             impl_->overlay_hash_valid = true;
             impl_->last_overlay_hash = oh;
         }
@@ -1451,7 +1355,7 @@ bool CtrMenuRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
                         const rd::u8 kind = (opaque || cutout) ? 0u : 2u;
                         C3D_Tex* tex = impl_->get_or_upload_page(md.scene.textures, 1, sheet_idx,
                                                                  page_offset, kind);
-                        if (!tex) continue;
+                        if (!tex) return false;
                         const MenuDrawState st = opaque ? MenuDrawState::tex_opaque_3d
                                                         : (cutout ? MenuDrawState::tex_cutout_3d
                                                                   : MenuDrawState::tex_blend_3d);
@@ -1523,14 +1427,6 @@ bool CtrMenuRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
         impl_->emit_wipe(vbo_dst, vert_count, static_cast<float>(progress));
     }
 
-    if (vert_count > 0) {
-        const std::size_t raw_bytes = vert_count * sizeof(PicaVert);
-        const std::size_t flush_bytes =
-            std::min<std::size_t>((raw_bytes + 31u) & ~std::size_t{31u},
-                                  kMaxMenuDynVerts * sizeof(PicaVert));
-        GSPGPU_FlushDataCache(vbo_dst, static_cast<::u32>(flush_bytes));
-    }
-
     const ::u64 t1 = svcGetSystemTick();
     impl_->stats.triangles = static_cast<rd::u32>(vert_count / 3u);
     impl_->stats.batches = static_cast<rd::u32>(impl_->batches.size());
@@ -1538,7 +1434,7 @@ bool CtrMenuRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
     impl_->stats.vram_pages = impl_->vram_page_count;
     impl_->stats.cpu_build_ms =
         static_cast<double>(t1 - t0) * 1000.0 / static_cast<double>(SYSCLOCK_ARM11);
-    return true;
+    return !impl_->batches.empty();
 }
 
 void CtrMenuRendererPica::commit_gpu_uploads(const rd::EngineContext& ctx, bool linear_filter) {
@@ -1568,8 +1464,7 @@ void CtrMenuRendererPica::draw_prepared(float eye_slider, bool flip_vbo) {
     C3D_SetAttrInfo(&impl_->attr_info);
     C3D_SetBufInfo(&impl_->dyn_buf_info[impl_->vbo_idx]);
     C3D_FVUnifSet(GPU_VERTEX_SHADER, impl_->uLoc_tintClr, kInv255, kInv255, kInv255, kInv255);
-    C3D_FVUnifSet(GPU_VERTEX_SHADER, impl_->uLoc_zBias, 0.0f, 0.0f, 0.0f, 0.0f);
-    C3D_FVUnifSet(GPU_VERTEX_SHADER, impl_->uLoc_stereo, 0.0f, 0.0f, 0.0f, 0.0f);
+    C3D_FVUnifSet(GPU_VERTEX_SHADER, impl_->uLoc_clipOffset, 0.0f, 0.0f, 0.0f, 0.0f);
     set_identity_mvp(impl_->uLoc_mvp);
 
     for (int stage = 1; stage < 6; ++stage) {
@@ -1691,7 +1586,7 @@ void CtrMenuRendererPica::draw_prepared(float eye_slider, bool flip_vbo) {
     float cur_st_y = 0.0f;
     auto set_stereo = [&](float sx, float sy) {
         if (sx != cur_st_x || sy != cur_st_y) {
-            C3D_FVUnifSet(GPU_VERTEX_SHADER, impl_->uLoc_stereo, sx, sy, 0.0f, 0.0f);
+            C3D_FVUnifSet(GPU_VERTEX_SHADER, impl_->uLoc_clipOffset, sx, sy, 0.0f, 0.0f);
             cur_st_x = sx;
             cur_st_y = sy;
         }

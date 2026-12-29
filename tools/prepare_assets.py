@@ -11,6 +11,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 
 SECTOR_DATA = 2048
 SECTOR_RAW = 2352
@@ -168,7 +169,11 @@ def extract_iso_image(image_path: Path, data_out: Path) -> int:
 
 def copy_data_dir(src_data: Path, data_out: Path) -> int:
     copied = 0
-    for root, dirs, files in os.walk(src_data):
+
+    def on_error(error: OSError) -> None:
+        raise error
+
+    for root, dirs, files in os.walk(src_data, onerror=on_error):
         dirs[:] = [d for d in dirs if d.upper() not in ("DIRECTX", "DOSBOX", "GOG-SUPPORT", "MUSIC")]
         rel = Path(root).relative_to(src_data)
         target_dir = data_out / rel
@@ -290,6 +295,84 @@ def dir_size_bytes(path: Path) -> int:
     return total
 
 
+def find_sources(source: Path) -> tuple[Path, Path | None]:
+    if source.is_file():
+        return source, find_child_ci(source.parent, "music", want_dir=True)
+
+    image = find_child_ci(source, "game.gog", want_dir=False)
+    if image is None:
+        sub = find_child_ci(source, "ignition", want_dir=True)
+        if sub is not None:
+            image = find_child_ci(sub, "game.gog", want_dir=False)
+    music = find_child_ci(source, "music", want_dir=True)
+    if image is not None:
+        return image, find_child_ci(image.parent, "music", want_dir=True) or music
+
+    data = source
+    if find_child_ci(data, "levels", want_dir=True) is None:
+        data = find_child_ci(source, "data", want_dir=True)
+    if data is None or find_child_ci(data, "levels", want_dir=True) is None:
+        raise ValueError(f"{source} does not contain game.gog or LEVELS/")
+    return data, music
+
+
+def check_destination(target: Path, sources: list[Path]) -> None:
+    def contains(parent: Path, child: Path) -> bool:
+        # A mounted FAT card can resolve different spellings to the same directory.
+        return child.is_relative_to(parent) or (
+            parent.exists()
+            and any(p.exists() and p.samefile(parent) for p in (child, *child.parents))
+        )
+
+    resolved = target.resolve()
+    for src in sources:
+        source = src.resolve()
+        if contains(source, resolved) or contains(resolved, source):
+            raise ValueError(f"Input {source} and output {resolved} overlap")
+    if target.is_symlink() or (target.exists() and not target.is_dir()):
+        raise ValueError(f"Expected a directory at {target}, got a symlink or file")
+
+
+def keep_extra_file(src: str, dst: str) -> None:
+    if not os.path.exists(dst):
+        shutil.copy2(src, dst)
+
+
+def install_staged(staging: Path, out_dir: Path, force: bool) -> None:
+    # Rollback directories must survive TemporaryDirectory cleanup if recovery fails.
+    replacements = []
+    for name in ("data", "music"):
+        staged = staging / name
+        if not staged.is_dir():
+            continue
+        target = out_dir / name
+        backup = out_dir / f".{name}.previous"
+        if backup.exists() or backup.is_symlink():
+            raise ValueError(f"Recover {backup} from the previous interrupted install first")
+        if target.exists() and (name == "music" or not force):
+            shutil.copytree(target, staged, dirs_exist_ok=True, symlinks=True,
+                            copy_function=keep_extra_file)
+        replacements.append((staged, target, backup))
+
+    moved = []
+    try:
+        for staged, target, backup in replacements:
+            if target.exists():
+                target.rename(backup)
+            moved.append((staged, target, backup))
+            staged.rename(target)
+    except BaseException:
+        for staged, target, backup in reversed(moved):
+            if target.exists():
+                target.rename(staged)
+            if backup.exists():
+                backup.rename(target)
+        raise
+    for _, _, backup in moved:
+        if backup.exists():
+            shutil.rmtree(backup)
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         description="Extract and validate retail Ignition assets for Racing Dynamite 3DS."
@@ -317,7 +400,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument(
         "--force",
         action="store_true",
-        help="Remove existing data/ before extracting.",
+        help="Replace data/ after validation, discarding extra files in the old data/.",
     )
     args = parser.parse_args(argv)
 
@@ -337,61 +420,47 @@ def main(argv: list[str]) -> int:
     music_out = out_dir / "music"
     profile_out = out_dir / "profile"
 
-    if args.force and data_out.exists():
-        shutil.rmtree(data_out)
-
     print(f"Source: {source}")
     print(f"Target: {out_dir}")
+    try:
+        data_src, music_src = find_sources(source)
+        sources = [data_src]
+        if not args.skip_music and music_src is not None:
+            sources.append(music_src)
+            check_destination(music_out, sources)
+        check_destination(data_out, sources)
 
-    music_src: Path | None = None
-    if source.is_file():
-        extracted = extract_iso_image(source, data_out)
-        music_src = find_child_ci(source.parent, "music", want_dir=True)
-    else:
-        gog_img = find_child_ci(source, "game.gog", want_dir=False)
-        if gog_img is None:
-            sub = find_child_ci(source, "ignition", want_dir=True)
-            if sub is not None:
-                gog_img = find_child_ci(sub, "game.gog", want_dir=False)
-        if gog_img is not None:
-            extracted = extract_iso_image(gog_img, data_out)
-            music_src = find_child_ci(gog_img.parent, "music", want_dir=True) or find_child_ci(
-                source, "music", want_dir=True
-            )
-        else:
-            src_data = source
-            if find_child_ci(src_data, "levels", want_dir=True) is None:
-                sub_data = find_child_ci(src_data, "data", want_dir=True)
-                if sub_data is not None:
-                    src_data = sub_data
-            if find_child_ci(src_data, "levels", want_dir=True) is None:
-                print(
-                    f"Error: {source} does not contain game.gog or LEVELS/.",
-                    file=sys.stderr,
-                )
+        out_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=out_dir, prefix=".prepare-") as work:
+            staging = Path(work)
+            staged_data = staging / "data"
+            if data_src.is_file():
+                extracted = extract_iso_image(data_src, staged_data)
+            else:
+                extracted = copy_data_dir(data_src, staged_data)
+
+            missing = validate_data(staged_data)
+            if missing:
+                print("Validation FAILED. Missing items:", file=sys.stderr)
+                for item in missing:
+                    print(f"  - {item}", file=sys.stderr)
                 return 1
-            extracted = copy_data_dir(src_data, data_out)
-            music_src = find_child_ci(source, "music", want_dir=True)
 
-    music_count = 0
-    if not args.skip_music and music_src is not None:
-        music_count = import_music(music_src, music_out)
+            music_count = 0
+            if not args.skip_music and music_src is not None:
+                music_count = import_music(music_src, staging / "music")
+            profile_out.mkdir(parents=True, exist_ok=True)
+            install_staged(staging, out_dir, args.force)
+    except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
 
-    profile_out.mkdir(parents=True, exist_ok=True)
-
-    missing = validate_data(data_out)
     data_mb = dir_size_bytes(data_out) / (1024 * 1024)
     music_mb = dir_size_bytes(music_out) / (1024 * 1024)
 
     print(f"Data files:   {extracted} ({data_mb:.1f} MiB) -> {data_out}")
     print(f"Music tracks: {music_count} ({music_mb:.1f} MiB) -> {music_out}")
     print(f"Profile dir:  {profile_out}")
-
-    if missing:
-        print("Validation FAILED. Missing items:", file=sys.stderr)
-        for item in missing:
-            print(f"  - {item}", file=sys.stderr)
-        return 1
 
     print("Validation PASSED (all 7 tracks + core assets present).")
     return 0

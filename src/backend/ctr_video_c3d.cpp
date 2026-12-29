@@ -1,6 +1,8 @@
 #include "backend/ctr_video_c3d.hpp"
 
+#include "backend/ctr_gpu_queue.hpp"
 #include "backend/ctr_log.hpp"
+#include "backend/ctr_texture_page.hpp"
 
 #include <rd/enhanced/lut_blend.hpp>
 
@@ -10,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -21,13 +24,96 @@ extern gxCmdQueue_s __C3D_Context;
 }
 
 namespace rd::ctr {
+namespace gpu {
 namespace {
 
-inline void wait_top_vblank0(::u32 vb_before) noexcept {
-    while (C3D_FrameCounter(0) == vb_before) {
-        gspWaitForAnyEvent();
+// citro3d owns one global queue. Keep its private layout dependency in this
+// translation unit, and share one terminal error across all renderer lifetimes.
+std::atomic<bool> failed{false};
+
+bool fail(const char* reason) noexcept {
+    if (failed.exchange(true)) return false;
+    const auto& q = __C3D_Context;
+    log_printf("GPU_HANG", "%s | gxq num=%u cur=%u last=%u cmdbuf=%.1f%%", reason,
+               static_cast<unsigned>(q.numEntries), static_cast<unsigned>(q.curEntry),
+               static_cast<unsigned>(q.lastEntry), static_cast<double>(C3D_GetCmdBufUsage()) * 100.0);
+    if (q.entries) {
+        const unsigned n = std::min<unsigned>(q.numEntries, 32u);
+        for (unsigned i = 0; i < n; ++i) {
+            const auto& e = q.entries[i];
+            log_printf("GPU_HANG", "  gx[%u] type=%u a0=0x%08lx a1=0x%08lx a2=0x%08lx",
+                       i, static_cast<unsigned>(e.type), static_cast<unsigned long>(e.args[0]),
+                       static_cast<unsigned long>(e.args[1]), static_cast<unsigned long>(e.args[2]));
+        }
     }
+    return false;
 }
+
+// A timed gxCmdQueueWait itself sleeps in gspWaitForAnyEvent. Use only
+// nonblocking probes so the watchdog still fires if GSP stops signalling.
+template <class Ready>
+bool wait_until(Ready ready, const char* reason) noexcept {
+    if (hung()) return false;
+    if (ready()) return true;
+    const ::u64 start = svcGetSystemTick();
+    do {
+        if (svcGetSystemTick() - start >= 3ull * SYSCLOCK_ARM11) return fail(reason);
+        svcSleepThread(200'000);
+        if (hung()) return false;
+    } while (!ready());
+    return true;
+}
+
+bool idle_now() noexcept {
+    return gxCmdQueueWait(&__C3D_Context, 0);
+}
+
+bool wait_top_vblank0(::u32 before) noexcept {
+    return wait_until([=] { return C3D_FrameCounter(0) != before; }, "VBlank0 timeout (3000ms)");
+}
+
+bool begin_frame() noexcept {
+    if (!wait_idle()) return false;
+    return C3D_FrameBegin(C3D_FRAME_NONBLOCK) || fail("C3D_FrameBegin failed");
+}
+
+} // namespace
+
+bool hung() noexcept {
+    return failed.load();
+}
+
+bool wait_idle() noexcept {
+    return wait_until(idle_now, "GX queue timeout (3000ms)");
+}
+
+bool upload_tex_2d(C3D_Tex& tex, std::uint16_t tw, std::uint16_t th, GPU_TEXCOLOR fmt,
+                   const void* morton_src, std::size_t bytes, GPU_TEXTURE_WRAP_PARAM wrap,
+                   GPU_TEXTURE_FILTER_PARAM filter, bool& out_in_vram) {
+    constexpr std::size_t kVramReserveBytes = 512u * 1024u;
+    if (hung()) return false;
+    out_in_vram = vramSpaceFree() >= bytes + kVramReserveBytes && C3D_TexInitVRAM(&tex, tw, th, fmt);
+    if (!out_in_vram && !C3D_TexInit(&tex, tw, th, fmt)) return false;
+    C3D_TexSetWrap(&tex, wrap, wrap);
+    C3D_TexSetFilter(&tex, filter, filter);
+    if (!out_in_vram) {
+        std::memcpy(tex.data, morton_src, bytes);
+        GSPGPU_FlushDataCache(tex.data, static_cast<::u32>(bytes));
+        return true;
+    }
+
+    // Outside a frame C3D_TexLoadImage can block forever on queue/PPF waits.
+    // In a transfer-only frame it just enqueues a GX copy. No target is
+    // drawn and only the explicitly flushed staging data is consumed.
+    if (!begin_frame()) return false;
+    GSPGPU_FlushDataCache(const_cast<void*>(morton_src), static_cast<::u32>(bytes));
+    C3D_TexLoadImage(&tex, morton_src, GPU_TEXFACE_2D, 0);
+    C3D_FrameEnd(GX_CMDLIST_FLUSH);
+    return wait_idle();
+}
+
+} // namespace gpu
+namespace {
 
 uint16_t next_pow2(rd::u32 v) noexcept {
     rd::u32 p = 64;
@@ -47,24 +133,6 @@ inline uint32_t pack_rgba8_blend(const rd::enhanced::LutBlendEntry& e) noexcept 
         return static_cast<uint32_t>(std::clamp(q, 0, 255));
     };
     return (to8(e.add_r) << 24) | (to8(e.add_g) << 16) | (to8(e.add_b) << 8) | to8(e.mul);
-}
-
-constexpr std::array<rd::u8, 64> kMortonLut = {
-    0x00, 0x01, 0x04, 0x05, 0x10, 0x11, 0x14, 0x15,
-    0x02, 0x03, 0x06, 0x07, 0x12, 0x13, 0x16, 0x17,
-    0x08, 0x09, 0x0C, 0x0D, 0x18, 0x19, 0x1C, 0x1D,
-    0x0A, 0x0B, 0x0E, 0x0F, 0x1A, 0x1B, 0x1E, 0x1F,
-    0x20, 0x21, 0x24, 0x25, 0x30, 0x31, 0x34, 0x35,
-    0x22, 0x23, 0x26, 0x27, 0x32, 0x33, 0x36, 0x37,
-    0x28, 0x29, 0x2C, 0x2D, 0x38, 0x39, 0x3C, 0x3D,
-    0x2A, 0x2B, 0x2E, 0x2F, 0x3A, 0x3B, 0x3E, 0x3F,
-};
-
-inline void wait_gpu_idle() noexcept {
-    // Wait for any queued PICA200/GX commands to finish before freeing GPU-referenced buffers.
-    if (C3D_FrameBegin(0)) {
-        C3D_FrameEnd(0);
-    }
 }
 
 inline rd::u64 ticks_to_ns(::u64 ticks) noexcept {
@@ -107,7 +175,6 @@ struct CtrVideoC3d::Impl {
     double pending_hud_conv_ms = 0.0;
 
     bool suppress_present = false;
-    bool gpu_hung = false;
     bool prev_pica_submitted = false;
     ::u32 prev_vb_at_submit = 0;
     rd::u64 last_submit_ns = 0;
@@ -144,18 +211,10 @@ struct CtrVideoC3d::Impl {
         hud_has_data = false;
     }
 
-    void release_hud_surface() {
-        if (hud_tex_valid) {
-            C3D_TexBind(0, nullptr);
-            wait_gpu_idle();
-        }
-        release_hud_surface_unlocked();
-    }
-
-    void release_surface() {
+    bool release_surface() {
         if (hud_tex_valid || tex_valid || staging[0] || staging[1]) {
+            if (!gpu::wait_idle()) return false;
             C3D_TexBind(0, nullptr);
-            wait_gpu_idle();
         }
         release_hud_surface_unlocked();
         for (int i = 0; i < 2; ++i) {
@@ -174,6 +233,7 @@ struct CtrVideoC3d::Impl {
         tex_w = 0;
         tex_h = 0;
         buf_idx = 0;
+        return true;
     }
 
     void apply_filter() {
@@ -186,7 +246,9 @@ struct CtrVideoC3d::Impl {
 
     bool ensure_hud_surface(rd::u32 w, rd::u32 h) {
         if (hud_tex_valid && hud_w == w && hud_h == h) return true;
-        release_hud_surface();
+        // Called only by commit_sync_fn, after the previous frame drained.
+        if (hud_tex_valid) C3D_TexBind(0, nullptr);
+        release_hud_surface_unlocked();
         const uint16_t tw = next_pow2(w);
         const uint16_t th = next_pow2(h);
         const GPU_TEXTURE_FILTER_PARAM f = linear_filter ? GPU_LINEAR : GPU_NEAREST;
@@ -328,17 +390,21 @@ bool CtrVideoC3d::open() {
 
 void CtrVideoC3d::on_suspend() noexcept {
     if (!impl_ || !impl_->initialized) return;
-    if (!impl_->gpu_hung) {
-        gxCmdQueueWait(&__C3D_Context, 3'000'000'000LL);
-    }
+    wait_idle();
     impl_->prev_pica_submitted = false;
     impl_->prev_vb_at_submit = 0;
+}
+
+bool CtrVideoC3d::wait_idle() noexcept {
+    return !impl_ || !impl_->initialized || gpu::wait_idle();
 }
 
 void CtrVideoC3d::close() {
     if (!impl_ || !impl_->initialized) return;
     impl_->bottom_drawer = nullptr;
-    impl_->release_surface();
+    // C3D_Fini waits indefinitely. On timeout leave GPU allocations to the
+    // OS at process exit, since a stalled queue may still reference them.
+    if (!wait_idle() || !impl_->release_surface()) return;
     // Detach borrowed DEPTH16 pointer before C3D_Fini() deletes render targets so it is not double-freed.
     if (impl_->top_target_right) {
         C3D_FrameBufDepth(&impl_->top_target_right->frameBuf, nullptr, GPU_RB_DEPTH16);
@@ -498,77 +564,44 @@ void CtrVideoC3d::update_hud_overlay(const rd::hal::FrameView& frame,
     impl_->hud_has_data = true;
 }
 
-void CtrVideoC3d::present_pica_race(
-    const std::function<void()>& prepare_async_fn,
+bool CtrVideoC3d::present_pica_race(
+    const std::function<bool()>& prepare_async_fn,
     const std::function<void()>& commit_sync_fn,
     const std::function<void(float eye_slider, bool flip_vbo)>& draw_3d_fn, bool draw_hud,
     bool redraw_bottom, bool clear_color, const std::function<void()>& post_submit_fn,
     const std::function<void()>& draw_bottom_hud_fn) {
-    if (!impl_->initialized || impl_->gpu_hung) return;
+    if (!impl_->initialized || gpu::hung() || !prepare_async_fn || !draw_3d_fn) return false;
 
     const float slider = std::clamp(osGet3DSliderState(), 0.0f, 1.0f);
     const bool stereo_active = (slider > 0.01f) && (impl_->top_target_right != nullptr);
 
     // Overlap CPU preparation of frame N (into the idle double-buffered dyn_vbo) with
     // PICA200 rasterization of frame N-1 before waiting for the GPU queue to go idle.
-    if (prepare_async_fn) prepare_async_fn();
+    if (!prepare_async_fn()) return false;
 
     const ::u64 t_wait0 = svcGetSystemTick();
-
-    auto report_gpu_hang = [&] {
-        impl_->gpu_hung = true;
-        const gxCmdQueue_s& q = __C3D_Context;
-        log_printf("GPU_HANG",
-                   "PICA200 did not finish previous frame within 3000ms (presents=%llu) | "
-                   "gxq num=%u cur=%u last=%u cmdbuf=%.1f%%",
-                   static_cast<unsigned long long>(impl_->present_count),
-                   static_cast<unsigned>(q.numEntries),
-                   static_cast<unsigned>(q.curEntry),
-                   static_cast<unsigned>(q.lastEntry),
-                   static_cast<double>(C3D_GetCmdBufUsage()) * 100.0);
-        if (q.entries) {
-            const unsigned n = std::min<unsigned>(q.numEntries, 32u);
-            for (unsigned i = 0; i < n; ++i) {
-                const auto& e = q.entries[i];
-                log_printf("GPU_HANG",
-                           "  gx[%u] type=%u a0=0x%08lx a1=0x%08lx a2=0x%08lx",
-                           i, static_cast<unsigned>(e.type),
-                           static_cast<unsigned long>(e.args[0]),
-                           static_cast<unsigned long>(e.args[1]),
-                           static_cast<unsigned long>(e.args[2]));
-            }
-        }
-    };
 
     // 2. Wait for top-screen VBlank0 so Frame N-1 swaps cleanly onto the LCD and FB[back] is free.
     bool vb_already_passed = false;
     if (impl_->prev_pica_submitted) {
         vb_already_passed = (C3D_FrameCounter(0) != impl_->prev_vb_at_submit);
-        wait_top_vblank0(impl_->prev_vb_at_submit);
+        if (!gpu::wait_top_vblank0(impl_->prev_vb_at_submit)) return false;
     }
 
     // 3. Ensure Frame N-1's GPU queue completed (normally 0 ms wait since GPU started at t ~ 1 ms).
     //    If PICA200 was still busy at/after VBlank0 (or took > 14.5 ms when CPU arrived late),
     //    wait one more VBlank0 so GX_DisplayTransfer never overwrites the live scanning front buffer.
-    const bool gpu_done_now = gxCmdQueueWait(&__C3D_Context, 0);
-    if (!gpu_done_now) {
-        if (!gxCmdQueueWait(&__C3D_Context, 3'000'000'000LL)) {
-            report_gpu_hang();
-            return;
-        }
-    }
+    const bool gpu_done_now = gpu::idle_now();
+    if (!gpu_done_now && !wait_idle()) return false;
     if (impl_->prev_pica_submitted) {
         const float gpu_ms = C3D_GetDrawingTime();
         impl_->last_gpu_draw_ms = gpu_ms;
         if (!gpu_done_now || (vb_already_passed && gpu_ms > 14.5f)) {
-            wait_top_vblank0(C3D_FrameCounter(0));
+            if (!gpu::wait_top_vblank0(C3D_FrameCounter(0))) return false;
             ++impl_->tear_guard_count;
         }
     }
-    if (!C3D_FrameBegin(C3D_FRAME_NONBLOCK)) {
-        report_gpu_hang();
-        return;
-    }
+    if (!gpu::begin_frame()) return false;
 
     const ::u64 t_wait1 = svcGetSystemTick();
 
@@ -588,7 +621,7 @@ void CtrVideoC3d::present_pica_race(
                           Impl::kTopClearRgb565, 0);
     C3D_FrameDrawOn(impl_->top_target);
 
-    if (draw_3d_fn) draw_3d_fn(stereo_active ? -slider : 0.0f, !stereo_active);
+    draw_3d_fn(stereo_active ? -slider : 0.0f, !stereo_active);
 
     // Right eye when stereoscopic 3D slider > 0 (shares DEPTH16 with top_target).
     if (stereo_active) {
@@ -597,7 +630,7 @@ void CtrVideoC3d::present_pica_race(
                               clear_color ? C3D_CLEAR_ALL : C3D_CLEAR_DEPTH,
                               Impl::kTopClearRgb565, 0);
         C3D_FrameDrawOn(impl_->top_target_right);
-        if (draw_3d_fn) draw_3d_fn(+slider, true);
+        draw_3d_fn(+slider, true);
     }
 
     // Switch back to citro2d only when drawing legacy HUD overlay or dirty bottom-screen UI.
@@ -651,6 +684,9 @@ void CtrVideoC3d::present_pica_race(
     }
 
     impl_->prev_vb_at_submit = C3D_FrameCounter(0);
+    // Both renderers rely on citro3d's single linear-heap flush before the
+    // queue runs. This covers both eyes, VBOs, indices and dirty menu tiles.
+    // GX_CMDLIST_FLUSH alone is only safe on our separate DMA upload path.
     C3D_FrameEnd(0);
     impl_->prev_pica_submitted = true;
     const ::u64 t_draw1 = svcGetSystemTick();
@@ -668,10 +704,11 @@ void CtrVideoC3d::present_pica_race(
     impl_->last_sync_ms = sync_ms;
     impl_->last_present_ms = impl_->last_conv_ms + sync_ms;
     ++impl_->present_count;
+    return true;
 }
 
 bool CtrVideoC3d::set_mode(rd::u32 width, rd::u32 height) {
-    if (!impl_->initialized || width == 0 || height == 0 || width > 1024 || height > 1024) {
+    if (!impl_->initialized || gpu::hung() || width == 0 || height == 0 || width > 1024 || height > 1024) {
         return false;
     }
     if (impl_->tex_valid && impl_->width == width && impl_->height == height) {
@@ -681,7 +718,7 @@ bool CtrVideoC3d::set_mode(rd::u32 width, rd::u32 height) {
     const uint16_t tw = next_pow2(width);
     const uint16_t th = next_pow2(height);
 
-    impl_->release_surface();
+    if (!impl_->release_surface()) return false;
 
     // Prefer VRAM for fast sampling, fall back to linear FCRAM if VRAM is tight.
     bool in_vram = true;
@@ -738,7 +775,7 @@ bool CtrVideoC3d::set_mode(rd::u32 width, rd::u32 height) {
 }
 
 void CtrVideoC3d::present(const rd::hal::FrameView& frame) {
-    if (!impl_->initialized || !frame.palette) return;
+    if (!impl_->initialized || gpu::hung() || !frame.palette) return;
     if (impl_->suppress_present) return;
     if (!impl_->tex_valid) return;
     if (frame.width != impl_->width || frame.height != impl_->height) {
@@ -800,12 +837,11 @@ void CtrVideoC3d::present(const rd::hal::FrameView& frame) {
 
     // Synchronize with previous GPU frame before overwriting VRAM texture.
     impl_->prev_pica_submitted = false;
+    if (!gpu::wait_top_vblank0(C3D_FrameCounter(0)) || !gpu::begin_frame()) return;
     if (impl_->stereo_enabled) {
-        wait_gpu_idle();
         gfxSet3D(false);
         impl_->stereo_enabled = false;
     }
-    C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
 
     constexpr ::u32 kTransferFlags =
         GX_TRANSFER_FLIP_VERT(0) |
@@ -838,7 +874,7 @@ void CtrVideoC3d::present(const rd::hal::FrameView& frame) {
 void CtrVideoC3d::present_ui_only() {
     if (!impl_->initialized) return;
     impl_->prev_pica_submitted = false;
-    C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+    if (!gpu::wait_top_vblank0(C3D_FrameCounter(0)) || !gpu::begin_frame()) return;
     impl_->draw_top_and_bottom();
     C3D_FrameEnd(0);
 }
@@ -854,7 +890,8 @@ void CtrVideoC3d::toggle_filter() noexcept {
 
 bool CtrVideoC3d::is_wide() const noexcept { return impl_->wide_aspect; }
 bool CtrVideoC3d::is_linear() const noexcept { return impl_->linear_filter; }
-bool CtrVideoC3d::gpu_hung() const noexcept { return impl_->gpu_hung; }
+bool CtrVideoC3d::gpu_hung() const noexcept { return gpu::hung(); }
+bool CtrVideoC3d::stereo_active() const noexcept { return impl_->stereo_enabled; }
 rd::u32 CtrVideoC3d::mode_width() const noexcept { return impl_->width; }
 rd::u32 CtrVideoC3d::mode_height() const noexcept { return impl_->height; }
 rd::u64 CtrVideoC3d::present_count() const noexcept { return impl_->present_count; }
@@ -902,14 +939,14 @@ bool CtrVideoC3d::save_last_frame_ppm(const char* path) const {
     return std::fclose(fp) == 0;
 }
 
-bool CtrVideoC3d::save_top_framebuffer_ppm(const char* path) const {
-    if (!path || !impl_->initialized) return false;
+bool CtrVideoC3d::save_top_framebuffer_ppm(const char* path, bool right_eye) const {
+    if (!path || !impl_->initialized || (right_eye && !stereo_active())) return false;
 
     // Wait for GSP to finish transferring the last C3D frame to the top framebuffer.
-    gspWaitForVBlank();
+    if (!gpu::wait_idle() || !gpu::wait_top_vblank0(C3D_FrameCounter(0))) return false;
 
     ::u16 fb_w = 0, fb_h = 0;
-    ::u8* fb = gfxGetFramebuffer(GFX_TOP, GFX_LEFT, &fb_w, &fb_h);
+    ::u8* fb = gfxGetFramebuffer(GFX_TOP, right_eye ? GFX_RIGHT : GFX_LEFT, &fb_w, &fb_h);
     if (!fb || fb_w != 240 || fb_h != 400) return false;
     const bool is_565 = (gfxGetScreenFormat(GFX_TOP) == GSP_RGB565_OES);
     GSPGPU_InvalidateDataCache(fb, 240u * 400u * (is_565 ? 2u : 3u));
@@ -952,7 +989,7 @@ bool CtrVideoC3d::capture_framebuffers_to_log(const char* tag) const {
     if (!impl_->initialized || !log_net_connected()) return false;
     const char* base = (tag && tag[0]) ? tag : "shot";
 
-    gspWaitForVBlank();
+    if (!gpu::wait_idle() || !gpu::wait_top_vblank0(C3D_FrameCounter(0))) return false;
 
     auto send_screen = [&](gfxScreen_t screen, ::u16 expect_w, ::u16 expect_h, const char* suffix) -> bool {
         ::u16 w = 0, h = 0;
@@ -1016,19 +1053,6 @@ bool CtrVideoC3d::last_frame_has_content() const noexcept {
         }
     }
     return false;
-}
-
-inline void wait_gpu_idle() noexcept {
-    // Wait for any queued PICA200/GX commands to finish before freeing GPU-referenced buffers.
-    if (C3D_FrameBegin(0)) {
-        C3D_FrameEnd(0);
-    }
-}
-
-inline rd::u64 ticks_to_ns(::u64 ticks) noexcept {
-    const rd::u64 secs = ticks / SYSCLOCK_ARM11;
-    const rd::u64 rem = ticks % SYSCLOCK_ARM11;
-    return secs * 1'000'000'000ull + (rem * 1'000'000'000ull) / SYSCLOCK_ARM11;
 }
 
 } // namespace rd::ctr

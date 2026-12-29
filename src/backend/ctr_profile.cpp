@@ -1,10 +1,10 @@
 #include "backend/ctr_profile.hpp"
+#include "backend/ctr_save.hpp"
 
 #include <rd/core/input/menu_reset.h>
 
-#include <cerrno>
+#include <algorithm>
 #include <cstdio>
-#include <sys/stat.h>
 #include <vector>
 
 namespace rd::ctr {
@@ -16,35 +16,6 @@ std::string trim_trailing_slashes(std::string path) {
         path.pop_back();
     }
     return path;
-}
-
-bool make_dirs_recursive(const std::string& dir) {
-    if (dir.empty()) return false;
-    struct stat st{};
-    if (stat(dir.c_str(), &st) == 0) return S_ISDIR(st.st_mode);
-
-    std::size_t pos = 0;
-    const std::size_t colon = dir.find(":/");
-    if (colon != std::string::npos) {
-        pos = colon + 2;
-    } else if (dir[0] == '/') {
-        pos = 1;
-    }
-
-    while (pos <= dir.size()) {
-        const std::size_t slash = dir.find('/', pos);
-        const std::string prefix = (slash == std::string::npos) ? dir : dir.substr(0, slash);
-        if (!prefix.empty()) {
-            if (mkdir(prefix.c_str(), 0755) != 0 && errno != EEXIST) {
-                if (stat(prefix.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
-                    return false;
-                }
-            }
-        }
-        if (slash == std::string::npos) break;
-        pos = slash + 1;
-    }
-    return true;
 }
 
 bool read_exact_file(const std::string& path, std::size_t expected_size, std::vector<rd::u8>& out) {
@@ -71,30 +42,6 @@ bool read_exact_file(const std::string& path, std::size_t expected_size, std::ve
     return got == expected_size;
 }
 
-bool atomic_write_file(const std::string& parent_dir, const std::string& dst,
-                       std::span<const rd::u8> bytes) {
-    if (!make_dirs_recursive(parent_dir)) return false;
-
-    const std::string tmp = dst + ".tmp";
-    std::FILE* fp = std::fopen(tmp.c_str(), "wb");
-    if (!fp) return false;
-
-    const std::size_t written =
-        bytes.empty() ? 0 : std::fwrite(bytes.data(), 1, bytes.size(), fp);
-    const int closed = std::fclose(fp);
-    if (closed != 0 || written != bytes.size()) {
-        std::remove(tmp.c_str());
-        return false;
-    }
-
-    std::remove(dst.c_str());
-    if (std::rename(tmp.c_str(), dst.c_str()) != 0) {
-        std::remove(tmp.c_str());
-        return false;
-    }
-    return true;
-}
-
 } // namespace
 
 CtrProfile::CtrProfile(std::string root) : root_(trim_trailing_slashes(std::move(root))) {}
@@ -115,8 +62,7 @@ std::string CtrProfile::ghost_path(std::size_t track_index) const {
 
 bool CtrProfile::has_settings() const {
     if (root_.empty()) return false;
-    struct stat st{};
-    return stat(settings_path().c_str(), &st) == 0 && S_ISREG(st.st_mode);
+    return !recover_save(settings_path()).empty();
 }
 
 bool CtrProfile::load(rd::Engine& engine) {
@@ -124,9 +70,8 @@ bool CtrProfile::load(rd::Engine& engine) {
     if (root_.empty()) return false;
 
     bool loaded_settings = false;
-    const std::string btz_path = settings_path();
-    struct stat st{};
-    if (stat(btz_path.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+    const std::string btz_path = recover_save(settings_path());
+    if (!btz_path.empty()) {
         std::vector<rd::u8> bytes;
         if (read_exact_file(btz_path, rd::formats::kBtzFileSize, bytes) &&
             engine.context().menu.load_settings(bytes)) {
@@ -137,9 +82,8 @@ bool CtrProfile::load(rd::Engine& engine) {
     }
 
     for (std::size_t i = 0; i < engine.best_trials().size(); ++i) {
-        const std::string gpath = ghost_path(i);
+        const std::string gpath = recover_save(ghost_path(i));
         if (gpath.empty()) continue;
-        if (stat(gpath.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
         std::vector<rd::u8> bytes;
         if (!read_exact_file(gpath, rd::formats::kGstFileSize, bytes) ||
             !engine.import_best(i, bytes)) {
@@ -155,24 +99,23 @@ bool CtrProfile::store(rd::Engine& engine, bool reset_ghosts) {
     if (root_.empty()) return false;
 
     const auto bytes = engine.context().menu.export_settings();
-    if (!atomic_write_file(root_, settings_path(), bytes)) {
+    if (!write_save(settings_path(), bytes)) {
         last_error_ = "Failed to save IGN_WIN.BTZ";
         return false;
     }
 
+    last_saved_settings_ = bytes;
+    ++save_count_;
     if (reset_ghosts) {
         for (auto idx : engine.context().menu.ghost_reset_order) {
             const std::string gpath = ghost_path(idx);
-            if (!gpath.empty()) {
-                if (std::remove(gpath.c_str()) != 0 && errno != ENOENT) {
-                    last_error_ = "Failed to remove ghost during reset";
-                }
+            if (!gpath.empty() && !erase_save(gpath)) {
+                last_error_ = "Failed to remove ghost during reset";
             }
         }
     }
 
-    ++save_count_;
-    return true;
+    return last_error_.empty();
 }
 
 bool CtrProfile::save_trial(const rd::formats::GstGhost& best) {
@@ -185,7 +128,7 @@ bool CtrProfile::save_trial(const rd::formats::GstGhost& best) {
     }
 
     const auto bytes = rd::formats::save_gst_ghost(best);
-    if (!atomic_write_file(ghosts_dir(), ghost_path(static_cast<std::size_t>(best.track)), bytes)) {
+    if (!write_save(ghost_path(static_cast<std::size_t>(best.track)), bytes)) {
         last_error_ = "Failed to save ghost";
         return false;
     }
@@ -195,11 +138,11 @@ bool CtrProfile::save_trial(const rd::formats::GstGhost& best) {
 }
 
 bool CtrProfile::verify_saved_settings() const {
-    if (root_.empty()) return false;
+    if (save_count_ == 0) return false;
     std::vector<rd::u8> bytes;
     if (!read_exact_file(settings_path(), rd::formats::kBtzFileSize, bytes)) return false;
-    rd::formats::BtzSettings decoded{};
-    return rd::formats::load_btz_settings(bytes, decoded);
+    rd::MenuState decoded;
+    return std::ranges::equal(bytes, last_saved_settings_) && decoded.load_settings(bytes);
 }
 
 } // namespace rd::ctr

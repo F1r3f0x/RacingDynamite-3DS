@@ -23,6 +23,7 @@ class CtrVideoC3d final : public rd::hal::IVideoOutput {
     bool open();
     void close();
     void on_suspend() noexcept;
+    bool wait_idle() noexcept;
 
     bool set_mode(rd::u32 width, rd::u32 height) override;
     void present(const rd::hal::FrameView& frame) override;
@@ -30,7 +31,9 @@ class CtrVideoC3d final : public rd::hal::IVideoOutput {
     void set_suppress_present(bool suppress) noexcept;
     void clear_hud_overlay() noexcept;
     void update_hud_overlay(const rd::hal::FrameView& frame, std::span<const rd::u8> panel_lookup);
-    void present_pica_race(const std::function<void()>& prepare_async_fn,
+    // False means there was no submission. Recover with software rendering
+    // unless gpu_hung() is set, in which case all GPU work must stop.
+    bool present_pica_race(const std::function<bool()>& prepare_async_fn,
                            const std::function<void()>& commit_sync_fn,
                            const std::function<void(float eye_slider, bool flip_vbo)>& draw_3d_fn,
                            bool draw_hud, bool redraw_bottom = true, bool clear_color = true,
@@ -41,13 +44,14 @@ class CtrVideoC3d final : public rd::hal::IVideoOutput {
     void toggle_aspect() noexcept;
     void toggle_filter() noexcept;
     bool save_last_frame_ppm(const char* path) const;
-    bool save_top_framebuffer_ppm(const char* path) const;
+    bool save_top_framebuffer_ppm(const char* path, bool right_eye = false) const;
     bool capture_framebuffers_to_log(const char* tag) const;
     bool last_frame_has_content() const noexcept;
 
     bool is_wide() const noexcept;
     bool is_linear() const noexcept;
     bool gpu_hung() const noexcept;
+    bool stereo_active() const noexcept;
     rd::u32 mode_width() const noexcept;
     rd::u32 mode_height() const noexcept;
     rd::u64 present_count() const noexcept;

@@ -14,6 +14,11 @@
 
 namespace rd::ctr {
 
+constexpr rd::u8 confirm_scan(rd::u32 language) noexcept {
+    constexpr rd::u8 scans[] = {21, 36, 31, 31, 36, 24}; // Y, J, S, S, J, O
+    return scans[language < 6 ? language : 5];
+}
+
 struct CtrUiHints {
     bool in_race = false;
     bool results_advance = false;
@@ -45,7 +50,7 @@ class CtrClock final : public rd::hal::IClock {
 
 class CtrInput final : public rd::hal::IInputSource {
   public:
-    void set_ui_hints(CtrUiHints hints) noexcept { hints_ = hints; }
+    void set_ui_hints(CtrUiHints hints) noexcept;
     void set_controls(const CtrControlMap& map) noexcept { controls_ = map; }
     const CtrControlMap& controls() const noexcept { return controls_; }
     bool consume_remapped_button(CtrButton& out) noexcept {
@@ -63,7 +68,10 @@ class CtrInput final : public rd::hal::IInputSource {
         scripted_cpad_y_ = cpad_y;
     }
 
-    void poll() override;
+    // The outer loop samples once, even on a frame without a simulation tick.
+    // Engine polls consume that snapshot and must never clear a new HID edge.
+    void sample_frame();
+    void poll() override {}
     bool pop_key_event(rd::hal::KeyEvent& out) override;
     bool is_key_held(rd::u8 pc_scancode) const noexcept override { return held_keys_[pc_scancode]; }
     rd::hal::AnalogAxes axes(rd::u32 device_index) const noexcept override;
@@ -105,6 +113,7 @@ class CtrInput final : public rd::hal::IInputSource {
     rd::i16 scripted_cpad_x_ = 0;
     rd::i16 scripted_cpad_y_ = 0;
     rd::u32 held_buttons_ = 0;
+    rd::u32 blocked_ui_buttons_ = 0;
     rd::i16 cpad_x_ = 0;
     rd::i16 cpad_y_ = 0;
     bool touch_down_ = false;

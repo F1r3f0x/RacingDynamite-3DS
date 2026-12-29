@@ -1,4 +1,5 @@
 #include "backend/ctr_bottom_ui.hpp"
+#include "backend/ctr_gpu_queue.hpp"
 
 #include "rd_ui_icon_t3x.h"
 #include "rd_ui_logo_t3x.h"
@@ -145,6 +146,8 @@ struct CtrBottomUi::Impl {
     int pressed_tile = -1; // 0..5 = remap tile, 6 = reset button
 
     rd::u64 last_refresh_ms = 0;
+    rd::u64 save_warning_until = 0;
+    C2D_Text save_warning{};
     bool dirty = true;
     int redraw_frames = 2;
 
@@ -226,6 +229,7 @@ struct CtrBottomUi::Impl {
     void rebuild_text() {
         if (!text_buf) return;
         C2D_TextBufClear(text_buf);
+        if (save_warning_until) parse_text(save_warning, "Save failed. Check the SD card.");
 
         const ::u32 col_white = C2D_Color32(236, 240, 248, 255);
         const ::u32 col_muted = C2D_Color32(154, 170, 196, 255);
@@ -257,7 +261,7 @@ struct CtrBottomUi::Impl {
             case BottomUiTab::telemetry: {
                 parse_text(hdr_title, "CAR TELEMETRY");
                 if (telemetry.in_race) {
-                    const int pos = std::max<int>(1, telemetry.rank + 1);
+                    const int pos = telemetry.position();
                     const int lap = std::max<int>(1, telemetry.lap + 1);
                     std::snprintf(buf, sizeof(buf), "POS #%d   LAP %d", pos, lap);
                     parse_text(hdr_right, buf);
@@ -464,7 +468,7 @@ bool CtrBottomUi::init() {
 }
 
 void CtrBottomUi::shutdown() {
-    if (!impl_ || !impl_->initialized) return;
+    if (!impl_ || !impl_->initialized || !gpu::wait_idle()) return;
     if (impl_->icon_sheet) {
         C2D_SpriteSheetFree(impl_->icon_sheet);
         impl_->icon_sheet = nullptr;
@@ -533,6 +537,12 @@ const char* CtrBottomUi::active_tab_name() const noexcept {
 
 bool CtrBottomUi::swap_ui_active() const noexcept {
     return impl_ && impl_->active_tab == BottomUiTab::swap_ui;
+}
+
+void CtrBottomUi::show_save_error(rd::u64 now_ms) noexcept {
+    if (!impl_->initialized) return;
+    impl_->save_warning_until = now_ms + 6000u;
+    impl_->rebuild_text();
 }
 
 void CtrBottomUi::mark_dirty() noexcept {
@@ -650,6 +660,10 @@ BottomUiActions CtrBottomUi::handle_touch(bool down, bool held, rd::u16 x, rd::u
 
 void CtrBottomUi::update_telemetry(const BottomUiTelemetry& t, rd::u64 now_ms) {
     if (!impl_->initialized) return;
+    if (impl_->save_warning_until && now_ms >= impl_->save_warning_until) {
+        impl_->save_warning_until = 0;
+        impl_->dirty = true;
+    }
 
     const bool state_changed =
         impl_->telemetry.in_race != t.in_race ||
@@ -697,7 +711,7 @@ void CtrBottomUi::update_telemetry(const BottomUiTelemetry& t, rd::u64 now_ms) {
             const double rpm_pct = std::clamp(t.rpm, 0.0, 100.0);
             const int rpm_val = static_cast<int>(std::lround(rpm_pct * 80.0));
             const int rpm_seg = static_cast<int>(std::ceil((rpm_pct / 100.0) * 20.0));
-            const rd::i32 pos = std::max<rd::i32>(1, t.rank + 1);
+            const rd::i32 pos = t.position();
             const rd::i32 lap = std::max<rd::i32>(1, t.lap + 1);
             const int lap_cs = to_cs(t.lap_elapsed);
             const int best_cs = to_cs(t.lap_best);
@@ -1061,6 +1075,11 @@ void CtrBottomUi::draw() const {
                          C2D_Color32(110, 224, 146, 255));
             break;
         }
+    }
+    if (impl_->save_warning_until) {
+        C2D_DrawRectSolid(0, 0, 0.9f, 320, 24, C2D_Color32(140, 27, 29, 255));
+        C2D_DrawText(&impl_->save_warning, C2D_WithColor | C2D_AlignCenter,
+                     160, 4, 1.0f, 0.5f, 0.5f, C2D_Color32(255, 255, 255, 255));
     }
 }
 

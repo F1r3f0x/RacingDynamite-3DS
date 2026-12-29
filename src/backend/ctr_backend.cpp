@@ -63,15 +63,24 @@ void CtrInput::sync_key(rd::u8 code, bool down) {
 }
 
 void CtrInput::inject_key_tap(rd::u8 pc_scancode) {
-    if (!pc_scancode) return;
-    if (!held_keys_[pc_scancode] && injected_tap_state_[pc_scancode] == 0) {
-        held_keys_[pc_scancode] = true;
-        injected_tap_state_[pc_scancode] = 1;
-        events_.push_back(rd::hal::KeyEvent{pc_scancode, true});
-    }
+    if (!pc_scancode || injected_tap_state_[pc_scancode] == 1) return;
+    // swkbd can return while the cached Enter that opened it is still held.
+    // The core's press latch needs a release before it accepts another press.
+    sync_key(pc_scancode, false);
+    sync_key(pc_scancode, true);
+    injected_tap_state_[pc_scancode] = 1;
 }
 
-void CtrInput::poll() {
+void CtrInput::set_ui_hints(CtrUiHints hints) noexcept {
+    if (hints_.confirm_prompt != hints.confirm_prompt || hints_.in_race != hints.in_race ||
+        hints_.remap_capture != hints.remap_capture) {
+        // Never reinterpret held throttle, brake or menu buttons as a new UI choice.
+        blocked_ui_buttons_ |= held_buttons_ & (KEY_A | KEY_B);
+    }
+    hints_ = hints;
+}
+
+void CtrInput::sample_frame() {
     hidScanInput();
     ::u32 held = hidKeysHeld();
     ::u32 down = hidKeysDown();
@@ -99,6 +108,7 @@ void CtrInput::poll() {
     }
 
     held_buttons_ = held;
+    blocked_ui_buttons_ &= held & ~down;
     cpad_x_ = cpad.dx;
     cpad_y_ = cpad.dy;
 
@@ -138,10 +148,11 @@ void CtrInput::poll() {
         if ((held & KEY_LEFT) != 0) next[kScanLeft] = true;
         if ((held & KEY_RIGHT) != 0) next[kScanRight] = true;
 
-        if ((held & KEY_A) != 0) {
+        const ::u32 ui_held = held & ~blocked_ui_buttons_;
+        if ((ui_held & KEY_A) != 0) {
             next[hints_.confirm_prompt ? hints_.confirm_yes_scan : kScanEnter] = true;
         }
-        if ((held & KEY_B) != 0) {
+        if ((ui_held & KEY_B) != 0) {
             next[hints_.confirm_prompt ? kScanN : kScanEsc] = true;
         }
     } else {

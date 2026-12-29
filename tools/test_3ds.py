@@ -113,46 +113,56 @@ def run_single_track(
     race_ticks: int,
     max_ticks: int,
     timeout: int,
+    realtime: bool = False,
 ) -> tuple[bool, dict, dict[str, dict[str, float | int]], list[str]]:
     cfg_path = app_dir / "autotest.cfg"
     sd_out = app_dir / "autotest"
     report_sd = sd_out / "report.json"
 
-    if sd_out.exists():
-        shutil.rmtree(sd_out)
-    sd_out.mkdir(parents=True, exist_ok=True)
-
-    cfg_path.write_text(
-        f"track={track}\n"
-        f"race_ticks={race_ticks}\n"
-        f"max_ticks={max_ticks}\n"
-        f"capture=1\n"
-        f"out_dir=sdmc:/3ds/RacingDynamite/autotest\n",
-        encoding="utf-8",
-    )
-
-    print(f"Launching Azahar smoke test (track {track}): {rom}")
-    print(f"SDMC autotest dir: {sd_out}")
-
-    proc = subprocess.Popen(
-        [str(azahar), "-w", str(rom)],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
     try:
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            if report_sd.is_file():
-                # Give the app a brief moment to finish closing cleanly.
-                time.sleep(0.5)
-                break
-            if proc.poll() is not None:
-                break
-            time.sleep(0.25)
+        cfg = cfg_path.open("x", encoding="utf-8")
+    except FileExistsError:
+        return False, {}, {}, [f"Existing {cfg_path} left untouched. Move it before testing."]
+    except OSError as exc:
+        return False, {}, {}, [f"Cannot create {cfg_path}: {exc}"]
+
+    try:
+        with cfg:
+            if sd_out.exists():
+                shutil.rmtree(sd_out)
+            sd_out.mkdir()
+            cfg.write(
+                f"track={track}\n"
+                f"race_ticks={race_ticks}\n"
+                f"max_ticks={max_ticks}\n"
+                f"realtime={int(realtime)}\n"
+                "capture=1\n"
+                "out_dir=sdmc:/3ds/RacingDynamite/autotest\n"
+            )
+
+        print(f"Launching Azahar smoke test (track {track}): {rom}")
+        print(f"SDMC autotest dir: {sd_out}")
+        proc = subprocess.Popen(
+            [str(azahar), "-w", str(rom)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if report_sd.is_file():
+                    # Give the app a brief moment to finish closing cleanly.
+                    time.sleep(0.5)
+                    break
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.25)
+        finally:
+            stop_process(proc)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, {}, {}, [f"Azahar smoke test failed: {exc}"]
     finally:
-        stop_process(proc)
-        if cfg_path.exists():
-            cfg_path.unlink()
+        cfg_path.unlink(missing_ok=True)
 
     if not report_sd.is_file():
         return False, {}, {}, [
@@ -168,6 +178,8 @@ def run_single_track(
         shutil.copy2(debug_log_sd, out_dir / "debug.log")
 
     expected_shots = ["01_lang", "02_intro", "03_menu", "04_race", "05_pause"]
+    if report.get("stereo_active"):
+        expected_shots.append("04_race_right")
     optional_shots = ["03b_car_select"]
     shot_stats: dict[str, dict[str, float | int]] = {}
     failures: list[str] = []
@@ -194,8 +206,14 @@ def run_single_track(
             png = out_dir / f"{stem}.png"
             convert_ppm_to_png(ppm, png)
 
+    if "04_race_right" in shot_stats and "04_race" in shot_stats:
+        if (sd_out / "04_race_right.ppm").read_bytes() == (sd_out / "04_race.ppm").read_bytes():
+            failures.append("stereo race captures have identical left and right eyes")
+
     if not report.get("boot_ok"):
         failures.append("boot_ok is false")
+    if report.get("realtime", False) != realtime:
+        failures.append(f"realtime={report.get('realtime')} != expected {realtime}")
     if not report.get("passed"):
         failures.append(f"autotest reported passed=false (stage={report.get('stage')}, error={report.get('error')})")
     if report.get("load_error"):
@@ -245,6 +263,8 @@ def run_single_track(
     print(f"Total ticks:    {report.get('total_ticks')} (presents={report.get('presents')})")
     print(f"Intro frames:   {report.get('intro_frames')}")
     print(f"Race ticks:     {report.get('race_ticks')} (peak_speed={report.get('peak_speed')})")
+    print(f"Race pacing:    steps={report.get('race_steps')} realtime={report.get('realtime')} "
+          f"bottom gap={report.get('max_bottom_gap_ms')}ms min SFX blocks={report.get('min_sfx_blocks')}")
     print(
         f"Tick ms:        avg={report.get('avg_tick_ms')} max={report.get('max_tick_ms')} "
         f"(race avg={report.get('race_avg_tick_ms')} max={report.get('race_max_tick_ms')})"
@@ -311,6 +331,11 @@ def main(argv: list[str]) -> int:
         help="Sequentially run all 7 tracks (0..6) into <out>/track_0..track_6",
     )
     parser.add_argument(
+        "--realtime",
+        action="store_true",
+        help="Exercise normal race frame pacing and interpolation during scripted play",
+    )
+    parser.add_argument(
         "--race-ticks",
         type=int,
         default=60,
@@ -361,7 +386,7 @@ def main(argv: list[str]) -> int:
     if not args.all_tracks:
         ok, _report, _shots, failures = run_single_track(
             rom, azahar, sdmc, app_dir, args.out, args.track,
-            args.race_ticks, args.max_ticks, args.timeout,
+            args.race_ticks, args.max_ticks, args.timeout, args.realtime,
         )
         if not ok:
             print("\nRESULT: FAIL", file=sys.stderr)
@@ -376,7 +401,7 @@ def main(argv: list[str]) -> int:
     for t in range(7):
         ok, report, _shots, failures = run_single_track(
             rom, azahar, sdmc, app_dir, args.out / f"track_{t}", t,
-            args.race_ticks, args.max_ticks, args.timeout,
+            args.race_ticks, args.max_ticks, args.timeout, args.realtime,
         )
         summary_rows.append((t, ok, report, failures))
         if not ok:
@@ -401,5 +426,11 @@ def main(argv: list[str]) -> int:
     return 1 if any_fail else 0
 
 
+def terminate(signum: int, _frame: object) -> None:
+    # Make CI cancellation unwind the same finally blocks as Ctrl+C.
+    raise SystemExit(128 + signum)
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, terminate)
     raise SystemExit(main(sys.argv[1:]))

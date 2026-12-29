@@ -1,5 +1,6 @@
 #include "backend/ctr_cd_audio.hpp"
 
+#include "backend/ctr_cd_audio_stream.hpp"
 #include "backend/ctr_log.hpp"
 
 #include <3ds.h>
@@ -16,7 +17,7 @@
 namespace rd::ctr {
 namespace {
 
-constexpr rd::i64 kCdRate = 44100;
+using cd_audio::kCdRate;
 constexpr rd::i64 kSector = kCdRate / 75; // 588 frames per 75 Hz CD sector
 constexpr std::size_t kHwBufCount = 12; // ~92.9 ms @ 44.1 kHz, 12 bufs = ~1.11 s (192 KiB LinRAM)
 constexpr rd::u32 kHwFramesPerBuf = 4096;
@@ -51,82 +52,12 @@ bool matches_track_stem(std::string_view stem_lower, rd::i32 track) {
            stem_lower == ("ignition_" + padded) || stem_lower == ("ignition-" + padded);
 }
 
-rd::u16 read_u16_le(const rd::u8* p) noexcept {
-    return static_cast<rd::u16>(p[0] | (static_cast<rd::u16>(p[1]) << 8));
-}
-
-rd::u32 read_u32_le(const rd::u8* p) noexcept {
-    return static_cast<rd::u32>(p[0]) | (static_cast<rd::u32>(p[1]) << 8) |
-           (static_cast<rd::u32>(p[2]) << 16) | (static_cast<rd::u32>(p[3]) << 24);
-}
-
-struct WavInfo {
-    rd::i32 sample_rate = 0;
-    rd::i32 channels = 0;
-    rd::i64 total_pcm = 0;
-    rd::i64 data_offset = 0;
-};
-
-bool probe_wav_file(const std::string& path, WavInfo& out) {
+bool probe_wav_file(const std::string& path, cd_audio::WavInfo& out) {
     std::FILE* fp = std::fopen(path.c_str(), "rb");
     if (!fp) return false;
-
-    rd::u8 hdr[12]{};
-    if (std::fread(hdr, 1, sizeof(hdr), fp) != sizeof(hdr) ||
-        std::memcmp(hdr, "RIFF", 4) != 0 || std::memcmp(hdr + 8, "WAVE", 4) != 0) {
-        std::fclose(fp);
-        return false;
-    }
-
-    bool have_fmt = false;
-    bool have_data = false;
-    rd::u16 audio_fmt = 0;
-    rd::u16 channels = 0;
-    rd::u32 sample_rate = 0;
-    rd::u16 bits_per_sample = 0;
-    rd::i64 data_offset = 0;
-    rd::u32 data_size = 0;
-
-    while (!have_fmt || !have_data) {
-        rd::u8 chdr[8]{};
-        if (std::fread(chdr, 1, sizeof(chdr), fp) != sizeof(chdr)) break;
-        const rd::u32 chunk_size = read_u32_le(chdr + 4);
-        const long chunk_start = std::ftell(fp);
-        if (chunk_start < 0) break;
-
-        if (std::memcmp(chdr, "fmt ", 4) == 0 && chunk_size >= 16) {
-            rd::u8 fmt[16]{};
-            if (std::fread(fmt, 1, sizeof(fmt), fp) != sizeof(fmt)) break;
-            audio_fmt = read_u16_le(fmt + 0);
-            channels = read_u16_le(fmt + 2);
-            sample_rate = read_u32_le(fmt + 4);
-            bits_per_sample = read_u16_le(fmt + 14);
-            have_fmt = true;
-        } else if (std::memcmp(chdr, "data", 4) == 0) {
-            data_offset = static_cast<rd::i64>(chunk_start);
-            data_size = chunk_size;
-            have_data = true;
-        }
-
-        const long next_pos = chunk_start + static_cast<long>(chunk_size) + (chunk_size & 1u);
-        if (std::fseek(fp, next_pos, SEEK_SET) != 0) break;
-    }
-
+    const bool ok = cd_audio::probe_wav(fp, out);
     std::fclose(fp);
-
-    if (!have_fmt || !have_data || audio_fmt != 1 || bits_per_sample != 16 ||
-        (channels != 1 && channels != 2) || sample_rate == 0) {
-        return false;
-    }
-
-    const rd::i64 total_pcm = static_cast<rd::i64>(data_size) / (static_cast<rd::i64>(channels) * 2);
-    if (total_pcm <= 0) return false;
-
-    out.sample_rate = static_cast<rd::i32>(sample_rate);
-    out.channels = static_cast<rd::i32>(channels);
-    out.total_pcm = total_pcm;
-    out.data_offset = data_offset;
-    return true;
+    return ok;
 }
 
 bool probe_ogg_file(const std::string& path, rd::i32& sample_rate, rd::i32& channels,
@@ -169,11 +100,22 @@ bool valid_tracks(const std::vector<rd::hal::CdTrackInfo>& tracks, rd::i32 leado
 
 void apply_channel_volume(int channel, bool enabled) {
     float mix[12] = {};
-    // Leave 0.45f headroom for SFX channels 2..9 so loud 320 kbps OGG tracks + SFX never clip DSP master.
+    // Leave headroom for the software-mixed SFX on Channel 0.
     const float vol = enabled ? 0.55f : 0.0f;
     mix[0] = vol;
     mix[1] = vol;
     ndspChnSetMix(channel, mix);
+}
+
+// The ndsp callback is global. It may already be running when unregistered.
+// Only the process-lifetime event is shared with it, never worker-owned state.
+LightEvent& ndsp_wake_event() {
+    struct Wake {
+        LightEvent event{};
+        Wake() { LightEvent_Init(&event, RESET_ONESHOT); }
+    };
+    static Wake wake;
+    return wake.event;
 }
 
 struct LockGuard {
@@ -323,18 +265,19 @@ struct CtrCdAudio::Stream {
 
 struct CtrCdAudio::HwStream {
     LightLock lock{};
-    LightEvent wake_event{};
+    LightEvent& wake_event = ndsp_wake_event();
     LightEvent parked_event{};
     Thread thread = nullptr;
     int channel = 1;
     int thread_core = -1;
     bool active = false;
-    volatile bool quit = false;
+    bool quit = false; // Guarded by lock, including suspension and shutdown.
     bool suspended = false;
     bool worker_parked = false;
     bool skip_next_underrun = false;
 
     rd::u32 cmd_generation = 0;
+    cd_audio::PcmCursor cursor{}; // Under lock. Preserved across stop/resume.
     rd::u32 applied_generation = 0;
     bool reached_end = false;
     bool vol_dirty = false;
@@ -351,11 +294,24 @@ struct CtrCdAudio::HwStream {
     rd::i32 worker_rate = 0;
     rd::i32 worker_channels = 0;
 
-    static void ndsp_callback(void* arg) {
-        auto* self = static_cast<HwStream*>(arg);
-        if (self && !self->quit) {
-            LightEvent_Signal(&self->wake_event);
+    bool buffers_busy() const {
+        for (const auto& wb : wave_bufs) {
+            if (wb.status == NDSP_WBUF_QUEUED || wb.status == NDSP_WBUF_PLAYING) return true;
         }
+        return false;
+    }
+
+    void clear_queue() {
+        const bool busy = buffers_busy();
+        ndspChnWaveBufClear(channel);
+        // Give DSP DMA one frame (4.89 ms) before reusing or freeing the slab.
+        if (busy) svcSleepThread(6'000'000LL);
+        for (auto& wb : wave_bufs) wb.status = NDSP_WBUF_FREE;
+        next_buf = 0;
+    }
+
+    static void ndsp_callback(void* arg) {
+        if (arg) LightEvent_Signal(static_cast<LightEvent*>(arg));
     }
 
     static void thread_entry(void* arg) {
@@ -395,7 +351,6 @@ bool CtrCdAudio::attach_ndsp_channel(int channel) {
 
     auto hw = std::make_unique<HwStream>();
     LightLock_Init(&hw->lock);
-    LightEvent_Init(&hw->wake_event, RESET_ONESHOT);
     LightEvent_Init(&hw->parked_event, RESET_STICKY);
     hw->channel = channel;
 
@@ -425,8 +380,6 @@ bool CtrCdAudio::attach_ndsp_channel(int channel) {
     hw_ = std::move(hw);
     hw_->active = true;
 
-    ndspSetCallback(HwStream::ndsp_callback, hw_.get());
-
     ::s32 prio = 0x30;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
     prio = std::clamp<::s32>(prio - 1, 0x18, 0x3F);
@@ -443,13 +396,13 @@ bool CtrCdAudio::attach_ndsp_channel(int channel) {
 
     if (!hw_->thread) {
         log_printf("MUSIC", "ERROR: threadCreate failed for ndsp ch=%d", channel);
-        ndspSetCallback(nullptr, nullptr);
         ndspChnReset(channel);
         linearFree(hw_->pcm_slab);
         hw_.reset();
         return false;
     }
 
+    ndspSetCallback(HwStream::ndsp_callback, &hw_->wake_event);
     log_printf("MUSIC", "attached ndsp ch=%d core=%d stack=128KiB", channel, hw_->thread_core);
     return true;
 }
@@ -473,7 +426,7 @@ void CtrCdAudio::detach_ndsp() {
         hw_->thread = nullptr;
     }
 
-    ndspChnWaveBufClear(hw_->channel);
+    hw_->clear_queue();
     ndspChnReset(hw_->channel);
     hw_->worker_stream.reset();
 
@@ -528,15 +481,11 @@ void CtrCdAudio::hw_thread_loop() {
         }
     };
 
-    while (!hw->quit) {
-        if (!wait_while_suspended()) break;
+    while (wait_while_suspended()) {
         bool need_apply = false;
         bool need_vol = false;
         bool cmd_playing = false;
         bool cmd_enabled = true;
-        rd::i32 cmd_track = 0;
-        rd::i64 cmd_sample = 0;
-        rd::i64 cmd_end_sample = 0;
         rd::u32 cmd_gen = 0;
 
         {
@@ -548,371 +497,154 @@ void CtrCdAudio::hw_thread_loop() {
             hw->vol_dirty = false;
             cmd_playing = playing_;
             cmd_enabled = audio_enabled_ && !user_muted_;
-            cmd_track = current_track_;
-            cmd_sample = sample_;
-            cmd_end_sample = end_sample_;
         }
 
-        if (need_vol && !need_apply) {
-            apply_channel_volume(hw->channel, cmd_enabled);
-        }
+        if (need_vol || need_apply) apply_channel_volume(hw->channel, cmd_enabled);
 
         if (need_apply) {
-            bool any_was_busy = false;
-            for (const auto& wb : hw->wave_bufs) {
-                if (wb.status == NDSP_WBUF_QUEUED || wb.status == NDSP_WBUF_PLAYING) {
-                    any_was_busy = true;
-                    break;
-                }
-            }
-            ndspChnWaveBufClear(hw->channel);
-            if (any_was_busy) {
-                // Allow one 4.89 ms DSP frame to drain so DMA never reads overwritten slab bytes.
-                svcSleepThread(6'000'000LL);
-            }
-            for (auto& wb : hw->wave_bufs) {
-                wb.status = NDSP_WBUF_FREE;
-            }
-            hw->next_buf = 0;
+            hw->clear_queue();
             hw->reached_end = false;
             hw->stream_started = false;
             hw->applied_generation = cmd_gen;
+        }
 
-            if (!cmd_playing) {
-                LightEvent_WaitTimeout(&hw->wake_event, 50'000'000LL);
-                continue;
-            }
-
-            if (!select_track_unlocked(cmd_track, hw->worker_stream)) {
+        if (!cmd_playing || hw->reached_end) {
+            if (cmd_playing && !hw->buffers_busy()) {
                 LockGuard guard(&hw->lock);
                 if (hw->cmd_generation == cmd_gen) playing_ = false;
-                continue;
+            }
+            LightEvent_WaitTimeout(&hw->wake_event, 50'000'000LL);
+            continue;
+        }
+
+        if (hw->stream_started) {
+            const bool starved = !hw->buffers_busy();
+            LockGuard guard(&hw->lock);
+            if (starved && !hw->skip_next_underrun) ++hw->underrun_count;
+            hw->skip_next_underrun = false;
+        }
+
+        // Prefill a batch before starting playback to tolerate slow SD reads.
+        // Subsequent iterations submit each decoded block immediately.
+        const bool prefill = !hw->stream_started;
+        const std::size_t budget = prefill ? 4u : kHwBufCount;
+        std::size_t staged = 0;
+        for (std::size_t iter = 0; iter < budget && !hw->reached_end; ++iter) {
+            auto& buf = hw->wave_bufs[(hw->next_buf + staged) % kHwBufCount];
+            if (buf.status != NDSP_WBUF_FREE && buf.status != NDSP_WBUF_DONE) break;
+
+            rd::i32 cmd_track = 0;
+            rd::i64 cmd_sample = 0;
+            rd::i64 cmd_end_sample = 0;
+            cd_audio::PcmCursor cursor;
+            {
+                LockGuard guard(&hw->lock);
+                if (hw->suspended || hw->cmd_generation != cmd_gen || !playing_) break;
+                cmd_track = current_track_;
+                cmd_sample = sample_;
+                cmd_end_sample = end_sample_;
+                cursor = hw->cursor;
             }
 
-            if (hw->worker_stream) {
-                const auto sr = hw->worker_stream->sample_rate;
-                const auto ch = hw->worker_stream->channels;
-                if (sr != hw->worker_rate || ch != hw->worker_channels) {
-                    ndspChnReset(hw->channel);
-                    ndspChnInitParams(hw->channel);
-                    ndspChnSetInterp(hw->channel, NDSP_INTERP_POLYPHASE);
-                    ndspChnSetRate(hw->channel, static_cast<float>(sr));
-                    ndspChnSetFormat(hw->channel,
-                                     ch == 1 ? NDSP_FORMAT_MONO_PCM16 : NDSP_FORMAT_STEREO_PCM16);
-                    hw->worker_rate = sr;
-                    hw->worker_channels = ch;
-                }
-                apply_channel_volume(hw->channel, cmd_enabled);
-            }
-
-            // Pre-fill up to 4 wave buffers (~371 ms cushion) before queueing so
-            // heavy SD card I/O during initial menu/track load cannot starve music.
-            std::size_t prefilled = 0;
-            constexpr std::size_t kPrefillCount = 4;
-            for (std::size_t p = 0; p < kPrefillCount; ++p) {
-                if (hw->quit || hw->reached_end) break;
-                {
-                    LockGuard guard(&hw->lock);
-                    if (hw->suspended || hw->cmd_generation != hw->applied_generation || !playing_) {
-                        prefilled = 0;
-                        break;
-                    }
-                    cmd_track = current_track_;
-                    cmd_sample = sample_;
-                    cmd_end_sample = end_sample_;
-                }
-                if (cmd_track < 1 || static_cast<std::size_t>(cmd_track) > tracks_.size()) {
+            if (!hw->worker_stream || hw->worker_stream->track != cmd_track) {
+                if (staged) break;
+                if (!select_track_unlocked(cmd_track, hw->worker_stream)) {
                     hw->reached_end = true;
                     break;
                 }
-                const auto& tinfo = tracks_[static_cast<std::size_t>(cmd_track - 1)];
-                if (hw->worker_stream->track != cmd_track) {
+            }
+            const auto& tinfo = tracks_[static_cast<std::size_t>(cmd_track - 1)];
+            const auto sr = hw->worker_stream->sample_rate;
+            const auto channels = hw->worker_stream->channels;
+            if (sr != hw->worker_rate || channels != hw->worker_channels) {
+                // A channel format change applies to all queued buffers. Finish
+                // the previous track before switching sample rates or layouts.
+                if (hw->buffers_busy()) {
+                    hw->stream_started = false;
                     break;
                 }
-                const rd::i64 track_start_sample = static_cast<rd::i64>(tinfo.start_frame) * kSector;
-                const rd::i64 track_end_sample =
-                    static_cast<rd::i64>(tinfo.start_frame + tinfo.length_frames) * kSector;
-                const rd::i64 limit_sample = std::min(cmd_end_sample, track_end_sample);
-                const rd::i64 rem_cd_samples = limit_sample - cmd_sample;
-                if (rem_cd_samples <= 0) {
-                    LockGuard guard(&hw->lock);
-                    if (hw->cmd_generation != hw->applied_generation) {
-                        prefilled = 0;
-                        break;
-                    }
-                    if (cmd_sample >= cmd_end_sample) {
-                        sample_ = cmd_end_sample;
-                        current_frame_ = static_cast<rd::i32>(cmd_end_sample / kSector) - 1;
-                        hw->reached_end = true;
-                    }
-                    break;
-                }
-                const rd::i64 src_rate = hw->worker_stream->sample_rate;
-                const rd::i32 channels = hw->worker_stream->channels;
-                const rd::i64 offset_cd = cmd_sample - track_start_sample;
-                const rd::i64 src_pos =
-                    (src_rate == kCdRate) ? offset_cd : ((offset_cd * src_rate) / kCdRate);
-                const rd::i64 rem_src_frames =
-                    (src_rate == kCdRate)
-                        ? rem_cd_samples
-                        : std::max<rd::i64>(1, (rem_cd_samples * src_rate + kCdRate - 1) / kCdRate);
-                const rd::i64 want_frames =
-                    std::min<rd::i64>(static_cast<rd::i64>(kHwFramesPerBuf), rem_src_frames);
-                auto& buf = hw->wave_bufs[p];
-                const ::u64 dec_t0 = svcGetSystemTick();
-                const rd::i64 got_frames =
-                    hw->worker_stream->read_bulk(src_pos, buf.data_pcm16, want_frames);
-                const ::u64 dec_t1 = svcGetSystemTick();
-                const double dec_ms =
-                    static_cast<double>(dec_t1 - dec_t0) * (1000.0 / static_cast<double>(SYSCLOCK_ARM11));
-                if (got_frames <= 0) {
-                    hw->reached_end = (limit_sample >= cmd_end_sample);
-                    break;
-                }
-                bool found_nonzero = false;
-                const std::size_t total_i16 =
-                    static_cast<std::size_t>(got_frames) * static_cast<std::size_t>(channels);
-                for (std::size_t k = 0; k < total_i16; k += 16) {
+                ndspChnReset(hw->channel);
+                ndspChnInitParams(hw->channel);
+                ndspChnSetInterp(hw->channel, NDSP_INTERP_POLYPHASE);
+                ndspChnSetRate(hw->channel, static_cast<float>(sr));
+                ndspChnSetFormat(hw->channel, channels == 1 ? NDSP_FORMAT_MONO_PCM16
+                                                           : NDSP_FORMAT_STEREO_PCM16);
+                apply_channel_volume(hw->channel, cmd_enabled);
+                hw->worker_rate = sr;
+                hw->worker_channels = channels;
+            }
+
+            const rd::i64 track_start = static_cast<rd::i64>(tinfo.start_frame) * kSector;
+            const rd::i64 track_end = track_start + tinfo.length_frames * kSector;
+            const rd::i64 limit = std::min(cmd_end_sample, track_end);
+            if (!cursor.rate) cursor.seek(track_start, cmd_sample, limit, sr);
+            const rd::i64 want = std::min<rd::i64>(kHwFramesPerBuf, cursor.end - cursor.pos);
+            const ::u64 dec_t0 = svcGetSystemTick();
+            const rd::i64 got = hw->worker_stream->read_bulk(cursor.pos, buf.data_pcm16, want);
+            const ::u64 dec_t1 = svcGetSystemTick();
+            const double dec_ms =
+                static_cast<double>(dec_t1 - dec_t0) * (1000.0 / static_cast<double>(SYSCLOCK_ARM11));
+
+            bool found_nonzero = false;
+            if (got > 0) {
+                const std::size_t count = static_cast<std::size_t>(got) * channels;
+                for (std::size_t k = 0; k < count; k += 16) {
                     if (buf.data_pcm16[k] != 0) {
                         found_nonzero = true;
                         break;
                     }
                 }
-                buf.nsamples = static_cast<rd::u32>(got_frames);
+                buf.nsamples = static_cast<rd::u32>(got);
                 buf.status = NDSP_WBUF_FREE;
-                DSP_FlushDataCache(buf.data_pcm16, total_i16 * sizeof(rd::i16));
-                {
-                    LockGuard guard(&hw->lock);
-                    if (!hw->suspended && dec_ms < 5000.0) {
-                        hw->last_decode_ms = dec_ms;
-                    }
-                    if (hw->suspended || hw->cmd_generation != hw->applied_generation || !playing_) {
-                        prefilled = 0;
-                        break;
-                    }
-                    const rd::i64 advance_cd =
-                        (src_rate == kCdRate)
-                            ? got_frames
-                            : std::max<rd::i64>(1, (got_frames * kCdRate + src_rate / 2) / src_rate);
-                    sample_ = std::min(cmd_end_sample, sample_ + advance_cd);
-                    mixed_music_frames_ += static_cast<rd::u64>(got_frames);
-                    if (found_nonzero) nonzero_output_ = true;
-                    if (sample_ >= cmd_end_sample) {
-                        current_frame_ = static_cast<rd::i32>(cmd_end_sample / kSector) - 1;
-                        hw->reached_end = true;
-                    } else {
-                        current_frame_ = static_cast<rd::i32>(sample_ / kSector);
-                        while (current_track_ < static_cast<rd::i32>(tracks_.size()) &&
-                               current_frame_ >=
-                                   tracks_[static_cast<std::size_t>(current_track_ - 1)].start_frame +
-                                       tracks_[static_cast<std::size_t>(current_track_ - 1)].length_frames) {
-                            ++current_track_;
-                        }
-                    }
-                }
-                ++prefilled;
-            }
-            if (prefilled > 0) {
-                LockGuard guard(&hw->lock);
-                if (hw->cmd_generation == hw->applied_generation && playing_) {
-                    for (std::size_t k = 0; k < prefilled; ++k) {
-                        ndspChnWaveBufAdd(hw->channel, &hw->wave_bufs[k]);
-                    }
-                    hw->next_buf = prefilled % kHwBufCount;
-                    hw->stream_started = true;
-                }
-            }
-        }
-
-        if (!cmd_playing || !hw->worker_stream) {
-            LightEvent_WaitTimeout(&hw->wake_event, 50'000'000LL);
-            continue;
-        }
-
-        if (hw->reached_end) {
-            bool any_busy = false;
-            for (const auto& wb : hw->wave_bufs) {
-                if (wb.status == NDSP_WBUF_QUEUED || wb.status == NDSP_WBUF_PLAYING) {
-                    any_busy = true;
-                    break;
-                }
-            }
-            if (!any_busy) {
-                LockGuard guard(&hw->lock);
-                if (hw->cmd_generation == hw->applied_generation) {
-                    playing_ = false;
-                }
-            }
-            LightEvent_WaitTimeout(&hw->wake_event, 50'000'000LL);
-            continue;
-        }
-
-        // Detect Core 1 audio starvation: all queued buffers drained before we woke up.
-        if (hw->stream_started) {
-            bool any_busy = false;
-            for (const auto& wb : hw->wave_bufs) {
-                if (wb.status == NDSP_WBUF_QUEUED || wb.status == NDSP_WBUF_PLAYING) {
-                    any_busy = true;
-                    break;
-                }
-            }
-            if (!any_busy) {
-                LockGuard guard(&hw->lock);
-                if (hw->skip_next_underrun) {
-                    hw->skip_next_underrun = false;
-                } else {
-                    ++hw->underrun_count;
-                }
-            } else {
-                LockGuard guard(&hw->lock);
-                hw->skip_next_underrun = false;
-            }
-        }
-
-        // Fill all available wave buffers in the ring.
-        for (std::size_t iter = 0; iter < kHwBufCount; ++iter) {
-            if (hw->quit || hw->reached_end) break;
-
-            // Abort early if Core 0 issued a new seek/play/stop command or suspended.
-            {
-                LockGuard guard(&hw->lock);
-                if (hw->suspended || hw->cmd_generation != hw->applied_generation || !playing_) break;
-                cmd_track = current_track_;
-                cmd_sample = sample_;
-                cmd_end_sample = end_sample_;
+                DSP_FlushDataCache(buf.data_pcm16, count * sizeof(rd::i16));
             }
 
-            auto& buf = hw->wave_bufs[hw->next_buf];
-            if (buf.status != NDSP_WBUF_FREE && buf.status != NDSP_WBUF_DONE) {
-                break;
-            }
-
-            if (cmd_track < 1 || static_cast<std::size_t>(cmd_track) > tracks_.size()) {
-                hw->reached_end = true;
-                break;
-            }
-
-            const auto& tinfo = tracks_[static_cast<std::size_t>(cmd_track - 1)];
-            if (hw->worker_stream->track != cmd_track) {
-                if (!select_track_unlocked(cmd_track, hw->worker_stream)) {
-                    hw->reached_end = true;
-                    break;
-                }
-                const auto sr = hw->worker_stream->sample_rate;
-                const auto ch = hw->worker_stream->channels;
-                if (sr != hw->worker_rate || ch != hw->worker_channels) {
-                    ndspChnSetRate(hw->channel, static_cast<float>(sr));
-                    ndspChnSetFormat(hw->channel,
-                                     ch == 1 ? NDSP_FORMAT_MONO_PCM16 : NDSP_FORMAT_STEREO_PCM16);
-                    hw->worker_rate = sr;
-                    hw->worker_channels = ch;
-                }
-            }
-
-            const rd::i64 track_start_sample = static_cast<rd::i64>(tinfo.start_frame) * kSector;
-            const rd::i64 track_end_sample =
-                static_cast<rd::i64>(tinfo.start_frame + tinfo.length_frames) * kSector;
-            const rd::i64 limit_sample = std::min(cmd_end_sample, track_end_sample);
-            const rd::i64 rem_cd_samples = limit_sample - cmd_sample;
-            if (rem_cd_samples <= 0) {
-                LockGuard guard(&hw->lock);
-                if (hw->cmd_generation != hw->applied_generation) break;
-                if (cmd_sample >= cmd_end_sample) {
-                    sample_ = cmd_end_sample;
-                    current_frame_ = static_cast<rd::i32>(cmd_end_sample / kSector) - 1;
-                    hw->reached_end = true;
-                } else {
-                    ++current_track_;
-                    current_frame_ = static_cast<rd::i32>(sample_ / kSector);
-                }
-                continue;
-            }
-
-            const rd::i64 src_rate = hw->worker_stream->sample_rate;
-            const rd::i32 channels = hw->worker_stream->channels;
-            const rd::i64 offset_cd = cmd_sample - track_start_sample;
-            const rd::i64 src_pos =
-                (src_rate == kCdRate) ? offset_cd : ((offset_cd * src_rate) / kCdRate);
-            const rd::i64 rem_src_frames =
-                (src_rate == kCdRate)
-                    ? rem_cd_samples
-                    : std::max<rd::i64>(1, (rem_cd_samples * src_rate + kCdRate - 1) / kCdRate);
-            const rd::i64 want_frames =
-                std::min<rd::i64>(static_cast<rd::i64>(kHwFramesPerBuf), rem_src_frames);
-
-            const ::u64 dec_t0 = svcGetSystemTick();
-            const rd::i64 got_frames =
-                hw->worker_stream->read_bulk(src_pos, buf.data_pcm16, want_frames);
-            const ::u64 dec_t1 = svcGetSystemTick();
-            const double dec_ms =
-                static_cast<double>(dec_t1 - dec_t0) * (1000.0 / static_cast<double>(SYSCLOCK_ARM11));
-
-            if (got_frames <= 0) {
-                // Reached EOF before sector-padded track boundary.
-                LockGuard guard(&hw->lock);
-                if (hw->cmd_generation != hw->applied_generation) break;
-                if (limit_sample >= cmd_end_sample) {
-                    sample_ = cmd_end_sample;
-                    current_frame_ = static_cast<rd::i32>(cmd_end_sample / kSector) - 1;
-                    hw->reached_end = true;
-                } else {
-                    sample_ = track_end_sample;
-                    ++current_track_;
-                    current_frame_ = static_cast<rd::i32>(sample_ / kSector);
-                }
-                continue;
-            }
-
-            bool found_nonzero = false;
-            const std::size_t total_i16 =
-                static_cast<std::size_t>(got_frames) * static_cast<std::size_t>(channels);
-            for (std::size_t k = 0; k < total_i16; k += 16) {
-                if (buf.data_pcm16[k] != 0) {
-                    found_nonzero = true;
-                    break;
-                }
-            }
-
-            const std::size_t byte_size = total_i16 * sizeof(rd::i16);
-            buf.nsamples = static_cast<rd::u32>(got_frames);
-            buf.status = NDSP_WBUF_FREE;
-            DSP_FlushDataCache(buf.data_pcm16, byte_size);
-
-            {
-                LockGuard guard(&hw->lock);
-                if (!hw->suspended && dec_ms < 5000.0) {
+            // Ignore obsolete decoder output. A suspended read will be retried
+            // from the last accepted native cursor, including during prefill.
+            const rd::i64 next_sample = got > 0 ? std::min(limit, cursor.advance(got)) : limit;
+            LockGuard guard(&hw->lock);
+            if (hw->suspended || hw->cmd_generation != cmd_gen || !playing_) break;
+            if (got > 0) {
+                if (dec_ms < 5000.0) {
                     hw->last_decode_ms = (hw->last_decode_ms <= 0.0)
                                              ? dec_ms
                                              : (hw->last_decode_ms * 0.75 + dec_ms * 0.25);
                 }
-                if (hw->suspended || hw->cmd_generation != hw->applied_generation || !playing_) {
-                    break;
-                }
-                ndspChnWaveBufAdd(hw->channel, &buf);
-                hw->next_buf = (hw->next_buf + 1) % kHwBufCount;
-                hw->stream_started = true;
-
-                const rd::i64 advance_cd =
-                    (src_rate == kCdRate)
-                        ? got_frames
-                        : std::max<rd::i64>(1, (got_frames * kCdRate + src_rate / 2) / src_rate);
-                sample_ = std::min(cmd_end_sample, sample_ + advance_cd);
-                mixed_music_frames_ += static_cast<rd::u64>(got_frames);
-                if (found_nonzero) nonzero_output_ = true;
-
-                if (sample_ >= cmd_end_sample) {
-                    current_frame_ = static_cast<rd::i32>(cmd_end_sample / kSector) - 1;
-                    hw->reached_end = true;
+                if (prefill) {
+                    ++staged;
                 } else {
-                    current_frame_ = static_cast<rd::i32>(sample_ / kSector);
-                    while (current_track_ < static_cast<rd::i32>(tracks_.size()) &&
-                           current_frame_ >=
-                               tracks_[static_cast<std::size_t>(current_track_ - 1)].start_frame +
-                                   tracks_[static_cast<std::size_t>(current_track_ - 1)].length_frames) {
-                        ++current_track_;
-                    }
+                    ndspChnWaveBufAdd(hw->channel, &buf);
+                    hw->next_buf = (hw->next_buf + 1) % kHwBufCount;
                 }
+                mixed_music_frames_ += static_cast<rd::u64>(got);
+                if (found_nonzero) nonzero_output_ = true;
             }
+
+            sample_ = next_sample;
+            hw->cursor = cursor;
+            current_frame_ = static_cast<rd::i32>(sample_ / kSector);
+            if (sample_ >= cmd_end_sample) {
+                --current_frame_; // Last sector is inclusive in the CD API.
+                hw->reached_end = true;
+            } else if (sample_ >= track_end) {
+                ++current_track_;
+                hw->cursor = {};
+            }
+        }
+
+        if (staged) {
+            while (wait_while_suspended()) {
+                LockGuard guard(&hw->lock);
+                if (hw->suspended) continue;
+                if (hw->cmd_generation != cmd_gen || !playing_) break;
+                for (std::size_t k = 0; k < staged; ++k) {
+                    ndspChnWaveBufAdd(hw->channel, &hw->wave_bufs[hw->next_buf]);
+                    hw->next_buf = (hw->next_buf + 1) % kHwBufCount;
+                }
+                hw->stream_started = true;
+                break;
+            }
+            continue;
         }
 
         LightEvent_WaitTimeout(&hw->wake_event, 50'000'000LL);
@@ -987,7 +719,7 @@ bool CtrCdAudio::probe_media() {
         if (entry.is_ogg) {
             ok = probe_ogg_file(entry.path, entry.sample_rate, entry.channels, entry.total_pcm);
         } else {
-            WavInfo wi{};
+            cd_audio::WavInfo wi{};
             ok = probe_wav_file(entry.path, wi);
             if (ok) {
                 entry.sample_rate = wi.sample_rate;
@@ -996,7 +728,7 @@ bool CtrCdAudio::probe_media() {
                 entry.data_offset = wi.data_offset;
             }
         }
-        if (!ok) break;
+        if (!ok || entry.total_pcm > 100LL * 60 * entry.sample_rate) break;
 
         const rd::i64 frames_44k =
             (entry.total_pcm * kCdRate + entry.sample_rate - 1) / entry.sample_rate;
@@ -1129,7 +861,10 @@ bool CtrCdAudio::seek_frame(rd::i32 frame) {
         sample_ = static_cast<rd::i64>(frame) * kSector;
         phase_ = 0;
         playing_ = false;
-        if (hw_ && hw_->active) ++hw_->cmd_generation;
+        if (hw_ && hw_->active) {
+            hw_->cursor = {};
+            ++hw_->cmd_generation;
+        }
     }
     if (hw_ && hw_->active) LightEvent_Signal(&hw_->wake_event);
     return true;
@@ -1151,6 +886,7 @@ bool CtrCdAudio::play_range(rd::i32 first, rd::i32 last) {
             end_sample_ = static_cast<rd::i64>(last + 1) * kSector;
             phase_ = 0;
             playing_ = true;
+            hw_->cursor = {};
             ++hw_->cmd_generation;
         }
         LightEvent_Signal(&hw_->wake_event);

@@ -21,11 +21,13 @@ class CtrAutoTest {
     void set_hardware_info(bool is_new_3ds) noexcept { is_new_3ds_ = is_new_3ds; }
 
     bool active() const noexcept { return active_; }
+    bool fixed_steps() const noexcept { return active_ && !realtime_; }
     bool finished() const noexcept { return finished_; }
     const std::string& out_dir() const noexcept { return out_dir_; }
     std::string profile_dir() const { return out_dir_ + "/profile"; }
 
     void before_tick(const rd::EngineContext& ctx, CtrInput& input);
+    void record_race_frame(int steps, bool drew_bottom, rd::u64 now_ms, const CtrAudio& audio);
     void after_tick(rd::Engine& engine, const CtrVideoC3d& video, const CtrAudio& audio,
                     CtrCdAudio& cd_audio, CtrProfile& profile,
                     double tick_ms, double sim_ms, double rnd_ms, double lisa_ms, double hud_ms,
@@ -58,6 +60,13 @@ class CtrAutoTest {
                       const CtrProfile& profile, bool passed);
 
     bool active_ = false;
+    bool realtime_ = false;
+    bool stereo_active_ = false;
+    int race_steps_ = 0;
+    rd::u64 last_bottom_ms_ = 0;
+    rd::u64 max_bottom_gap_ms_ = 0;
+    int bottom_draws_ = 0;
+    int min_sfx_blocks_ = -1;
     bool finished_ = false;
     bool is_new_3ds_ = false;
     bool capture_enabled_ = true;

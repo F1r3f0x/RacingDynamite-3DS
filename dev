@@ -108,15 +108,16 @@ case "${1:-build}" in
             echo "$usage" >&2
             exit 2
         fi
-        cmake -S "$project_dir/upstream/port" -B "$project_dir/build/host" -G Ninja \
+        host_build="$project_dir/build/host-tests"
+        cmake -S "$project_dir" -B "$host_build" -G Ninja \
             -DRD_SOFT_EXT80=ON \
             -DRD_FORCE_PORTABLE_U128=1
-        cmake --build "$project_dir/build/host" -j"$(nproc)"
+        cmake --build "$host_build" -j"$(nproc)"
         if [[ -d "$project_dir/upstream/build/port-assets/data" ]]; then
-            ctest --test-dir "$project_dir/build/host" --output-on-failure
+            ctest --test-dir "$host_build" --output-on-failure
         else
             echo "Note: upstream/build/port-assets/data not found; skipping asset-dependent tests."
-            ctest --test-dir "$project_dir/build/host" --output-on-failure -E '^(rd_phase5_tests|rd_camera_tests)$'
+            ctest --test-dir "$host_build" --output-on-failure -E '^(rd_phase5_tests|rd_camera_tests)$'
         fi
         ;;
     prepare-assets)

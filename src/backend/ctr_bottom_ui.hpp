@@ -70,6 +70,7 @@ struct BottomUiTelemetry {
     rd::i32 gear = 1;          // r0.gear (0=R, 1=1, 2=2)
     rd::i32 lap = 0;
     rd::i32 rank = 0;
+    rd::i32 position() const noexcept { return rank > 0 ? rank : 1; }
     double lap_elapsed = 0.0;  // seconds
     double lap_best = 0.0;     // seconds (0 = none)
     double race_elapsed = 0.0; // seconds
@@ -108,6 +109,7 @@ class CtrBottomUi {
     bool swap_ui_active() const noexcept;
 
     void mark_dirty() noexcept;
+    void show_save_error(rd::u64 now_ms) noexcept;
     bool needs_redraw() const noexcept;
     void consume_redraw() noexcept;
     void draw() const;

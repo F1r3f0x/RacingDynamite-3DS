@@ -1,12 +1,11 @@
 #include "backend/ctr_controls.hpp"
+#include "backend/ctr_save.hpp"
 
 #include <3ds.h>
 
 #include <cctype>
-#include <cerrno>
 #include <cstdio>
 #include <string>
-#include <sys/stat.h>
 
 namespace rd::ctr {
 namespace {
@@ -31,34 +30,6 @@ std::string_view trim_view(std::string_view sv) noexcept {
         sv.remove_suffix(1);
     }
     return sv;
-}
-
-bool make_parent_dirs(const std::string& file_path) {
-    const std::size_t slash = file_path.rfind('/');
-    if (slash == std::string::npos || slash == 0) return true;
-    const std::string dir = file_path.substr(0, slash);
-    struct stat st{};
-    if (stat(dir.c_str(), &st) == 0) return S_ISDIR(st.st_mode);
-
-    std::size_t pos = 0;
-    const std::size_t colon = dir.find(":/");
-    if (colon != std::string::npos) {
-        pos = colon + 2;
-    } else if (dir[0] == '/') {
-        pos = 1;
-    }
-    while (pos <= dir.size()) {
-        const std::size_t next = dir.find('/', pos);
-        const std::string prefix = (next == std::string::npos) ? dir : dir.substr(0, next);
-        if (!prefix.empty()) {
-            if (mkdir(prefix.c_str(), 0755) != 0 && errno != EEXIST) {
-                if (stat(prefix.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return false;
-            }
-        }
-        if (next == std::string::npos) break;
-        pos = next + 1;
-    }
-    return true;
 }
 
 } // namespace
@@ -140,8 +111,9 @@ bool ctr_first_pressed_button(rd::u32 down_mask, CtrButton& out) noexcept {
 
 bool load_control_map(const std::string& path, CtrControlMap& out) {
     out = CtrControlMap::defaults();
-    if (path.empty()) return false;
-    std::FILE* fp = std::fopen(path.c_str(), "rb");
+    const std::string saved = recover_save(path);
+    if (saved.empty()) return false;
+    std::FILE* fp = std::fopen(saved.c_str(), "rb");
     if (!fp) return false;
 
     bool any_loaded = false;
@@ -169,27 +141,15 @@ bool load_control_map(const std::string& path, CtrControlMap& out) {
 }
 
 bool save_control_map(const std::string& path, const CtrControlMap& map) {
-    if (path.empty() || !make_parent_dirs(path)) return false;
-    const std::string tmp = path + ".tmp";
-    std::FILE* fp = std::fopen(tmp.c_str(), "wb");
-    if (!fp) return false;
-
-    std::fprintf(fp, "# Racing Dynamite 3DS control bindings (A, B, X, Y, L, R, ZL, ZR)\n");
+    std::string text = "# Racing Dynamite 3DS control bindings (A, B, X, Y, L, R, ZL, ZR)\n";
     for (rd::u8 i = 0; i < static_cast<rd::u8>(CtrAction::count); ++i) {
         const auto action = static_cast<CtrAction>(i);
-        std::fprintf(fp, "%s=%s\n", ctr_action_key(action), ctr_button_name(map.button_for(action)));
+        text += ctr_action_key(action);
+        text += '=';
+        text += ctr_button_name(map.button_for(action));
+        text += '\n';
     }
-    const bool ok = (std::ferror(fp) == 0) && (std::fclose(fp) == 0);
-    if (!ok) {
-        std::remove(tmp.c_str());
-        return false;
-    }
-    std::remove(path.c_str());
-    if (std::rename(tmp.c_str(), path.c_str()) != 0) {
-        std::remove(tmp.c_str());
-        return false;
-    }
-    return true;
+    return write_save(path, {reinterpret_cast<const rd::u8*>(text.data()), text.size()});
 }
 
 } // namespace rd::ctr

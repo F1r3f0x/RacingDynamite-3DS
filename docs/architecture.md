@@ -9,12 +9,12 @@ This document defines how **Racing Dynamite 3DS** mirrors the Linux port (`upstr
 1. **Zero forks in `upstream/`**: `upstream/` is a clean Git submodule tracking `https://github.com/F1r3f0x/RacingDynamite.git` (`master`). All 3DS code lives outside `upstream/`. Any needed core portability fixes are upstreamed first and pulled via `./dev update-upstream`.
 2. **Exact core reuse**: Drive `rd::Engine` directly through its inverted, frame-stepped lifecycle (`init()`, `tick()`, `mix_audio()`, `shutdown()`) and six pure HAL interfaces (`EngineContext::services`).
 3. **Dual-generation hardware support**: Support both **Old 3DS / 2DS** (268 MHz ARM11, ~64 MB app RAM) and **New 3DS / New 2DS XL** (804 MHz + L2 cache via `osSetSpeedupEnable(true)`, ~124 MB app RAM).
-4. **Original renderer first, GPU upgrade path later**: Start with the exact Original software renderer presented via a `citro3d` textured quad on the top screen. Keep the door open for an optional PICA200 hardware 3D race renderer in Phase 3 using the same `on_viewport` / `LisaSystem` inspection hooks used by Linux Enhanced Edition.
+4. **Rendering** — Use PICA200 for menus and races. Keep the original software renderer available for 2D screens and resource failures.
 5. **Cross-platform save compatibility**: Read and write standard `IGN_WIN.BTZ` and `GHOSTS/*.GST` files via `rd::formats` so profiles remain 1:1 compatible with Linux and Windows.
 
 ---
 
-## 2. Planned Repository Layout
+## 2. Repository Layout
 
 ```text
 RacingDynamite-3DS/
@@ -28,6 +28,7 @@ RacingDynamite-3DS/
 │   ├── architecture.md             # This document
 │   ├── icon.png                    # Full-resolution port icon
 │   └── logo.png                    # Full-resolution project logo
+├── tests/                          # Host CTest adapters, fixtures and tooling checks
 ├── tools/
 │   ├── prepare_assets.py           # Extracts & validates GOG/ISO/data assets + music for 3DS/Azahar
 │   └── test_3ds.py                 # Automated Azahar end-to-end smoke/regression test runner
@@ -40,15 +41,21 @@ RacingDynamite-3DS/
     │   ├── ctr_backend.hpp/.cpp    # IClock, IInputSource (buttons + touch + key-tap), CtrUiHints
     │   ├── ctr_bottom_ui.hpp/.cpp  # citro2d bottom-screen touch companion & live race/telemetry UI
     │   ├── ctr_cd_audio.hpp/.cpp   # ICdAudio (ndsp Channel 1 + Core 1 Tremor OGG/WAV streamer)
+    │   ├── ctr_cd_audio_stream.hpp # WAV checks and native PCM cursor
+    │   ├── ctr_gpu_queue.hpp       # Shared GPU deadlines and texture transfers
     │   ├── ctr_log.hpp/.cpp        # Thread-safe, crash-safe SDMC logger + memory stats + terminate hook
     │   ├── ctr_menu_pica.hpp/.cpp  # PICA200 hardware 5-pass menu renderer (backdrop, panels, 3D cars, wipe)
-    │   ├── ctr_profile.hpp/.cpp    # IGN_WIN.BTZ + GHOSTS/*.GST atomic save/load
+    │   ├── ctr_profile.hpp/.cpp    # IGN_WIN.BTZ + GHOSTS/*.GST recoverable save/load
     │   ├── ctr_race_pica.hpp/.cpp  # PICA200 hardware 3D race renderer (Z-buffer + LUT blend)
+    │   ├── ctr_save.hpp/.cpp       # Staged replacement and backup recovery
+    │   ├── ctr_skid_ring.hpp       # Stereo visibility and ordered indices for tire marks
+    │   ├── ctr_texture_page.hpp    # Bounds-checked Morton texture conversion
     │   ├── ctr_swkbd.hpp/.cpp      # Native 3DS swkbd applet for player-name entry
     │   ├── ctr_vfs.hpp/.cpp        # IFileSystem (SDMC FAT32, '\' -> '/', texture cache)
     │   └── ctr_video_c3d.hpp/.cpp  # Dual-screen citro3d/citro2d presenter (RGB565, HUD overlay, bottom UI)
     └── app/                        # 3DS entry point (mirrors upstream/port/apps/racing_dynamite)
         ├── autotest.hpp/.cpp       # Automated Azahar/3DS smoke & regression harness
+        ├── race_pacing.hpp         # VBlank deltas and refill / redraw limits
         └── main.cpp                # Startup checks, heap EngineContext, main loop, aptMainLoop()
 ```
 
@@ -58,11 +65,11 @@ RacingDynamite-3DS/
 
 | Core HAL Interface | Linux Port (`sdl3` + `headless`) | Nintendo 3DS Port (`libctru` + `citro3d`) |
 | :--- | :--- | :--- |
-| **`hal::IClock`** | `SDL_GetPerformanceCounter()` + `RdGameClock` | `svcGetSystemTick()` (`SYSCLOCK_ARM11` = 268.11 MHz) wrapped with `RdGameClock`. |
+| **`hal::IClock`** | `SDL_GetPerformanceCounter()` + `RdGameClock` | `CtrClock` measures elapsed time. The engine reads `EnhancedClock` with fixed 28 ms race steps. |
 | **`hal::IVideoOutput`** | `SDL_Renderer` uploading `320×200` / `640×480` indexed + `Palette256` | **`citro3d` (PICA200)** on top screen (`400×240`): convert 8-bit indexed frame + `Palette256` into a double-buffered linear `RGBA5551`/`RGB565` texture (`512×256` / `1024×512`), transfer via `C3D_SyncDisplayTransfer` / `GX_DisplayTransfer`, draw one aspect-preserving quad. |
-| **`hal::IInputSource`** | `SDL_Gamepad` + keyboard + `GamepadUiHints` | `hidScanInput()` + `hidCircleRead()` mirroring `GamepadUiHints` (`confirm_prompt`, `results_advance`, `confirm_yes_scan`). |
-| **`hal::IAudioOutput`** | `SDL_AudioStream` pulled in `fill_audio(engine)` | **`ndsp` Channels `2..9` (Hardware SFX)**: syncs `rd_core` voice lifetime via `AudioEngine::advance_voices()` (upstream `55e75074`) and maps up to 8 active voices directly to TeakLite DSP channels (`44100 Hz` on both Old 3DS and New 3DS) with on-demand `linearAlloc` PCM caching, hardware pitch/gain/looping (`~0.10 ms` CPU). Falls back silently (`audio_device_failed = true`) when `sdmc:/3ds/dspfirm.cdc` is missing. |
-| **`hal::ICdAudio`** | `TocCdAudio` (`libsndfile` + `nlohmann_json`) | **`CtrCdAudio` (`ndsp` Channel `1` + Core 1 thread)**: streams `track02..08.ogg` (integer-only `libvorbisidec`/Tremor) or `.wav` at native `44100 Hz` directly into a `4 × 4096`-frame hardware ring on Core 1 (`APT_SetAppCpuTimeLimit(30)` + `ndspSetCallback`), letting the DSP resample and mix with SFX at zero Core 0 CPU cost. Synthesizes the CD TOC automatically and falls back to software `mix_into()` when `ndsp` is unavailable. |
+| **`hal::IInputSource`** | SDL gamepad, keyboard and UI hints | Sample HID once per display frame. Engine ticks share the snapshot. Held A/B must be released across confirmation transitions. |
+| **`hal::IAudioOutput`** | `SDL_AudioStream` pulled in `fill_audio(engine)` | Software-mixed stereo PCM on ndsp channel 0 at 22,050 Hz on Old 3DS and 44,100 Hz on New 3DS. Silent fallback without DSP firmware. |
+| **`hal::ICdAudio`** | `TocCdAudio` using libsndfile | A Core 1 worker streams OGG or PCM WAV to channel 1 through 12 buffers of 4,096 frames at the native rate. Validate file offsets and advance by decoded samples. Unregister callbacks and join the worker before ndsp shutdown, including on startup failure. |
 | **`hal::IFileSystem`** | `PosixCaseInsensitiveVfs` | **`CtrVfs`**: SDMC FAT32 (case-insensitive), normalizes `\` -> `/`, reads from `sdmc:/3ds/RacingDynamite/data/`, writes user data to `sdmc:/3ds/RacingDynamite/profile/`. Small directory cache reduces repeated SD `stat()` calls. |
 | **`hal::INetworkTransport`** | `TcpTransport` | **`hal::NullNetworkTransport`** initially (already in `rd_core`). Optional `soc:` TCP backend later for Wi-Fi LAN play compatible with Linux. |
 
@@ -77,8 +84,11 @@ RacingDynamite-3DS/
     2. **Telemetry** *(default)*: Live car readout (speed in `km/h`, color-graded RPM bar, gear, current/best/total lap times, and turbo bar) that forces the game HUD onto the top screen.
     3. **Debug Settings**: Expanded diagnostics (git commit, build date/time, 3D/Interp status, FPS, split frame timings, PICA200/VRAM/audio/heap/LinRAM stats) with compact **Aspect** (`Hor+`/`4:3`), **Filter** (`Linear`/`Near`), and **Controls** (interactive 2×3 Controls Remapper) buttons.
     4. **Credits**: Embedded `64×64` port icon (`assets/icon64.png` via `tex3ds`), GitHub URL, author info (`F1r3f0x` / `https://plabin.cl`), and thank-you message to the original *Ignition* (1997) developers (Unique Development Studios (UDS) & Virgin Interactive).
-  - Also integrates the native `swkbd` applet for driver name entry, and embeds `assets/icon48.png` as the Homebrew Launcher `.smdh` icon and `assets/logo_banner.png` (`tex3ds`) for idle/menu panels. `consoleInit(GFX_BOTTOM, ...)` is used only for fatal startup/missing-data errors.
-- **PICA200 Hardware 3D Race Renderer + 60 FPS Interpolation (Phase 3C — Active)**: Reuses unmodified `rd::enhanced::{EnhancedClock, InterpolationState, TrackSeamStitcher, fit_lut_blend_table}` from `upstream/port/enhanced/src/` alongside `CtrRaceRendererPica` (`src/backend/ctr_race_pica.*` + `src/shaders/race3d.v.pica`). Sets `ctx->services.skip_software_race_render = true` (upstream `48a09f29` + `6a236ec0`) to skip software background/3D/HUD/wipe/corner/divider pixel work during races, Pause, and Results screens while keeping all HUD/RNG state updates bit-exact, coalesces immovable track chunks (unrotated and static rotated props, including seam stitches and static translucent `op == 19,20,23` geometry) into `2500×2500` spatial `WorldCell`s sharing one `world_mvp` uniform and bitmask-cached `frame_world_ibo[2]`, guards mutable core meshes (`skids`, `scenery_particles`, `weather.objects`) from baking, transforms instanced cars/props (including baked `op == 19,20,23` translucents) on the GPU via `mvp[4]` + `zBias`, routes `op == 13` rain streaks and 1-vertex `op == 1,2,7` scenery particles through dedicated float fast paths, uploads race/translucent/HUD textures to VRAM (512 KiB reserve, linear FCRAM fallback), renders the authentic `.PAN`-blended race HUD, 60 FPS feathered elliptical wipe, and rounded corners natively on PICA200 (zero software HUD swizzle), composites Pause and Results `.PAN` overlays onto both Left & Right eyes over the 60 FPS Hor+ 3D scene, throttles bottom-screen redraws to dirty frames, and adapts `InterpolationState` snapshots by FPS on Old 3DS. Live-toggleable back to Original Software (`lisa3d`) from the bottom touch screen.
+  - Also integrates the native `swkbd` applet for driver name entry, and embeds `assets/icon48.png` as the Homebrew Launcher `.smdh` icon and `assets/logo_banner.png` (`tex3ds`) for idle/menu panels. `consoleInit(GFX_BOTTOM, ...)` is used outside graphics initialization for startup and exit errors.
+- **PICA200 Hardware 3D Race Renderer + 60 FPS Interpolation (Phase 3C — Active)**: Reuses unmodified `rd::enhanced::{EnhancedClock, InterpolationState, TrackSeamStitcher, fit_lut_blend_table}` from `upstream/port/enhanced/src/` alongside `CtrRaceRendererPica` (`src/backend/ctr_race_pica.*` + `src/shaders/race3d.v.pica`). Sets `ctx->services.skip_software_race_render = true` (upstream `48a09f29` + `6a236ec0`) to skip software background/3D/HUD/wipe/corner/divider pixel work during races, Pause, and Results screens while keeping all HUD/RNG state updates bit-exact, coalesces immovable track chunks (unrotated and static rotated props, including seam stitches and static translucent `op == 19,20,23` geometry) into `2500×2500` spatial `WorldCell`s sharing one `world_mvp` uniform and bitmask-cached `frame_world_ibo[2]`, guards mutable core meshes (`skids`, `scenery_particles`, `weather.objects`) from baking, transforms instanced cars/props (including baked `op == 19,20,23` translucents) on the GPU via `mvp[4]` and the shared stereo and depth-bias uniform `clipOffset`, routes `op == 13` rain streaks and 1-vertex `op == 1,2,7` scenery particles through dedicated float fast paths, uploads race/translucent/HUD textures to VRAM (512 KiB reserve, linear FCRAM fallback), renders the authentic `.PAN`-blended race HUD, 60 FPS feathered elliptical wipe, and rounded corners natively on PICA200 (zero software HUD swizzle), composites Pause and Results `.PAN` overlays onto both Left & Right eyes over the 60 FPS Hor+ 3D scene, throttles bottom-screen redraws to dirty frames, and adapts `InterpolationState` snapshots by FPS on Old 3DS. If a menu or race cannot allocate resources or prepare a frame, request a software redraw on the next tick.
+- **Skid marks** use eight vertices per slot. The renderer tests groups of eight marks against both eyes and keeps the entire list for split-screen. It updates the visible index list in slot order only after the previous frame drains. The existing static buffer allocation covers all 700 marks.
+- **Frame pacing** — Use up to three VBlanks of elapsed time on both models. This allows at most two 28 ms physics steps. Refill up to three missing blocks toward four queued SFX blocks on every PICA race frame. Update telemetry within 250 ms and Debug within one second under load. Present pending changes independently of step count.
+- **GPU ownership** — Keep the private citro3d context layout in `ctr_video_c3d.cpp`. Bound GX completion and VBlank waits to three seconds. A timeout prevents submission and teardown from reusing in-flight GPU memory. Apply live texture filtering only during the synchronized commit. Ordinary frames rely on the single linear-heap flush in `C3D_FrameEnd(0)` before the queue runs. Separate DMA uploads still flush their staging buffers explicitly. Shared texture conversion pads an incomplete row with palette index zero.
 
 ---
 
@@ -110,12 +120,16 @@ All 6 racing actions can be remapped live via **Debug → Controls** on the bott
 | **Small default main stack (~32 KB)** | Export `u32 __stacksize__ = 512 * 1024;` and `u32 __ctru_linear_heap_size = 16 * 1024 * 1024;` (giving Old 3DS ~44 MiB application heap instead of the 24 MiB default) and heap-allocate `std::make_unique<rd::EngineContext>()`. |
 | **Old 3DS (268 MHz / 64 MB) vs New 3DS (804 MHz / 124 MB)** | Call `osSetSpeedupEnable(true)` at startup (no-op on Old 3DS). Default to `320×200` and profile memory usage against the Old 3DS budget. |
 | **No `unsigned __int128` / slow software x87 on ARM32** | 3DS builds default to native ARM11 VFPv2 hardware `double` (`-DRD_SOFT_EXT80=OFF` + `RD_USE_SOFT_EXT80=0`) for playable performance on Old 3DS and New 3DS. `-DRD_SOFT_EXT80=ON` remains supported (via the upstream 64-bit-limb `u128` fallback in `ext80.cpp`, verified via `rd_ext80_tests` with `-DRD_FORCE_PORTABLE_U128=1`) if x87-exact determinism is desired. |
-| **No Linux `O_PATH` / `unlinkat` / `mkstemp` on newlib** | `CtrProfile` uses standard `std::fopen`, temp file write, `std::rename`, and `std::remove`. |
+| **FAT file replacement** | Close and check the temporary file before moving the old file to a sibling backup. Promote the temporary file, rolling back or recovering the backup on the next read if necessary. Show player-facing save errors. |
 | **Missing `dspfirm.cdc` or `data/`** | Print clear diagnostics on the bottom console and exit cleanly (for missing `data/`) or continue silently (for missing `dspfirm.cdc`). |
 | **Compiler flags** | Keep `rd_core`'s semantic flags (`-fsigned-char -fwrapv -ffp-contract=off -fno-fast-math -fno-strict-aliasing`) intact across the 3DS build, layered with `-O3 -flto=auto` (at both compile and link time) so GCC can inline across `rd_core`'s ~140 translation units. |
 
 ---
 
-## 7. Status & Roadmap
+## 7. Verification
+
+Host CTest includes the engine and 3DS adapter tests. Azahar runs default to deterministic race stepping. Use `./dev test-3ds --realtime` to exercise VBlank pacing, interpolation, SFX queue depth and bottom redraws. Stereo mode requires distinct left and right captures. See [test intent](../src/md/app/autotest.md) for the isolated SD layout, asset staging and recovery rules.
+
+## 8. Status & Roadmap
 
 See [roadmap.md](roadmap.md) for the current upstream commit, phase status, and exit criteria.

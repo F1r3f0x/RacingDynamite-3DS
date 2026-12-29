@@ -1,4 +1,5 @@
 #include "app/autotest.hpp"
+#include "backend/ctr_save.hpp"
 
 #include <3ds.h>
 
@@ -58,6 +59,8 @@ bool CtrAutoTest::load_if_present(const char* cfg_path) {
             max_ticks_ = std::max(200, std::atoi(val.c_str()));
         } else if (key == "capture") {
             capture_enabled_ = (val != "0" && val != "false");
+        } else if (key == "realtime") {
+            realtime_ = val == "1" || val == "true";
         } else if (key == "out_dir" && !val.empty()) {
             out_dir_ = val;
         } else if (key == "track") {
@@ -100,9 +103,7 @@ void CtrAutoTest::capture_frame(const CtrVideoC3d& video, const char* filename, 
     if (!capture_enabled_ || !filename) return;
     const std::string path = out_dir_ + "/" + filename;
     if (from_top_fb) {
-        if (!video.save_top_framebuffer_ppm(path.c_str())) {
-            video.save_last_frame_ppm(path.c_str());
-        }
+        video.save_top_framebuffer_ppm(path.c_str());
     } else {
         video.save_last_frame_ppm(path.c_str());
     }
@@ -136,6 +137,23 @@ void CtrAutoTest::before_tick(const rd::EngineContext& ctx, CtrInput& input) {
     }
 
     input.set_scripted_input(true, held, down, 0, 0);
+}
+
+void CtrAutoTest::record_race_frame(int steps, bool drew_bottom, rd::u64 now_ms,
+                                    const CtrAudio& audio) {
+    // A framebuffer capture can stall the SD card after the driving sample.
+    if (stage_ != Stage::race_drive) return;
+    race_steps_ += steps;
+    if (!last_bottom_ms_) last_bottom_ms_ = now_ms;
+    max_bottom_gap_ms_ = std::max(max_bottom_gap_ms_, now_ms - last_bottom_ms_);
+    if (drew_bottom) {
+        last_bottom_ms_ = now_ms;
+        ++bottom_draws_;
+    }
+    if (audio.available()) {
+        const int blocks = static_cast<int>(audio.queued_blocks());
+        if (min_sfx_blocks_ < 0 || blocks < min_sfx_blocks_) min_sfx_blocks_ = blocks;
+    }
 }
 
 void CtrAutoTest::after_tick(rd::Engine& engine, const CtrVideoC3d& video, const CtrAudio& audio,
@@ -326,6 +344,11 @@ void CtrAutoTest::after_tick(rd::Engine& engine, const CtrVideoC3d& video, const
                     if (ready) {
                         if (!race_captured_) {
                             capture_frame(video, "04_race.ppm", pica_enabled);
+                            stereo_active_ = pica_enabled && video.stereo_active();
+                            if (stereo_active_ && capture_enabled_) {
+                                const auto path = out_dir_ + "/04_race_right.ppm";
+                                video.save_top_framebuffer_ppm(path.c_str(), true);
+                            }
                             race_captured_ = true;
                         }
                         queue_tap(KEY_START);
@@ -341,10 +364,7 @@ void CtrAutoTest::after_tick(rd::Engine& engine, const CtrVideoC3d& video, const
                 pause_reached_ = true;
                 if (stage_ticks_ >= 5) {
                     capture_frame(video, "05_pause.ppm", pica_enabled);
-                    if (profile.save_count() == 0) {
-                        profile.store(engine);
-                    }
-                    profile_saved_ = profile.verify_saved_settings();
+                    profile_saved_ = profile.store(engine) && profile.verify_saved_settings();
                     if (!audio.available() && cd_audio.audio_track_count() > 0 &&
                         cd_audio.mixed_music_frames() == 0) {
                         rd::hal::CdTrackInfo info{};
@@ -361,8 +381,17 @@ void CtrAutoTest::after_tick(rd::Engine& engine, const CtrVideoC3d& video, const
                             }
                         }
                     }
+                    if (!profile_saved_) {
+                        error_ = "Profile did not round-trip";
+                    } else if (realtime_ && (!pica_enabled_ || race_steps_ == 0 || bottom_draws_ < 2)) {
+                        error_ = "Race clock or bottom display did not advance";
+                    } else if (realtime_ && max_bottom_gap_ms_ > 500) {
+                        error_ = "Telemetry stalled for more than two refresh periods";
+                    } else if (realtime_ && audio.available() && min_sfx_blocks_ < 2) {
+                        error_ = "Low SFX queue after refill";
+                    }
                     stage_ = Stage::done;
-                    write_report(ctx, video, audio, cd_audio, profile, true);
+                    write_report(ctx, video, audio, cd_audio, profile, error_.empty());
                     finished_ = true;
                 }
             } else if (stage_ticks_ >= 15 && stage_ticks_ % 15 == 0) {
@@ -428,6 +457,13 @@ void CtrAutoTest::write_report(const rd::EngineContext& ctx, const CtrVideoC3d& 
     std::fprintf(fp, "  \"race_reached\": %s,\n", race_reached_ ? "true" : "false");
     std::fprintf(fp, "  \"track_index\": %ld,\n", static_cast<long>(ctx.world.track.index));
     std::fprintf(fp, "  \"race_ticks\": %d,\n", race_ticks_);
+    std::fprintf(fp, "  \"realtime\": %s,\n", realtime_ ? "true" : "false");
+    std::fprintf(fp, "  \"stereo_active\": %s,\n", stereo_active_ ? "true" : "false");
+    std::fprintf(fp, "  \"race_steps\": %d,\n", race_steps_);
+    std::fprintf(fp, "  \"bottom_draws\": %d,\n", bottom_draws_);
+    std::fprintf(fp, "  \"max_bottom_gap_ms\": %llu,\n",
+                 static_cast<unsigned long long>(max_bottom_gap_ms_));
+    std::fprintf(fp, "  \"min_sfx_blocks\": %d,\n", min_sfx_blocks_);
     std::fprintf(fp, "  \"pause_reached\": %s,\n", pause_reached_ ? "true" : "false");
     std::fprintf(fp, "  \"peak_speed\": %.4f,\n", peak_speed_);
     std::fprintf(fp, "  \"avg_tick_ms\": %.3f,\n", avg_tick);
@@ -460,10 +496,12 @@ void CtrAutoTest::write_report(const rd::EngineContext& ctx, const CtrVideoC3d& 
     std::fprintf(fp, "  \"load_error\": \"%s\",\n", json_escape(ctx.world.load_error).c_str());
     std::fprintf(fp, "  \"error\": \"%s\"\n", json_escape(error_).c_str());
     std::fprintf(fp, "}\n");
-    std::fclose(fp);
-
-    std::remove(dst.c_str());
-    std::rename(tmp.c_str(), dst.c_str());
+    const bool written = !std::ferror(fp);
+    if (std::fclose(fp) != 0 || !written) {
+        std::remove(tmp.c_str());
+        return;
+    }
+    promote_save(dst);
 }
 
 } // namespace rd::ctr
