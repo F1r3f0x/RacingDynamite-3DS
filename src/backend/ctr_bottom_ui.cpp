@@ -32,11 +32,35 @@ struct Rect {
 // Left icon rail: 4 stacked 44x52 buttons inside x = 0..52, y = 0..240.
 constexpr float kRailWidth = 52.0f;
 constexpr std::array<Rect, 4> kRailBtns = {{
-    {4.0f, 6.0f, 44.0f, 52.0f},   // 0: Swap UI
+    {4.0f, 6.0f, 44.0f, 52.0f},   // 0: Cheats in menus, Swap UI in races
     {4.0f, 64.0f, 44.0f, 52.0f},  // 1: Telemetry
     {4.0f, 122.0f, 44.0f, 52.0f}, // 2: Debug settings
     {4.0f, 180.0f, 44.0f, 52.0f}, // 3: Credits
 }};
+
+constexpr BottomUiTab rail_tab(int index, bool in_race) {
+    if (index == 0 && !in_race) return BottomUiTab::cheats;
+    return static_cast<BottomUiTab>(index);
+}
+
+// MenuState::codes order. The entire row, including its code, is tappable.
+struct CheatLabel {
+    const char* code;
+    const char* effect;
+};
+constexpr std::array<CheatLabel, 7> kCheats = {{
+    {"BANARNE", "Tall cars"},
+    {"SURMULE", "All tracks"},
+    {"SLASKTRATT", "All cars"},
+    {"FILMJOLK", "Wave camera"},
+    {"SKUNK", "Wheels only"},
+    {"SVINPOLE", "Low camera"},
+    {"STRINGS", "Flat opponents"},
+}};
+
+constexpr Rect cheat_row(std::size_t index) {
+    return {58.0f, 30.0f + 30.0f * static_cast<float>(index), 256.0f, 26.0f};
+}
 
 // Debug pane footer buttons (x = 52..320, y = 198..234).
 constexpr std::array<Rect, 3> kDebugFooterBtns = {{
@@ -81,6 +105,13 @@ const char* gear_label(rd::i32 gear) noexcept {
 }
 
 // Vector icons drawn with citro2d primitives inside each 44x52 rail button.
+void draw_icon_cheats(float cx, float cy, ::u32 col) {
+    // Five-point star.
+    C2D_DrawTriangle(cx, cy - 13, col, cx - 8, cy + 11, col, cx + 3, cy + 3, col, 0.3f);
+    C2D_DrawTriangle(cx, cy - 13, col, cx + 8, cy + 11, col, cx - 3, cy + 3, col, 0.3f);
+    C2D_DrawTriangle(cx - 13, cy - 4, col, cx + 13, cy - 4, col, cx, cy + 6, col, 0.3f);
+}
+
 void draw_icon_swap_ui(float cx, float cy, ::u32 col, ::u32 bg) {
     // Top screen mini frame.
     C2D_DrawRectSolid(cx - 11.0f, cy - 12.0f, 0.3f, 22.0f, 9.0f, col);
@@ -138,13 +169,15 @@ struct CtrBottomUi::Impl {
     C2D_Image logo_img{};
     bool has_logo = false;
 
-    BottomUiTab active_tab = BottomUiTab::telemetry;
+    BottomUiTab active_tab = BottomUiTab::credits;
+    BottomUiTab race_layout = BottomUiTab::telemetry;
     BottomUiTelemetry telemetry{};
     CtrControlMap controls{};
     bool show_controls = false;
     int remapping_action = -1; // -1 = none, 0..5 = CtrAction
 
     int pressed_rail = -1;
+    int pressed_cheat = -1;
     int pressed_footer = -1;
     int pressed_tile = -1; // 0..5 = remap tile, 6 = reset button
 
@@ -175,6 +208,9 @@ struct CtrBottomUi::Impl {
     C2D_Text hdr_right{};
     C2D_Text hdr_badge{};
 
+    std::array<C2D_Text, kCheats.size()> cheat_names{};
+    std::array<C2D_Text, kCheats.size()> cheat_effects{};
+
     // Swap UI idle text.
     C2D_Text swap_title{};
     C2D_Text swap_sub1{};
@@ -194,9 +230,6 @@ struct CtrBottomUi::Impl {
     C2D_Text tel_total_lbl{};
     C2D_Text tel_total_val{};
     C2D_Text tel_turbo_lbl{};
-    C2D_Text tel_idle1{};
-    C2D_Text tel_idle2{};
-    C2D_Text tel_idle3{};
 
     // Debug pane text.
     static constexpr std::size_t kDebugLines = 9;
@@ -241,6 +274,7 @@ struct CtrBottomUi::Impl {
                telemetry.splitscreen != t.splitscreen || telemetry.wide_aspect != t.wide_aspect ||
                telemetry.linear_filter != t.linear_filter || telemetry.stereo_active != t.stereo_active ||
                telemetry.interp_active != t.interp_active || telemetry.menu_page != t.menu_page ||
+               (active_tab == BottomUiTab::cheats && telemetry.codes != t.codes) ||
                (active_tab == BottomUiTab::debug && telemetry.state_label != t.state_label);
     }
 
@@ -254,7 +288,7 @@ struct CtrBottomUi::Impl {
         if (!append) {
             C2D_TextBufClear(text_buf);
             if (save_warning_until) parse_text(save_warning, "Save failed. Check the SD card.");
-            parse_text(rail_labels[0], "HUD");
+            parse_text(rail_labels[0], telemetry.in_race ? "HUD" : "CHEATS");
             parse_text(rail_labels[1], "CAR");
             parse_text(rail_labels[2], "DBG");
             parse_text(rail_labels[3], "INFO");
@@ -269,6 +303,19 @@ struct CtrBottomUi::Impl {
         char buf[kLineBytes]{};
 
         switch (active_tab) {
+            case BottomUiTab::cheats: {
+                parse_text(hdr_title, "CHEATS");
+                int enabled = 0;
+                for (std::size_t i = 0; i < kCheats.size(); ++i) {
+                    parse_text(cheat_names[i], kCheats[i].code);
+                    parse_text(cheat_effects[i], kCheats[i].effect);
+                    if (telemetry.codes[i]) ++enabled;
+                }
+                std::snprintf(buf, sizeof(buf), "%d ACTIVE", enabled);
+                parse_text(hdr_right, buf);
+                break;
+            }
+
             case BottomUiTab::swap_ui: {
                 if (telemetry.splitscreen) {
                     parse_text(swap_title, "SPLIT-SCREEN MODE");
@@ -318,11 +365,6 @@ struct CtrBottomUi::Impl {
                     parse_text(tel_total_val, buf);
 
                     parse_text(tel_turbo_lbl, "TURBO");
-                } else {
-                    parse_text(hdr_right, "TOP HUD");
-                    parse_text(tel_idle1, "Start a race for live telemetry");
-                    parse_text(tel_idle2, "Speed, RPM, Gear & Lap Time");
-                    parse_text(tel_idle3, "Game HUD is locked to top screen");
                 }
                 break;
             }
@@ -590,11 +632,13 @@ void CtrBottomUi::finish_remap() noexcept {
 }
 
 BottomUiTab CtrBottomUi::active_tab() const noexcept {
-    return impl_ ? impl_->active_tab : BottomUiTab::telemetry;
+    return impl_ ? impl_->active_tab : BottomUiTab::credits;
 }
 
 const char* CtrBottomUi::active_tab_name() const noexcept {
     switch (active_tab()) {
+        case BottomUiTab::cheats:
+            return "Cheats";
         case BottomUiTab::swap_ui:
             return "SwapUI";
         case BottomUiTab::telemetry:
@@ -604,7 +648,7 @@ const char* CtrBottomUi::active_tab_name() const noexcept {
         case BottomUiTab::credits:
             return "Credits";
     }
-    return "Telemetry";
+    return "Credits";
 }
 
 bool CtrBottomUi::swap_ui_active() const noexcept {
@@ -645,19 +689,29 @@ void CtrBottomUi::consume_redraw() noexcept {
 }
 
 BottomUiActions CtrBottomUi::handle_touch(bool down, bool held, rd::u16 x, rd::u16 y,
-                                          rd::u64 /*now_ms*/, bool /*in_race*/) {
+                                          rd::u64 /*now_ms*/, bool in_race) {
     BottomUiActions actions{};
     if (!impl_->initialized) return actions;
 
     int rail_hit = -1;
+    int cheat_hit = -1;
     int footer_hit = -1;
     int tile_hit = -1;
 
     if (held || down) {
         for (int i = 0; i < static_cast<int>(kRailBtns.size()); ++i) {
+            if (!in_race && rail_tab(i, in_race) == BottomUiTab::telemetry) continue;
             if (kRailBtns[static_cast<std::size_t>(i)].contains(x, y)) {
                 rail_hit = i;
                 break;
+            }
+        }
+        if (!in_race && impl_->active_tab == BottomUiTab::cheats) {
+            for (std::size_t i = 0; i < kCheats.size(); ++i) {
+                if (cheat_row(i).contains(x, y)) {
+                    cheat_hit = static_cast<int>(i);
+                    break;
+                }
             }
         }
         if (rail_hit < 0 && impl_->active_tab == BottomUiTab::debug) {
@@ -681,9 +735,11 @@ BottomUiActions CtrBottomUi::handle_touch(bool down, bool held, rd::u16 x, rd::u
         }
     }
 
-    if (impl_->pressed_rail != rail_hit || impl_->pressed_footer != footer_hit ||
+    if (impl_->pressed_rail != rail_hit || impl_->pressed_cheat != cheat_hit ||
+        impl_->pressed_footer != footer_hit ||
         impl_->pressed_tile != tile_hit) {
         impl_->pressed_rail = rail_hit;
+        impl_->pressed_cheat = cheat_hit;
         impl_->pressed_footer = footer_hit;
         impl_->pressed_tile = tile_hit;
         impl_->patch_debug = false;
@@ -692,7 +748,9 @@ BottomUiActions CtrBottomUi::handle_touch(bool down, bool held, rd::u16 x, rd::u
     }
 
     if (down && rail_hit >= 0) {
-        const auto next_tab = static_cast<BottomUiTab>(rail_hit);
+        const auto next_tab = rail_tab(rail_hit, in_race);
+        if (next_tab == BottomUiTab::swap_ui || next_tab == BottomUiTab::telemetry)
+            impl_->race_layout = next_tab;
         finish_remap();
         if (next_tab != BottomUiTab::debug) impl_->show_controls = false;
         if (impl_->active_tab != next_tab) {
@@ -703,6 +761,11 @@ BottomUiActions CtrBottomUi::handle_touch(bool down, bool held, rd::u16 x, rd::u
             actions.tab_changed = true;
             actions.ui_dirty = true;
         }
+    }
+
+    if (down && cheat_hit >= 0) {
+        actions.toggle_cheat = cheat_hit;
+        actions.ui_dirty = true;
     }
 
     if (down && footer_hit >= 0) {
@@ -757,6 +820,17 @@ void CtrBottomUi::update_telemetry(const BottomUiTelemetry& t, rd::u64 now_ms) {
     }
 
     const bool state_changed = impl_->state_changed(t);
+    if (impl_->telemetry.in_race != t.in_race) {
+        // Leave Debug open across transitions. A menu tap must never move
+        // the race HUD, and a race-only tab must never open in the menu.
+        auto& tab = impl_->active_tab;
+        if (t.in_race && tab != BottomUiTab::debug) {
+            tab = impl_->race_layout;
+        } else if (!t.in_race && (tab == BottomUiTab::swap_ui || tab == BottomUiTab::telemetry)) {
+            tab = BottomUiTab::credits;
+        }
+        impl_->pressed_rail = impl_->pressed_cheat = -1;
+    }
     if (impl_->active_tab == BottomUiTab::debug) {
         // Keep the last complete snapshot when the caller skipped the costly queries.
         if (!needs_debug_stats(t, now_ms)) return;
@@ -788,7 +862,7 @@ void CtrBottomUi::update_telemetry(const BottomUiTelemetry& t, rd::u64 now_ms) {
     if (impl_->active_tab == BottomUiTab::telemetry) {
         refresh_ms = (t.in_race && !t.paused) ? 125u : 500u;
     } else {
-        // Swap UI idle and Credits have static text unless state changes.
+        // Swap UI idle, Cheats and Credits have static text unless state changes.
         refresh_ms = 2000u;
     }
 
@@ -849,7 +923,8 @@ void CtrBottomUi::draw(bool patch_debug) const {
 
     for (int i = 0; i < 4; ++i) {
         const auto& r = kRailBtns[static_cast<std::size_t>(i)];
-        const bool active = (static_cast<int>(impl_->active_tab) == i);
+        const auto tab = rail_tab(i, impl_->telemetry.in_race);
+        const bool active = impl_->active_tab == tab;
         const bool pressed = (impl_->pressed_rail == i);
 
         ::u32 bg = C2D_Color32(22, 31, 48, 255);
@@ -860,7 +935,11 @@ void CtrBottomUi::draw(bool patch_debug) const {
             border = C2D_Color32(232, 93, 4, 255);
             fg = C2D_Color32(250, 252, 255, 255);
         }
-        if (pressed) {
+        if (tab == BottomUiTab::telemetry && !impl_->telemetry.in_race) {
+            bg = C2D_Color32(21, 25, 32, 255);
+            border = C2D_Color32(38, 43, 52, 255);
+            fg = C2D_Color32(82, 88, 98, 255);
+        } else if (pressed) {
             bg = C2D_Color32(204, 82, 8, 255);
             border = C2D_Color32(255, 204, 136, 255);
             fg = C2D_Color32(255, 255, 255, 255);
@@ -874,20 +953,21 @@ void CtrBottomUi::draw(bool patch_debug) const {
 
         const float icx = r.x + r.w * 0.5f;
         const float icy = r.y + 20.0f;
-        switch (i) {
-            case 0:
+        switch (tab) {
+            case BottomUiTab::cheats:
+                draw_icon_cheats(icx, icy, fg);
+                break;
+            case BottomUiTab::swap_ui:
                 draw_icon_swap_ui(icx, icy, fg, bg);
                 break;
-            case 1:
+            case BottomUiTab::telemetry:
                 draw_icon_telemetry(icx, icy, fg, bg);
                 break;
-            case 2:
+            case BottomUiTab::debug:
                 draw_icon_debug(icx, icy, fg);
                 break;
-            case 3:
+            case BottomUiTab::credits:
                 draw_icon_credits(icx, icy, fg, bg);
-                break;
-            default:
                 break;
         }
         C2D_DrawText(&impl_->rail_labels[static_cast<std::size_t>(i)],
@@ -905,6 +985,37 @@ void CtrBottomUi::draw(bool patch_debug) const {
     };
 
     switch (impl_->active_tab) {
+        case BottomUiTab::cheats: {
+            draw_pane_header();
+            C2D_DrawText(&impl_->hdr_right, C2D_WithColor | C2D_AlignRight, 312.0f, 5.0f, 0.5f,
+                         0.42f, 0.42f, C2D_Color32(252, 186, 68, 255));
+            const ::u32 green = C2D_Color32(110, 224, 146, 255);
+            const ::u32 ink = C2D_Color32(12, 20, 30, 255);
+            for (std::size_t i = 0; i < kCheats.size(); ++i) {
+                const Rect r = cheat_row(i);
+                const bool enabled = impl_->telemetry.codes[i] != 0;
+                const bool pressed = impl_->pressed_cheat == static_cast<int>(i);
+                const ::u32 bg = enabled ? C2D_Color32(23, 52, 48, 255) : C2D_Color32(22, 31, 48, 255);
+                const ::u32 border = enabled ? C2D_Color32(49, 113, 89, 255) : C2D_Color32(48, 66, 94, 255);
+                draw_framed_box(r.x, r.y, r.w, r.h, pressed ? C2D_Color32(110, 56, 22, 255) : bg,
+                                pressed ? C2D_Color32(252, 186, 68, 255) : border);
+
+                const float x = r.x + 8.0f, y = r.y + 5.0f;
+                C2D_DrawRectSolid(x, y, 0.2f, 16, 16, enabled ? green : C2D_Color32(129, 153, 186, 255));
+                if (enabled) {
+                    C2D_DrawLine(x + 3, y + 8, ink, x + 7, y + 12, ink, 2.5f, 0.4f);
+                    C2D_DrawLine(x + 6, y + 12, ink, x + 13, y + 4, ink, 2.5f, 0.4f);
+                } else {
+                    C2D_DrawRectSolid(x + 1, y + 1, 0.3f, 14, 14, ink);
+                }
+                C2D_DrawText(&impl_->cheat_effects[i], C2D_WithColor, x + 24, y, 0.5f,
+                             0.55f, 0.55f, C2D_Color32(236, 242, 252, 255));
+                C2D_DrawText(&impl_->cheat_names[i], C2D_WithColor | C2D_AlignRight, r.x + r.w - 8,
+                             y + 2, 0.5f, 0.44f, 0.44f, enabled ? green : C2D_Color32(154, 174, 204, 255));
+            }
+            break;
+        }
+
         case BottomUiTab::swap_ui: {
             if (impl_->telemetry.in_race && !impl_->telemetry.paused &&
                 !impl_->telemetry.splitscreen) {
@@ -1018,20 +1129,6 @@ void CtrBottomUi::draw(bool patch_debug) const {
                     C2D_DrawRectSolid(tbx + 1.0f, tby + 1.0f, 0.3f, (tbw - 2.0f) * tfrac,
                                       tbh - 2.0f, tcol);
                 }
-            } else {
-                const float pane_cx = kRailWidth + (320.0f - kRailWidth) * 0.5f;
-                if (impl_->has_logo && impl_->logo_img.subtex) {
-                    const float lw = static_cast<float>(impl_->logo_img.subtex->width);
-                    C2D_DrawImageAt(impl_->logo_img, pane_cx - lw * 0.5f, 38.0f, 0.4f);
-                }
-                draw_framed_box(64.0f, 140.0f, 244.0f, 78.0f, C2D_Color32(20, 28, 42, 255),
-                                C2D_Color32(48, 66, 94, 255));
-                C2D_DrawText(&impl_->tel_idle1, C2D_WithColor | C2D_AlignCenter, pane_cx, 150.0f,
-                             0.5f, 0.42f, 0.42f, C2D_Color32(252, 186, 68, 255));
-                C2D_DrawText(&impl_->tel_idle2, C2D_WithColor | C2D_AlignCenter, pane_cx, 172.0f,
-                             0.5f, 0.40f, 0.40f, C2D_Color32(236, 240, 248, 255));
-                C2D_DrawText(&impl_->tel_idle3, C2D_WithColor | C2D_AlignCenter, pane_cx, 192.0f,
-                             0.5f, 0.37f, 0.37f, C2D_Color32(148, 174, 206, 255));
             }
             break;
         }

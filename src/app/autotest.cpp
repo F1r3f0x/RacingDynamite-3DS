@@ -15,6 +15,10 @@
 namespace rd::ctr {
 namespace {
 
+// Leave time for the release and both bottom LCD buffers between taps.
+constexpr int kTapInterval = 4;
+constexpr int kCheatRows = 7;
+
 void ensure_dir(const std::string& dir) {
     struct stat st{};
     if (stat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) return;
@@ -87,6 +91,7 @@ const char* CtrAutoTest::stage_name() const noexcept {
         case Stage::wait_lang: return "wait_lang";
         case Stage::intro: return "intro";
         case Stage::main_menu: return "main_menu";
+        case Stage::menu_touch: return "menu_touch";
         case Stage::select_single_race: return "select_single_race";
         case Stage::select_car: return "select_car";
         case Stage::select_track: return "select_track";
@@ -104,6 +109,27 @@ const char* CtrAutoTest::stage_name() const noexcept {
 void CtrAutoTest::queue_tap(rd::u32 button_mask) noexcept {
     tap_mask_ = button_mask;
     tap_phase_ = 1;
+}
+
+bool CtrAutoTest::scripted_touch(rd::u16& x, rd::u16& y) const noexcept {
+    if (debug_tab() && stage_ == Stage::race_drive && stage_ticks_ == 0) {
+        x = 26;
+        y = 148;
+        return true;
+    }
+    if (stage_ != Stage::menu_touch || stage_ticks_ % kTapInterval != 0) return false;
+    const int tap = stage_ticks_ / kTapInterval;
+    if (tap < 2) {
+        x = 26;
+        y = tap == 0 ? 90 : 32; // Disabled CAR, then Cheats.
+    } else {
+        const int row = (tap - 2) % kCheatRows;
+        // Keep SURMULE on for the two tracks locked in a new profile.
+        if (tap >= 2 + kCheatRows && row == 1 && target_track_ >= 5) return false;
+        x = 170;
+        y = static_cast<rd::u16>(44 + 30 * row);
+    }
+    return true;
 }
 
 void CtrAutoTest::capture_frame(const CtrVideoC3d& video, const char* filename, bool from_top_fb) {
@@ -238,23 +264,47 @@ void CtrAutoTest::after_tick(rd::Engine& engine, const CtrVideoC3d& video, const
                 if (stage_ticks_ % 10 == 0) queue_tap(KEY_START);
                 break;
             }
-            if (ctx.menu.active_page == 18) {
+            if (ctx.menu.active_page == 23 && ctx.menu.control_delay == 0 &&
+                ctx.menu.opening_timer == 0.0 && stage_ticks_ >= 20) {
                 menu_reached_ = true;
-                stage_ = Stage::select_single_race;
+                capture_frame(video, "03_menu.ppm", pica_enabled && ctx.menu_graphics.gpu_menu_active);
+                stage_ = Stage::menu_touch;
                 stage_ticks_ = 0;
-                break;
-            }
-            if (ctx.menu.active_page == 23) {
-                menu_reached_ = true;
-                if (ctx.menu.control_delay == 0 && ctx.menu.opening_timer == 0.0 && stage_ticks_ >= 20) {
-                    capture_frame(video, "03_menu.ppm", pica_enabled && ctx.menu_graphics.gpu_menu_active);
-                    queue_tap(KEY_A);
-                    stage_ticks_ = 0;
-                }
             }
             break;
 
+        case Stage::menu_touch: {
+            if (stage_ticks_ % kTapInterval != 0) break;
+            const int taps = stage_ticks_ / kTapInterval;
+            if (capture_enabled_ && (taps == 1 || taps == 5)) {
+                const auto path = out_dir_ + (taps == 1 ? "/03_info.ppm" : "/03_cheats.ppm");
+                video.save_bottom_framebuffer_ppm(path.c_str());
+            }
+            // The first pass checks each row, the second restores it.
+            const int row_taps = taps - 2;
+            for (int i = 0; i < kCheatRows; ++i) {
+                const bool enabled = row_taps > i &&
+                    (row_taps <= kCheatRows + i || (i == 1 && target_track_ >= 5));
+                if (ctx.menu.codes[i] != enabled) {
+                    write_failure(ctx, video, audio, cd_audio, profile,
+                                  "Wrong cheat flag at row " + std::to_string(i));
+                    return;
+                }
+            }
+            if (row_taps == 2 * kCheatRows) {
+                queue_tap(KEY_A);
+                stage_ = Stage::select_single_race;
+                stage_ticks_ = 0;
+            }
+            break;
+        }
+
         case Stage::select_single_race:
+            if (ctx.menu.active_page == 23 && ctx.menu.control_delay == 0 && stage_ticks_ >= 20) {
+                queue_tap(KEY_A);
+                stage_ticks_ = 0;
+                break;
+            }
             if (ctx.menu.active_page == 16 || ctx.menu.active_page == 17) {
                 stage_ = Stage::select_car;
                 stage_ticks_ = 0;
@@ -295,11 +345,7 @@ void CtrAutoTest::after_tick(rd::Engine& engine, const CtrVideoC3d& video, const
             }
             if (ctx.menu.active_page == 15 && ctx.menu.control_delay == 0) {
                 if (target_track_ >= ctx.menu.course_count()) {
-                    auto unlocked = engine.context().menu.saved_settings();
-                    unlocked.menu_setting_player_count = 3;
-                    engine.context().menu.sync_unlocks(unlocked);
-                    engine.context().menu.motion.redraw = 1;
-                    stage_ticks_ = 0;
+                    write_failure(ctx, video, audio, cd_audio, profile, "Requested track stayed locked");
                     break;
                 }
                 if (stage_ticks_ < 2) break;
@@ -364,7 +410,7 @@ void CtrAutoTest::after_tick(rd::Engine& engine, const CtrVideoC3d& video, const
                                 const auto path = out_dir_ + "/04_race_right.ppm";
                                 video.save_top_framebuffer_ppm(path.c_str(), true);
                             }
-                            if (debug_tab_ && capture_enabled_) {
+                            if (capture_enabled_) {
                                 const auto path = out_dir_ + "/04_race_bottom.ppm";
                                 video.save_bottom_framebuffer_ppm(path.c_str());
                             }

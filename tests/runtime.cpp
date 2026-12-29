@@ -1,3 +1,4 @@
+#include "app/cheats.hpp"
 #include "app/race_pacing.hpp"
 #include "app/results_board.hpp"
 #include "backend/ctr_backend.hpp"
@@ -108,6 +109,114 @@ void test_touch() {
     assert(input.touch_down() && input.touch_x() == 20 && input.touch_y() == 90);
     sample(input, KEY_TOUCH);
     assert(!input.touch_down() && input.touch_held());
+}
+
+void test_menu_cheats() {
+    auto ctx = std::make_unique<rd::EngineContext>();
+    rd::ctr::CtrInput input;
+    auto& menu = ctx->menu;
+    menu.active_page = 23;
+    auto earned = menu.saved_settings();
+    earned.menu_setting_player_count = 1;
+    menu.sync_unlocks(earned);
+    assert(menu.course_count() == 6 && menu.available_cars == 8);
+    menu.values[16][0] = 6;
+    const int second_car = menu.car_map[6];
+
+    for (std::size_t i = 0; i < menu.codes.size(); ++i) {
+        rd::ctr::toggle_cheat(menu, input, i);
+        assert(menu.codes[i] == 1);
+    }
+    // A real menu key polls the core's active codes and applies the widget limits.
+    sample(input, KEY_DDOWN, KEY_DDOWN);
+    ctx->input.poll(input, 20);
+    menu.process_controls(ctx->input);
+    assert(menu.course_count() == 7 && menu.available_cars == 11);
+    for (int i = 0; i < 11; ++i) assert(menu.car_map[i] == i);
+    assert(menu.values[16][0] == second_car);
+
+    menu.active_page = 15;
+    menu.selected_item = menu.selections[15] = 6;
+    menu.values[9][0] = 3;
+    menu.values[17][0] = 10;
+    rd::MenuState restored;
+    assert(restored.load_settings(menu.export_settings()));
+    assert(restored.course_count() == 6 && restored.values[9][0] == 1);
+    assert(restored.codes == decltype(menu.codes){});
+
+    rd::ctr::toggle_cheat(menu, input, 1);
+    assert(menu.course_count() == 6 && menu.available_cars == 11);
+    assert(menu.selected_item < 6 && menu.selections[15] < 6 && menu.values[9][0] == 1);
+    assert(menu.values[17][0] == 10);
+    for (std::size_t i = 0; i < menu.codes.size(); ++i) {
+        if (i != 1) rd::ctr::toggle_cheat(menu, input, i);
+        assert(menu.codes[i] == 0);
+    }
+    assert(menu.available_cars == 8 && menu.values[17][0] < 8 && menu.values[16][0] == 6);
+    assert(menu.saved_settings().menu_setting_player_count == 1);
+
+    assert(restored.load_settings(menu.export_settings()) && !restored.available_cars);
+    rd::ctr::toggle_cheat(restored, input, 2);
+    assert(restored.values[16][0] == second_car);
+    rd::ctr::toggle_cheat(restored, input, 2);
+    assert(restored.values[16][0] == 6);
+
+    // Unlock from Track Select itself, without moving the cursor.
+    sample(input, 0);
+    menu.selected_item = 3;
+    rd::ctr::toggle_cheat(menu, input, 1);
+    ctx->input.poll(input, 40);
+    menu.process_controls(ctx->input);
+    assert(menu.course_count() == 7 && menu.selected_item == 3 && !menu.pending_callback);
+}
+
+void test_vehicle_cheats() {
+    auto ctx = std::make_unique<rd::EngineContext>();
+    auto& w = ctx->world;
+    // Four cars share one source model, each with independent packed draw streams.
+    auto& model = w.models[0];
+    model.body.vertices = {{0, -50, 0}, {10, 0, 0}, {0, 0, 10}};
+    for (auto& wheel : model.wheels) wheel.mesh = model.body;
+    std::vector<rd::u8> mesh(8 + 3 * 12 + 20);
+    rd::BinaryWriter out(mesh);
+    for (int word : {3, 1, 0, -50, 0, 10, 0, 0, 0, 0, 10, 20, 0, 1, 2, 40})
+        assert(out.write_i32_le(word));
+    auto& cars = w.scene.vehicles;
+    auto& streams = w.scene.streams;
+    cars.resize(4);
+    w.players.resize(4);
+    w.racers.resize(4);
+    for (auto& car : cars) {
+        car.body_stream = streams.size();
+        streams.push_back(mesh);
+        for (auto& wheel : car.wheel_streams) {
+            wheel = streams.size();
+            streams.push_back(mesh);
+        }
+    }
+    auto read = [&](std::size_t stream, std::size_t offset) {
+        rd::BinaryReader in(streams.at(stream));
+        rd::i32 value;
+        assert(in.seek(offset) && in.read_i32_le(value));
+        return value;
+    };
+    w.settings.game_splitscreen = 1;
+    cars[3].crushed = true;
+    ctx->menu.codes[6] = 1;
+    rd::ctr::apply_vehicle_cheats(*ctx);
+    rd::ctr::apply_vehicle_cheats(*ctx);
+    for (std::size_t i = 0; i < cars.size(); ++i) {
+        const int height = i == 2 ? -10 : -50;
+        assert(read(cars[i].body_stream, 12) == height);
+        for (auto wheel : cars[i].wheel_streams) assert(read(wheel, 12) == height);
+    }
+    assert(model.body.vertices[0].y == -50);
+    ctx->menu.codes[4] = 1;
+    rd::ctr::apply_vehicle_cheats(*ctx);
+    for (const auto& car : cars) {
+        assert(read(car.body_stream, 4) == 0);
+        for (auto wheel : car.wheel_streams) assert(read(wheel, 4) == 1);
+    }
 }
 
 void test_pacing(unsigned periods) {
@@ -286,6 +395,8 @@ int main() {
     test_keyboard(true);
     test_keyboard(false);
     test_touch();
+    test_menu_cheats();
+    test_vehicle_cheats();
     test_results_board();
     test_gpu_waits();
     for (unsigned periods : {0u, 1u, 2u, 3u}) test_pacing(periods);

@@ -182,11 +182,10 @@ def run_single_track(
     if debug_log_sd.is_file():
         shutil.copy2(debug_log_sd, out_dir / "debug.log")
 
-    expected_shots = ["01_lang", "02_intro", "03_menu", "04_race"]
+    bottom_tabs = {"03_info": 206, "03_cheats": 32, "04_race_bottom": 148 if debug_tab else 90}
+    expected_shots = ["01_lang", "02_intro", "03_menu", *bottom_tabs, "04_race"]
     if report.get("stereo_active"):
         expected_shots.append("04_race_right")
-    if debug_tab:
-        expected_shots.append("04_race_bottom")
     if results:
         expected_shots.extend(("06_results_reveal", "07_results", "08_results_live"))
     else:
@@ -222,8 +221,22 @@ def run_single_track(
             continue
         stats = inspect_ppm(ppm)
         shot_stats[stem] = stats
-        if stem == "04_race_bottom" and (stats["width"], stats["height"]) != (320, 240):
-            failures.append(f"{stem} has dimensions {stats['width']}x{stats['height']} (expected 320x240)")
+        if stem in bottom_tabs:
+            if (stats["width"], stats["height"]) != (320, 240):
+                failures.append(f"{stem} has dimensions {stats['width']}x{stats['height']} (expected 320x240)")
+            else:
+                # Only the active tab has an orange stripe at the left edge.
+                pixels = ppm.read_bytes()[-320 * 240 * 3:]
+                offset = (bottom_tabs[stem] * 320 + 1) * 3
+                red, green, blue = pixels[offset:offset + 3]
+                if not (red > 200 and 60 < green < 130 and blue < 40):
+                    failures.append(f"{stem} does not show the expected active tab")
+                if stem == "03_cheats":
+                    # Sample inside each checkbox, clear of the checkmark itself.
+                    for row in range(7):
+                        green = pixels[((38 + 30 * row) * 320 + 69) * 3 + 1]
+                        if (green > 150) != (row < 3):
+                            failures.append(f"Wrong checkbox state in row {row + 1}")
         png = out_dir / f"{stem}.png"
         convert_ppm_to_png(ppm, png)
         if stats["mean_rgb"] <= 2.0 or stats["unique_colors"] <= 8:

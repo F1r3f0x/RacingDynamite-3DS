@@ -1,4 +1,5 @@
 #include "app/autotest.hpp"
+#include "app/cheats.hpp"
 #include "app/race_pacing.hpp"
 #include "app/results_board.hpp"
 #include "backend/ctr_audio.hpp"
@@ -417,6 +418,8 @@ int main(int, char**) {
     engine.on_entry = [&](std::string_view name, rd::u32) {
         if (name == "Race_RenderViewportFrame") {
             render_start_ns = real_clock.monotonic_ns();
+            // Software reads live meshes, including the front wheels rewritten by steering.
+            if (!ctx->services.skip_software_race_render) rd::ctr::apply_vehicle_cheats(*ctx);
         }
     };
     engine.on_viewport = [&](std::size_t view) {
@@ -578,12 +581,16 @@ int main(int, char**) {
         }
 
         const rd::u64 touch_now_ms = real_clock.real_ms();
-        const auto ui_actions = autotest.tap_debug_tab()
-            ? bottom_ui.handle_touch(true, true, 26, 148, touch_now_ms, in_race)
-            : bottom_ui.handle_touch(input.touch_down(), input.touch_held(), input.touch_x(),
-                                     input.touch_y(), touch_now_ms, in_race);
+        auto touch_x = input.touch_x(), touch_y = input.touch_y();
+        const bool tap = autotest.scripted_touch(touch_x, touch_y);
+        const auto ui_actions = bottom_ui.handle_touch(tap || input.touch_down(), tap || input.touch_held(),
+                                                       touch_x, touch_y, touch_now_ms, in_race);
         if (ui_actions.tab_changed) {
             rd::ctr::log_printf("UI", "tab -> %s", bottom_ui.active_tab_name());
+        }
+        if (ui_actions.toggle_cheat >= 0 && !in_race && !ctx->game.race_load_stage &&
+            !ctx->menu.pending_callback) {
+            rd::ctr::toggle_cheat(ctx->menu, input, ui_actions.toggle_cheat);
         }
         if (ui_actions.toggle_aspect) {
             video.toggle_aspect();
@@ -663,6 +670,7 @@ int main(int, char**) {
             telem.splitscreen = ctx->world.settings.game_splitscreen != 0;
             telem.state_label = describe_state(*ctx);
             telem.menu_page = ctx->menu.active_page;
+            if (!telem.in_race) telem.codes = ctx->menu.codes;
             telem.wide_aspect = video.is_wide();
             telem.linear_filter = video.is_linear();
             telem.pica_enabled = pica_enabled && pica_ready;
@@ -710,8 +718,8 @@ int main(int, char**) {
                 telem.music_muted = cd_audio.user_muted();
                 telem.profile_saves = profile.save_count();
             }
-            if (bottom_ui.active_tab() == rd::ctr::BottomUiTab::telemetry &&
-                in_race && !ctx->world.racers.empty()) {
+            if (telem.in_race && !ctx->world.racers.empty() &&
+                (!in_race || bottom_ui.active_tab() == rd::ctr::BottomUiTab::telemetry)) {
                 const auto& r0 = ctx->world.racers[0];
                 telem.speed_phys =
                     !ctx->world.physics.empty() ? ctx->world.physics[0].speed : r0.speed_metric;
@@ -855,6 +863,7 @@ int main(int, char**) {
                 // Release menu GPU resources before baking track pages/VBOs so VRAM never collides.
                 pica_menu.release_resources();
                 // Bake static track/car VBOs and upload textures to VRAM BEFORE C3D_FrameBegin.
+                if (first_race_frame) rd::ctr::apply_vehicle_cheats(*ctx);
                 const bool track_ready = pica_race.ensure_track_ready(*ctx, video.is_linear());
                 const bool hud_on_bottom =
                     bottom_ui.swap_ui_active() && !paused_now && ctx->world.results.page == 0 &&
@@ -957,6 +966,9 @@ int main(int, char**) {
             ctx->services.skip_software_race_render = false;
             video.set_suppress_present(false);
             if (!in_race) {
+                // A menu draw can run inside tick(). Parse a newly selected pane
+                // before that draw uses the shared text buffer.
+                if (ui_actions.ui_dirty) run_bottom_ui_update(real_clock.real_ms());
                 was_race_overlay = false;
                 last_overlay_hash = 0;
                 interp.reset();

@@ -25,9 +25,7 @@ class CtrAutoTest {
     bool fixed_steps() const noexcept { return active_ && !realtime_; }
     bool debug_tab() const noexcept { return active_ && debug_tab_; }
     bool results_test() const noexcept { return active_ && results_test_; }
-    bool tap_debug_tab() const noexcept {
-        return debug_tab() && stage_ == Stage::race_drive && stage_ticks_ == 0;
-    }
+    bool scripted_touch(rd::u16& x, rd::u16& y) const noexcept;
     bool finished() const noexcept { return finished_; }
     const std::string& out_dir() const noexcept { return out_dir_; }
     std::string profile_dir() const { return out_dir_ + "/profile"; }
@@ -49,6 +47,7 @@ class CtrAutoTest {
         wait_lang,
         intro,
         main_menu,
+        menu_touch,
         select_single_race,
         select_car,
         select_track,

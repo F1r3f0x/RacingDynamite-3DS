@@ -6,6 +6,7 @@
 
 #include <rd/core/types.hpp>
 
+#include <array>
 #include <memory>
 
 namespace rd::ctr {
@@ -15,6 +16,7 @@ enum class BottomUiTab : rd::u8 {
     telemetry = 1,
     debug = 2,
     credits = 3,
+    cheats,
 };
 
 struct BottomUiTelemetry {
@@ -24,6 +26,7 @@ struct BottomUiTelemetry {
     bool splitscreen = false;
     const char* state_label = "Menu";
     rd::i32 menu_page = 0;
+    std::array<rd::u32, 7> codes{};
 
     double fps = 0.0;
     double tick_ms = 0.0;
@@ -79,6 +82,7 @@ struct BottomUiTelemetry {
 };
 
 struct BottomUiActions {
+    int toggle_cheat = -1;
     bool toggle_aspect = false;
     bool toggle_filter = false;
     bool reset_controls = false;

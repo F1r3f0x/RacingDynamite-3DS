@@ -132,9 +132,25 @@ Fresh profiles use **Joystick Mode 1**. Release A or B before answering a confir
 | **`START`** | Pause / Resume | Skip intro / Cancel / Back (`Esc`) |
 | **`SELECT`** | Cycle camera / toggle debug overlay | Cycle results camera (`Tab`) / debug overlay |
 | **`SELECT + L / R`** | Toggle Hor+ Full / 4:3 aspect and Linear / Nearest filter | Same |
-| **Touch Screen** | 4-icon sidebar: **Swap UI** (moves race HUD to bottom screen while keeping the rally turn sign on top), **Telemetry** (live speed, RPM, gear, lap/best/total times & turbo; forces HUD to top screen), **Debug** (live stats, git commit/build date, Aspect/Filter toggles & Controls Remapper saved to `profile/controls.cfg`), and **Credits** | Same + native 3DS keyboard (`swkbd`) when editing driver names |
+| **Touch Screen** | **HUD** moves the gauges to the bottom screen. **CAR** shows live telemetry. **DBG** opens settings and **INFO** shows credits. | The main menu opens on **INFO**. **CHEATS** replaces **HUD** and **CAR** is greyed out until racing. Driver names use the 3DS keyboard. |
 | **3D Depth Slider** | Live hardware Stereoscopic 3D (`GFX_LEFT` + `GFX_RIGHT`) | Stereoscopic 3D backdrop & spinning 3D cars |
 | **`L + R + START + SELECT`** | Exit to Homebrew Launcher | Exit to Homebrew Launcher |
+
+### Bottom screen
+
+Tap **CHEATS** in the main menu, then tap anywhere on a row to check or uncheck it. You can combine codes. Checkmarks last until you close the game. Turning off an unlock restores the cars or tracks available through your progress.
+
+| Code | Effect |
+| --- | --- |
+| `BANARNE` | Tall cars |
+| `SURMULE` | All tracks and difficulty levels |
+| `SLASKTRATT` | All 11 cars |
+| `FILMJOLK` | Camera zoom oscillates and flips the view |
+| `SKUNK` | Wheels only |
+| `SVINPOLE` | Low camera |
+| `STRINGS` | Flattened opponents |
+
+Races start with **CAR** telemetry unless you left **DBG** open or chose **HUD** in a previous race. Turn signs stay on top in both layouts. **DBG** includes live performance stats, aspect and filter settings, and a controls remapper that saves to `profile/controls.cfg`.
 
 ## Documentation
 

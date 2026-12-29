@@ -4,6 +4,12 @@ Current status and phased delivery plan for the Nintendo 3DS port. For system de
 
 ## Current State
 
+### Touch screen cheats
+
+The game opens on INFO. In menus the first button opens the seven original [cheat codes](../README.md#bottom-screen), and CAR is disabled. In races the first button returns to HUD and CAR shows live telemetry. The test harness taps every checkbox and uses SURMULE to reach the two locked tracks on fresh profiles.
+
+Azahar passed the menu checks on both models, including track 5 through Results on Old 3DS and track 6 through Pause in real time on New 3DS. Physical console testing is pending.
+
 ### Race rendering performance
 
 Debug now samples once per second, repaints changed text and reuses the resulting image for the second display transfer. Over the first 36 two-second windows with Debug open in two Old 3DS Snake Island races, submission intervals over 25 ms fell from 78 to 5 and extra VBlank waits fell from 79 to 3. The races followed different driving paths. The follow-up run averaged 59.7 presentations per second across full racing windows, with 11 of its 24 long intervals close to the finish.
@@ -53,7 +59,7 @@ Longer runs let the 700-slot skid ring fill up. The renderer now shares vertices
 - **Phase 2**: Complete & pushed (`ea029bf`) — verified in Azahar (New 3DS and Old 3DS) with dual-channel `ndsp` audio (`CtrAudio` Channel `0` SFX + `CtrCdAudio` Channel `1` Core 1 Tremor/WAV music streamer via `APT_SetAppCpuTimeLimit(30)`), `CtrProfile` (`IGN_WIN.BTZ` + `GHOSTS/*.GST`), and `texture_cache` VFS. Offloading music to Core 1 + Channel `1` cut Old 3DS Core 0 audio time by **10.7×** (`7.66 ms` → **`0.71 ms`**).
 - **Phase 3 (Complete & Verified in Azahar Old 3DS; ready for real hardware playtest)**:
   - **3A (GPU Upload Optimization & Split Profiling)**: Optimized `CtrVideoC3d` (palette caching, 32-bit packed 4-pixel RGB565 conversion, full power-of-2 height `C3D_SyncDisplayTransfer` matching Phase 1's hardware-verified path) and split `GPU` (`Conv` vs `Sync`) and `Rnd` (`Lisa` vs `HUD`).
-  - **3B (`citro2d` Touch Companion UI, Native Bottom HUD & Branding)**: Replaced the monochrome bottom console with `CtrBottomUi` featuring a 4-icon left sidebar (**Swap UI** moving Ignition's native PICA200 race HUD to the bottom screen while keeping the rally turn sign on top, **Telemetry** showing live speed/RPM/gear/lap times and forcing HUD to top, **Debug** with git commit/compile date, expanded stats, Aspect/Filter toggles, and interactive Controls Remapper, and **Credits** with embedded port icon, GitHub/author links, and thanks to UDS & Virgin Interactive), plus `.smdh` Homebrew Launcher icon (`assets/icon48.png`), embedded `.t3x` art (`assets/icon64.png`, `assets/logo_banner.png`), and native `swkbd` for driver name entry.
+  - **3B (`citro2d` Touch Companion UI, Native Bottom HUD & Branding)**: Replaced the monochrome bottom console with `CtrBottomUi` featuring a 4-icon left sidebar (**Cheats** in menus, **Swap UI** in races moving Ignition's native PICA200 race HUD to the bottom screen while keeping the rally turn sign on top, **Telemetry** showing live speed/RPM/gear/lap times and forcing HUD to top, **Debug** with git commit/compile date, expanded stats, Aspect/Filter toggles, and interactive Controls Remapper, and **Credits** with embedded port icon, GitHub/author links, and thanks to UDS & Virgin Interactive), plus `.smdh` Homebrew Launcher icon (`assets/icon48.png`), embedded `.t3x` art (`assets/icon64.png`, `assets/logo_banner.png`), and native `swkbd` for driver name entry.
   - **3C (PICA200 rendering, interpolation and diagnostics)** — Menu and race renderers use double-buffered dynamic geometry and shared stereo depth. Static track meshes are grouped into world cells. Frame preparation overlaps the previous GPU submission. Channel 0 carries the software-mixed SFX stream at 22.05 kHz on Old 3DS and 44.1 kHz on New 3DS. Channel 1 uses a 12-buffer music ring. The measurements below document successive implementations, including the earlier per-voice DSP experiment.
 
 ## Phase history

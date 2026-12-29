@@ -1,6 +1,6 @@
 # Runtime and profile saves
 
-Covers `src/app/main.cpp`, `src/app/race_pacing.hpp`, `src/app/results_board.hpp` and `src/backend/ctr_profile.*`.
+Covers `src/app/main.cpp`, `src/app/cheats.hpp`, `src/app/race_pacing.hpp`, `src/app/results_board.hpp` and `src/backend/ctr_profile.*`.
 
 ## Startup
 
@@ -21,6 +21,13 @@ Covers `src/app/main.cpp`, `src/app/race_pacing.hpp`, `src/app/results_board.hpp
 - Update telemetry before deciding whether to redraw. Allow immediate updates on unburdened frames, pause, touch, resume and dirty UI. Otherwise check telemetry every 250 ms and other panels every 1,000 ms. Check `needs_debug_stats()` before taking the music lock or collecting detailed readings. A skipped check leaves the last complete snapshot and its timestamp intact so continued simulation cannot postpone the one-second refresh. Throttle Debug memory queries to 1 Hz. The independent network log still samples music and memory. Present changed text even on simulation frames. The standing rank from the engine is one-based.
 - After submitting a race frame, refill the SFX queue toward four 23.22 ms blocks, mixing up to three blocks according to actual occupancy. At two VBlanks per frame one block cannot cover the interval. Other paths call `audio.fill_audio(engine)` with a three-block target. On a non-presenting tick, redraw a changed UI or yield briefly during a race.
 - For native name entry, freeze the clock around `swkbd`. Copy sanitized text into the menu draft. Inject a distinct Enter press to commit or Esc to cancel. Check the selected player's stored name after the menu leaves editing mode and log success only after saving the profile.
+
+## Menu cheats
+
+- The bottom screen reports one row per touch-down. Toggle the matching `MenuState::codes` flag before the engine tick. Ignore changes during pending menu transitions, loading and races. The flags last until exit and stay outside the profile.
+- The core polls active codes on menu keys and copies tall cars, wave zoom and the low camera into each new race. Enabling SURMULE on Track Select injects F1, unbound on that page, so the core refreshes the track limit without moving the cursor.
+- Turning off an unlock leaves the core's widget limits in place. Restore earned track and difficulty limits with `sync_unlocks` and rebuild the car list with `rd_menu_cars`. Preserve both selected models when available. Before language confirmation, derive the original slot mapping from saved progress. An unlock must leave the player's earned tier and bonus unchanged.
+- The core recognizes SKUNK and STRINGS but leaves their race visuals to the port. Lisa borrows independent packed meshes for each car. Hide body and attachment faces for SKUNK. For STRINGS, scale opponent body and wheel heights from the immutable model, skipping local players and genuine crush poses. Leave steering, physics and collisions alone. Apply these changes before PICA bakes the vehicles and before software draws live meshes after steering updates.
 
 ## Results board
 
