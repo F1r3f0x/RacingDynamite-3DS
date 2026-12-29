@@ -150,7 +150,7 @@ Tap **CHEATS** in the main menu, then tap anywhere on a row to check or uncheck 
 | `SVINPOLE` | Low camera |
 | `STRINGS` | Flattened opponents |
 
-Races start with **CAR** telemetry unless you left **DBG** open or chose **HUD** in a previous race. **BEST** shows your fastest completed lap in the current race, including laps driven with another tab open. Turn signs stay on top in both layouts. **DBG** includes live performance stats, aspect and filter settings, and a controls remapper that saves to `profile/controls.cfg`.
+Races start with **CAR** telemetry unless you left **DBG** open or chose **HUD** in a previous race. Turn signs stay on top in both layouts. **DBG** includes live performance stats, aspect and filter settings, and a controls remapper that saves to `profile/controls.cfg`.
 
 ## Documentation
 
