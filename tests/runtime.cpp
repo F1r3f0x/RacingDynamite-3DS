@@ -1,4 +1,5 @@
 #include "app/cheats.hpp"
+#include "app/race_best_lap.hpp"
 #include "app/race_pacing.hpp"
 #include "app/results_board.hpp"
 #include "backend/ctr_backend.hpp"
@@ -351,6 +352,49 @@ void test_results_board() {
     step(Pass::bypass);
 }
 
+void test_race_best_lap() {
+    auto ctx = std::make_unique<rd::EngineContext>();
+    ctx->game.in_race = 1;
+    auto& w = ctx->world;
+    w.track.sequence.resize(4);
+    w.racers.resize(2);
+    w.wheel_surfaces.resize(2);
+    w.timing.track_best = 20.0;
+    w.racers[1].lap_best = 25.0;
+    auto& player = w.racers[0];
+    rd::ctr::RaceBestLap best;
+    auto cross = [&](double seconds) {
+        player.lap_gate = 3;
+        player.last_wheel_section = 3;
+        player.lap_elapsed = seconds;
+        for (auto& wheel : w.wheel_surfaces[0]) wheel.hit.section = 0;
+        w.update_lap(0, player.lap_start + seconds);
+        best.update(*ctx);
+    };
+
+    best.update(*ctx);
+    assert(best.seconds == 0.0);
+    cross(42.5);
+    assert(best.seconds == 42.5);
+    player.lap_elapsed = 10.0;
+    best.update(*ctx);
+    assert(best.seconds == 42.5);
+    cross(45.0);
+    assert(best.seconds == 42.5);
+    cross(41.0);
+    assert(best.seconds == 41.0);
+
+    player = {};
+    best.update(*ctx);
+    assert(best.seconds == 0.0);
+    w.settings.game_mode = 3; // Pursuit can outlast the three stored splits.
+    for (double time : {49.0, 48.0, 47.0, 46.0, 48.0}) cross(time);
+    assert(best.seconds == 46.0);
+    ctx->game.in_race = 0;
+    best.update(*ctx);
+    assert(best.seconds == 0.0);
+}
+
 void test_gpu_waits() {
     using namespace rd::ctr;
     // A busy queue wins even if the CPU was late too. Keep the threshold strict.
@@ -398,6 +442,7 @@ int main() {
     test_menu_cheats();
     test_vehicle_cheats();
     test_results_board();
+    test_race_best_lap();
     test_gpu_waits();
     for (unsigned periods : {0u, 1u, 2u, 3u}) test_pacing(periods);
     rd::ctr::BottomUiTelemetry t{};

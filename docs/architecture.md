@@ -57,6 +57,7 @@ RacingDynamite-3DS/
     └── app/                        # 3DS entry point (mirrors upstream/port/apps/racing_dynamite)
         ├── autotest.hpp/.cpp       # Automated Azahar/3DS smoke & regression harness
         ├── cheats.hpp              # Menu unlocks and vehicle display effects
+        ├── race_best_lap.hpp       # Player one's fastest completed lap in the current race
         ├── race_pacing.hpp         # VBlank deltas and refill / redraw limits
         ├── results_board.hpp       # Reuse indexed standings and replay row reveals
         └── main.cpp                # Startup checks, heap EngineContext, main loop, aptMainLoop()

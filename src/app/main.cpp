@@ -1,5 +1,6 @@
 #include "app/autotest.hpp"
 #include "app/cheats.hpp"
+#include "app/race_best_lap.hpp"
 #include "app/race_pacing.hpp"
 #include "app/results_board.hpp"
 #include "backend/ctr_audio.hpp"
@@ -429,6 +430,7 @@ int main(int, char**) {
     };
 
     rd::u64 prev_loop_ns = real_clock.monotonic_ns();
+    rd::ctr::RaceBestLap best_lap;
     rd::ctr::RacePacing pacing;
     rd::u64 prev_present_ns = 0;
     double ft_min_ms = 1e9;
@@ -728,7 +730,7 @@ int main(int, char**) {
                 telem.lap = r0.completed_laps;
                 telem.rank = r0.current_standing_rank;
                 telem.lap_elapsed = r0.lap_elapsed;
-                telem.lap_best = r0.lap_best;
+                telem.lap_best = best_lap.seconds;
                 telem.race_elapsed = r0.race_time_snapshot;
                 telem.turbo_charge = r0.turbo_charge;
             }
@@ -798,6 +800,7 @@ int main(int, char**) {
                 const auto pass = board.finish_tick(*ctx, ok);
                 const rd::u64 st1 = real_clock.monotonic_ns();
                 if (!ok) break;
+                best_lap.update(*ctx);
                 using Pass = rd::ctr::ResultsBoardCache::Pass;
                 // A second step can reuse a board that the first step changed.
                 check_overlay |= pass != Pass::reuse;
@@ -988,6 +991,7 @@ int main(int, char**) {
             const rd::u64 t0 = real_clock.monotonic_ns();
             ok = engine.tick();
             const rd::u64 t1 = real_clock.monotonic_ns();
+            best_lap.update(*ctx);
             presented = (video.present_count() > prev_presents);
             tick_ms = static_cast<double>(t1 - t0) / 1'000'000.0;
             // The last loading tick can enter the race and release the backdrop.

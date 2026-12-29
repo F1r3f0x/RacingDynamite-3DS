@@ -45,6 +45,7 @@ Longer runs let the 700-slot skid ring fill up. The renderer now shares vertices
 
 - Saves, ghost files, controls and texture-cache entries now use checked replacement with backup recovery. The asset importer rejects overlapping paths and validates a staged installation before switching trees.
 - The input adapter samples once per outer frame. New confirmation prompts require a fresh press. Keyboard confirmation commits a distinct Enter event. Bottom-screen position uses the same rank as the top HUD.
+- CAR tracks the player's fastest completed lap across tab changes. Host tests cover slower laps, restarts and Pursuit races longer than three laps.
 - Both models preserve a full two-VBlank interval with bounded 28 ms physics catch-up. PICA races top up the SFX queue every frame and submit changed telemetry even during catch-up. CD playback advances at the file's native rate. Shutdown detaches the music worker before closing ndsp.
 - Menu and race preparation failures trigger software fallback. A shared three-second deadline protects GPU waits. Partial texture rows are padded, and cached menu textures follow live filter changes.
 - `./dev test-host` runs 18 asset-independent upstream suites and six 3DS port suites. CI builds the port tests alongside its selected engine suites. The 3DS application now keeps the requested `-O3` after inherited options.
