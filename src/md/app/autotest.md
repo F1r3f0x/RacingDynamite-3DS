@@ -11,8 +11,9 @@ Covers `src/app/autotest.*`, `tools/test_3ds.py`, `tools/prepare_assets.py` and 
 - The CAR test in `runtime.cpp` triggers finish-line crossings through `RaceWorldState::update_lap`. Check the first lap, a slower lap, a new best, a restart and a Pursuit best beyond the three stored splits.
 - The Results test in `runtime.cpp` compares cached reveals with `rd_results_blit` and covers finishers, live clocks, camera changes, split views, ghost timing, Pursuit, championship totals, hidden boards and page restoration on failure.
 - `storage.cpp` injects close, promotion and rollback failures with GNU linker wrappers. It exercises real profiles, control bindings and the texture cache. `storage_tools.py` uses temporary installations and a mocked emulator.
-- `audio_stream.cpp` verifies WAV bounds and native sample positions across blocks. `renderer_texture.cpp` tests full and partial texture rows and pitched source data. Compare sparse HUD writes against a full swizzle across palette changes, moving rows and clears.
-- `renderer_skid.cpp` checks the shared tire-strip index order, conservative visibility at both stereo edges and in a mirrored view, ring wraparound, the final partial group and split-screen. Check that an index change waits for the synchronized commit.
+- `audio_stream.cpp` verifies WAV bounds, native sample positions across blocks, and `next_audio_slot_after_discard()` across playing, wrapped, queued-only, idle, and empty rings. `renderer_texture.cpp` tests full and partial texture rows and pitched source data. Compare sparse HUD writes against a full swizzle across palette changes, moving rows and clears.
+- `renderer_skid.cpp` checks the shared tire-strip index order, conservative visibility at both stereo edges and in a mirrored view, ring wraparound, the final partial group and split-screen. Check that `commit()` returns `true` only when indices change and waits for the synchronized commit.
+- `runtime.cpp` also verifies `apply_front_wheel_steer()` against upstream `replay.cpp`'s direct pivot-rotation formula across non-trivial view matrices, negated-Y matrices, and `STRINGS`-flattened heights.
 
 ## Asset preparation
 

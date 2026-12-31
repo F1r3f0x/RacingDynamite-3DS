@@ -5,6 +5,7 @@
 #include <rd/core/types.hpp>
 
 #include <array>
+#include <cmath>
 #include <memory>
 
 namespace rd::enhanced {
@@ -12,6 +13,31 @@ class InterpolationState;
 }
 
 namespace rd::ctr {
+
+// Compose an incremental front-wheel steering angle (cur_deg - baked_deg) around
+// local hub pivot (pivot_x, pivot_z) into a car wheel's view matrix m (row-major 3x3)
+// and view-space origin (bx, by, bz), matching upstream replay.cpp's wheel rotation.
+inline void apply_front_wheel_steer(float (&m)[9], float& bx, float& by, float& bz,
+                                    float pivot_x, float pivot_z, float delta_deg) noexcept {
+    constexpr double kDegToRad = 0.017453292519943334;
+    const double rad = static_cast<double>(delta_deg) * kDegToRad;
+    const float c = static_cast<float>(std::cos(rad));
+    const float s = static_cast<float>(std::sin(rad));
+    const float tx = pivot_x - (pivot_x * c - pivot_z * s);
+    const float tz = pivot_z - (pivot_x * s + pivot_z * c);
+    bx += m[0] * tx + m[2] * tz;
+    by += m[3] * tx + m[5] * tz;
+    bz += m[6] * tx + m[8] * tz;
+    const float m0 = m[0], m2 = m[2];
+    const float m3 = m[3], m5 = m[5];
+    const float m6 = m[6], m8 = m[8];
+    m[0] = m0 * c + m2 * s;
+    m[2] = -m0 * s + m2 * c;
+    m[3] = m3 * c + m5 * s;
+    m[5] = -m3 * s + m5 * c;
+    m[6] = m6 * c + m8 * s;
+    m[8] = -m6 * s + m8 * c;
+}
 
 struct PicaRaceStats {
     rd::u32 triangles = 0;

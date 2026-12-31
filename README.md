@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/logo.png" alt="Racing Dynamite 3DS" width="260" />
+  <img src="docs/logo.png" alt="Racing Dynamite 3DS" height="200" />
 </p>
 
 <p align="center">
@@ -14,6 +14,8 @@
 Nintendo 3DS port of *Ignition* (1997) with PICA200 hardware 3D rendering, Hor+ `400×240` widescreen, hardware Stereoscopic 3D (menus, races, pause, and results), and dual-channel `ndsp` audio, built on top of the unmodified OS-free C++20 `rd_core` engine from [F1r3f0x/RacingDynamite](https://github.com/F1r3f0x/RacingDynamite) via the `upstream/` Git submodule. Targets both **Old 3DS / 2DS** and **New 3DS / New 2DS XL** (automatic 804 MHz + L2 speedup on New 3DS).
 
 Original retail game assets are required and are not included in this repository. Prebuilt `.3dsx` binaries and SD-card release archives are published automatically via GitHub Actions on tagged [Releases](https://github.com/F1r3f0x/RacingDynamite-3DS/releases).
+
+It targets the original 3DS and it's currently running at locked 60 in singleplayer with 3D enabled.
 
 See [docs/roadmap.md](docs/roadmap.md) for current phase status and exit criteria, and [docs/architecture.md](docs/architecture.md) for the full design, HAL mapping, and dual-screen plan.
 
@@ -107,17 +109,7 @@ sdmc:/3ds/RacingDynamite/
 
 Settings, ghosts and control bindings use a temporary file and a recoverable backup. Leave any `.bak` files in place so the game can recover a missing save on the next launch. Check the SD card and free space if a save warning appears.
 
-To measure rendering work later in a race, run `./dev test-3ds --track 4 --race-ticks 2000`. The renderer skips off-screen groups of skid marks and shares vertex calculations between stereo and depth bias. Compare CPU preparation time and triangle counts in `report.json` with the same track, model and 3D slider setting. See the [performance measurements](docs/roadmap.md#race-rendering-performance) for results and hardware limits.
-
-Automated runs use a separate test profile. The runner leaves an existing `autotest.cfg` untouched and stops if it finds one.
-
-For a console performance check, launch with `./dev send <3DS_IP> --log` and leave **DBG** open through a full race. The panel refreshes once per second while driving. Every two seconds the [GPU wait counters](docs/architecture.md#reading-gpu-waits) in `build/3ds-device.log` show which frames needed another display refresh and what the console was drawing. The next listener replaces this file, so save each run before comparing it with **HUD** under the same conditions.
-
-The Results screen caches the standings while the 3D race continues behind them. To test the transition, start a fresh race and finish without pausing. The next `[ENTRY] Results` line reports the first frame and whether it had to allocate the overlay or fit its colors. Leave Results open for about ten seconds after the last row appears so the log includes both animation and settled `BOARD` samples.
-
 ## Controls
-
-Fresh profiles use **Joystick Mode 1**. Release A or B before answering a confirmation prompt. Holding the button that opened Restart or Quit can no longer confirm it.
 
 | 3DS Input | Racing (Default — Remappable) | Menus / Pause / Results |
 | :--- | :--- | :--- |
@@ -138,19 +130,14 @@ Fresh profiles use **Joystick Mode 1**. Release A or B before answering a confir
 
 ### Bottom screen
 
-Tap **CHEATS** in the main menu, then tap anywhere on a row to check or uncheck it. You can combine codes. Checkmarks last until you close the game. Turning off an unlock restores the cars or tracks available through your progress.
+The touch screen has a four-tab sidebar on the left and a content pane on the right.
 
-| Code | Effect |
-| --- | --- |
-| `BANARNE` | Tall cars |
-| `SURMULE` | All tracks and difficulty levels |
-| `SLASKTRATT` | All 11 cars |
-| `FILMJOLK` | Camera zoom oscillates and flips the view |
-| `SKUNK` | Wheels only |
-| `SVINPOLE` | Low camera |
-| `STRINGS` | Flattened opponents |
+- **CHEATS / HUD** (top tab): In menus, **CHEATS** lists Ignition's cheat codes—tap any row to check or uncheck it. Codes can be combined, last until you close the game, and turning off an unlock restores the cars or tracks available through your progress. During races, this tab becomes **HUD**, moving the race gauges (timers, position, speedometer, gear, turbo, and pursuit bar) to the bottom screen while keeping turn signs, start lights, and race banners on top. While paused, the HUD stays on the top screen.
+- **CAR**: Displays live telemetry (position, lap, speed, gear, RPM bar, current/best/total lap times, and turbo charge) while leaving the classic HUD on the top screen. **BEST** tracks your fastest completed lap in the current race, including laps driven with another tab open. This tab is greyed out outside races.
+- **DBG**: Shows live performance, renderer, audio, and memory stats, with footer buttons to toggle **Aspect** (`Hor+` / `4:3`), **Filter** (`Linear` / `Near`), and **Controls** (a touch remapper with **RESET** that saves to `profile/controls.cfg`).
+- **INFO**: Shows port credits and build information.
 
-Races start with **CAR** telemetry unless you left **DBG** open or chose **HUD** in a previous race. Turn signs stay on top in both layouts. **DBG** includes live performance stats, aspect and filter settings, and a controls remapper that saves to `profile/controls.cfg`.
+The game opens on **INFO**. Starting a race switches to **CAR** (or **HUD** if you used it in a previous race), and returning to the menus goes back to **INFO**, while **DBG** stays open across transitions. Entering a driver name opens the 3DS on-screen keyboard.
 
 ## Documentation
 

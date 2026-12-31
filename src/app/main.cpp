@@ -31,12 +31,12 @@
 #include <string>
 #include <sys/stat.h>
 
-// Reserve 512 KiB main thread stack (default 3DS stack is ~32 KiB) and 16 MiB linear FCRAM
-// (~2x peak GPU/audio usage) so Old 3DS gets ~44 MiB application heap instead of libctru's
-// default 24 MiB cap.
+// Reserve 512 KiB main thread stack (default 3DS stack is ~32 KiB) and 12 MiB linear FCRAM
+// (~3.2 MiB headroom above ~8.8 MiB peak GPU/audio usage) so Old 3DS gets ~48 MiB application
+// heap instead of libctru's default 24 MiB cap.
 extern "C" {
 ::u32 __stacksize__ = 512 * 1024;
-::u32 __ctru_linear_heap_size = 16 * 1024 * 1024;
+::u32 __ctru_linear_heap_size = 12 * 1024 * 1024;
 }
 
 namespace {
@@ -419,8 +419,7 @@ int main(int, char**) {
     engine.on_entry = [&](std::string_view name, rd::u32) {
         if (name == "Race_RenderViewportFrame") {
             render_start_ns = real_clock.monotonic_ns();
-            // Software reads live meshes, including the front wheels rewritten by steering.
-            if (!ctx->services.skip_software_race_render) rd::ctr::apply_vehicle_cheats(*ctx);
+            rd::ctr::apply_vehicle_cheats(*ctx);
         }
     };
     engine.on_viewport = [&](std::size_t view) {
@@ -1135,7 +1134,6 @@ int main(int, char**) {
             last_fps_ms = real_clock.real_ms();
             last_presents = video.present_count();
             bottom_ui.mark_dirty();
-            force_ui_present = true;
         }
         if (pending_name_page && !ctx->menu.editing_name) {
             const auto& settings = ctx->menu.saved_settings();

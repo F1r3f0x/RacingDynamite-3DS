@@ -161,15 +161,22 @@ inline uint32_t pack_rgba8_blend(const rd::enhanced::LutBlendEntry& e) noexcept 
            (uint32_t(pack_c8(e.add_b)) << 8) | uint32_t(pack_c8(e.mul));
 }
 
+struct DirtyTileRows {
+    std::size_t first = 25u;
+    std::size_t last = 0u;
+    bool any() const noexcept { return first <= last; }
+};
+
 // Fast dirty-tile 8x8 Morton swizzle for 320x200 indexed layers into 512x256 textures.
 // Padding tiles (tx >= 40 or ty >= 25) remain permanently cleared from ensure_ready().
 template <typename PixelT>
-void morton_swizzle_320x200_dirty(const rd::u8* src, rd::u8* prev_buf, bool& prev_valid,
-                                  const PixelT* lut, PixelT* dst) noexcept {
+DirtyTileRows morton_swizzle_320x200_dirty(const rd::u8* src, rd::u8* prev_buf, bool& prev_valid,
+                                           const PixelT* lut, PixelT* dst) noexcept {
     constexpr std::size_t kSrcPitch = 320u;
     constexpr std::size_t kTilesXAct = 40u;  // 320 / 8
     constexpr std::size_t kTilesYAct = 25u;  // 200 / 8
     constexpr std::size_t kTilesXTex = 64u;  // 512 / 8
+    DirtyTileRows dirty{};
 
     for (std::size_t ty = 0; ty < kTilesYAct; ++ty) {
         PixelT* tile_row = dst + ty * kTilesXTex * 64u;
@@ -189,6 +196,8 @@ void morton_swizzle_320x200_dirty(const rd::u8* src, rd::u8* prev_buf, bool& pre
                 }
                 if (diff == 0u) continue;
             }
+            if (ty < dirty.first) dirty.first = ty;
+            if (ty > dirty.last) dirty.last = ty;
             PixelT* tile = tile_row + tx * 64u;
             for (std::size_t ly = 0; ly < 8u; ++ly) {
                 const std::size_t off = (sy_base + ly) * kSrcPitch + sx_base;
@@ -202,6 +211,7 @@ void morton_swizzle_320x200_dirty(const rd::u8* src, rd::u8* prev_buf, bool& pre
         }
     }
     prev_valid = true;
+    return dirty;
 }
 
 inline void set_identity_mvp(int uLoc_mvp) noexcept {
@@ -1125,14 +1135,18 @@ bool CtrMenuRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
         impl_->cached_bd_valid = true;
     }
 
+    bool copied_bd = false;
+    std::size_t bd_copy_verts = 0;
     if (!impl_->cached_bd_verts.empty() && vert_count < kMaxMenuDynVerts) {
         const std::size_t avail_verts = kMaxMenuDynVerts - vert_count;
         const std::size_t copy_verts = std::min(impl_->cached_bd_verts.size(), avail_verts);
+        bd_copy_verts = copy_verts;
         // Pass 0 always owns the prefix, untouched by the later passes. Each
         // idle VBO needs that prefix copied only once per backdrop change.
         if (!impl_->backdrop_in_vbo[impl_->vbo_idx]) {
             std::memcpy(vbo_dst, impl_->cached_bd_verts.data(), copy_verts * sizeof(PicaVert));
             impl_->backdrop_in_vbo[impl_->vbo_idx] = true;
+            copied_bd = true;
         }
         const rd::u32 base_v = static_cast<rd::u32>(vert_count);
         for (const auto& b : impl_->cached_bd_batches) {
@@ -1184,11 +1198,18 @@ bool CtrMenuRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
             const int dst_idx = impl_->overlay_draw_idx ^ 1;
             if (!impl_->overlay_tex[dst_idx].data ||
                 impl_->prev_overlay_pixels[dst_idx].size() != 320u * 200u) return false;
-            morton_swizzle_320x200_dirty(ctx.primary_surface.pixels.data(),
-                                         impl_->prev_overlay_pixels[dst_idx].data(),
-                                         impl_->prev_overlay_valid[dst_idx],
-                                         impl_->menu_shade_lut_rgba8.data(),
-                                         static_cast<uint32_t*>(impl_->overlay_tex[dst_idx].data));
+            const DirtyTileRows dirty = morton_swizzle_320x200_dirty(
+                ctx.primary_surface.pixels.data(),
+                impl_->prev_overlay_pixels[dst_idx].data(),
+                impl_->prev_overlay_valid[dst_idx],
+                impl_->menu_shade_lut_rgba8.data(),
+                static_cast<uint32_t*>(impl_->overlay_tex[dst_idx].data));
+            if (dirty.any()) {
+                constexpr std::size_t kRowBytes = 64u * 64u * sizeof(uint32_t);
+                auto* base = static_cast<rd::u8*>(impl_->overlay_tex[dst_idx].data);
+                GSPGPU_FlushDataCache(base + dirty.first * kRowBytes,
+                                      static_cast<::u32>((dirty.last - dirty.first + 1u) * kRowBytes));
+            }
             impl_->overlay_draw_idx = dst_idx;
             impl_->overlay_hash_valid = true;
             impl_->last_overlay_hash = oh;
@@ -1427,6 +1448,12 @@ bool CtrMenuRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
         impl_->emit_wipe(vbo_dst, vert_count, static_cast<float>(progress));
     }
 
+    const std::size_t flush_start = copied_bd ? 0u : bd_copy_verts;
+    if (vbo_dst && vert_count > flush_start) {
+        GSPGPU_FlushDataCache(vbo_dst + flush_start,
+                              static_cast<::u32>((vert_count - flush_start) * sizeof(PicaVert)));
+    }
+
     const ::u64 t1 = svcGetSystemTick();
     impl_->stats.triangles = static_cast<rd::u32>(vert_count / 3u);
     impl_->stats.batches = static_cast<rd::u32>(impl_->batches.size());
@@ -1446,11 +1473,18 @@ void CtrMenuRendererPica::commit_gpu_uploads(const rd::EngineContext& ctx, bool 
 
     const ::u64 t0 = svcGetSystemTick();
     if (impl_->prev_panel_pixels.size() == 320u * 200u) {
-        morton_swizzle_320x200_dirty(ctx.menu_graphics.panel_layer.data(),
-                                     impl_->prev_panel_pixels.data(),
-                                     impl_->prev_panel_valid,
-                                     impl_->panel_lut_rgba4.data(),
-                                     static_cast<uint16_t*>(impl_->panel_tex.data));
+        const DirtyTileRows dirty = morton_swizzle_320x200_dirty(
+            ctx.menu_graphics.panel_layer.data(),
+            impl_->prev_panel_pixels.data(),
+            impl_->prev_panel_valid,
+            impl_->panel_lut_rgba4.data(),
+            static_cast<uint16_t*>(impl_->panel_tex.data));
+        if (dirty.any()) {
+            constexpr std::size_t kRowBytes = 64u * 64u * sizeof(uint16_t);
+            auto* base = static_cast<rd::u8*>(impl_->panel_tex.data);
+            GSPGPU_FlushDataCache(base + dirty.first * kRowBytes,
+                                  static_cast<::u32>((dirty.last - dirty.first + 1u) * kRowBytes));
+        }
         impl_->panel_upload_pending = false;
     }
     impl_->stats.cpu_build_ms +=

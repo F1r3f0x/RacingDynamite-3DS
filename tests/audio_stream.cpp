@@ -1,3 +1,4 @@
+#include "backend/ctr_audio.hpp"
 #include "backend/ctr_cd_audio_stream.hpp"
 
 #include <algorithm>
@@ -71,9 +72,37 @@ void test_cursor(rd::i32 rate) {
     cursor.seek(start, start + 2 * 588, start + 3 * 588, rate);
     check(cursor.pos == next, "adjacent sectors share a boundary");
 }
+void test_discard_slot() {
+    using rd::ctr::AudioBufState;
+    using rd::ctr::next_audio_slot_after_discard;
+    constexpr AudioBufState F = AudioBufState::free;
+    constexpr AudioBufState Q = AudioBufState::queued;
+    constexpr AudioBufState P = AudioBufState::playing;
+    constexpr AudioBufState D = AudioBufState::done;
+
+    // 4 queued with oldest playing: next_buf is 4 (one past newest), playing is 0 -> advance to 1.
+    const std::array<AudioBufState, 6> playing0{P, Q, Q, Q, F, F};
+    check(next_audio_slot_after_discard(playing0, 4) == 1, "playing slot at 0");
+
+    // Wrapped ring: playing at 5, queued at 0..2, next_buf at 3 -> advance to 0.
+    const std::array<AudioBufState, 6> wrapped{Q, Q, Q, D, F, P};
+    check(next_audio_slot_after_discard(wrapped, 3) == 0, "wrapped playing slot at 5");
+
+    // No active playing slot, oldest queued at 4 -> advance to 5.
+    const std::array<AudioBufState, 6> queued_only{Q, D, F, F, Q, Q};
+    check(next_audio_slot_after_discard(queued_only, 2) == 5, "oldest queued slot");
+
+    // Idle ring (all free/done) -> advance from start + 1 mod n.
+    const std::array<AudioBufState, 6> idle{D, D, F, F, D, D};
+    check(next_audio_slot_after_discard(idle, 5) == 0, "idle ring wrap");
+
+    // Empty span returns 0 safely.
+    check(next_audio_slot_after_discard({}, 3) == 0, "empty span");
+}
 } // namespace
 
 int main() {
     test_wav();
+    test_discard_slot();
     for (int rate : {22050, 32000, 44100, 48000}) test_cursor(rate);
 }

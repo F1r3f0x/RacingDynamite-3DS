@@ -44,7 +44,7 @@ RacingDynamite-3DS/
     │   ├── ctr_cd_audio_stream.hpp # WAV checks and native PCM cursor
     │   ├── ctr_gpu_queue.hpp       # Shared GPU deadlines and texture transfers
     │   ├── ctr_gpu_wait.hpp        # Bottom passes, tear guard reasons and timing summaries
-    │   ├── ctr_log.hpp/.cpp        # Thread-safe, crash-safe SDMC logger + memory stats + terminate hook
+    │   ├── ctr_log.hpp/.cpp        # Thread-safe, crash-safe SDMC/TCP logger + memory stats + terminate hook
     │   ├── ctr_menu_pica.hpp/.cpp  # PICA200 hardware 5-pass menu renderer (backdrop, panels, 3D cars, wipe)
     │   ├── ctr_profile.hpp/.cpp    # IGN_WIN.BTZ + GHOSTS/*.GST recoverable save/load
     │   ├── ctr_race_pica.hpp/.cpp  # PICA200 hardware 3D race renderer (Z-buffer + LUT blend)
@@ -94,7 +94,7 @@ RacingDynamite-3DS/
 - **Skid marks** use eight vertices per slot. The renderer tests groups of eight marks against both eyes and keeps the entire list for split-screen. It updates the visible index list in slot order only after the previous frame drains. The existing static buffer allocation covers all 700 marks.
 - **Frame pacing** — Use up to three VBlanks of elapsed time on both models. This allows at most two 28 ms physics steps. Refill up to three missing blocks toward four queued SFX blocks on every PICA race frame. Update telemetry within 250 ms and Debug within one second under load. Present pending changes independently of step count.
 - **Debug redraws** — Collect diagnostics once per second during active races. Reuse the bottom RGB565 target to repaint only changed text, then transfer the same target to the second LCD buffer. Touch, state changes, warnings and resume force full repaints. The detailed log works with any tab selected.
-- **GPU ownership** — Keep the private citro3d context layout in `ctr_video_c3d.cpp`. Bound GX completion and VBlank waits to three seconds. A timeout prevents submission and teardown from reusing in-flight GPU memory. Apply live texture filtering only during the synchronized commit. Ordinary frames rely on the single linear-heap flush in `C3D_FrameEnd(0)` before the queue runs. Separate DMA uploads still flush their staging buffers explicitly. Shared texture conversion pads an incomplete row with palette index zero.
+- **GPU ownership** — Keep the private citro3d context layout in `ctr_video_c3d.cpp`. Bound GX completion and VBlank waits to three seconds. A timeout prevents submission and teardown from reusing in-flight GPU memory. Apply live texture filtering only during the synchronized commit. Pure PICA frames flush every dirty linear buffer explicitly and pass `GX_CMDLIST_FLUSH` to `C3D_FrameSplit`/`C3D_FrameEnd` so post-`VBlank0` submission skips citro3d's full linear-heap cache flush; frames drawing with `citro2d` keep `C3D_FrameSplit(0)`/`C3D_FrameEnd(0)`. Shared texture conversion pads an incomplete row with palette index zero.
 
 ---
 
@@ -123,7 +123,7 @@ All 6 racing actions can be remapped live via **Debug → Controls** on the bott
 
 | Constraint | Mitigation |
 | :--- | :--- |
-| **Small default main stack (~32 KB)** | Export `u32 __stacksize__ = 512 * 1024;` and `u32 __ctru_linear_heap_size = 16 * 1024 * 1024;` (giving Old 3DS ~44 MiB application heap instead of the 24 MiB default) and heap-allocate `std::make_unique<rd::EngineContext>()`. |
+| **Small default main stack (~32 KB)** | Export `u32 __stacksize__ = 512 * 1024;` and `u32 __ctru_linear_heap_size = 12 * 1024 * 1024;` (giving Old 3DS ~48 MiB application heap instead of the 24 MiB default) and heap-allocate `std::make_unique<rd::EngineContext>()`. |
 | **Old 3DS (268 MHz / 64 MB) vs New 3DS (804 MHz / 124 MB)** | Call `osSetSpeedupEnable(true)` at startup (no-op on Old 3DS). Default to `320×200` and profile memory usage against the Old 3DS budget. |
 | **No `unsigned __int128` / slow software x87 on ARM32** | 3DS builds default to native ARM11 VFPv2 hardware `double` (`-DRD_SOFT_EXT80=OFF` + `RD_USE_SOFT_EXT80=0`) for playable performance on Old 3DS and New 3DS. `-DRD_SOFT_EXT80=ON` remains supported (via the upstream 64-bit-limb `u128` fallback in `ext80.cpp`, verified via `rd_ext80_tests` with `-DRD_FORCE_PORTABLE_U128=1`) if x87-exact determinism is desired. |
 | **FAT file replacement** | Close and check the temporary file before moving the old file to a sibling backup. Promote the temporary file, rolling back or recovering the backup on the next read if necessary. Show player-facing save errors. |

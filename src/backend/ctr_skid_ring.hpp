@@ -84,8 +84,8 @@ class SkidRing {
     // it drains, in original slot order. Groups that kept their output offset
     // already have the right indices. Prefill a growing group so appending
     // within it changes only the draw count.
-    void commit(std::uint16_t* out, unsigned base) noexcept {
-        if (!dirty_) return;
+    bool commit(std::uint16_t* out, unsigned base) noexcept {
+        if (!dirty_) return false;
         for (unsigned first = 0; first < capacity_; first += kGroup) {
             auto& group = groups_[first / kGroup];
             if (group.current == group.next) continue;
@@ -100,6 +100,7 @@ class SkidRing {
             }
         }
         dirty_ = false;
+        return true;
     }
 
   private:

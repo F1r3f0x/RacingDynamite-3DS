@@ -5,12 +5,14 @@
 #include "backend/ctr_backend.hpp"
 #include "backend/ctr_bottom_ui.hpp"
 #include "backend/ctr_gpu_wait.hpp"
+#include "backend/ctr_race_pica.hpp"
 #include "race/race_display.h"
 
 #include <3ds.h>
 #include <rd/core/engine.hpp>
 #include <rd/enhanced/enhanced_clock.hpp>
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstring>
@@ -427,6 +429,52 @@ void test_gpu_waits() {
     assert(w.previous.debug == BottomPass::redraw && w.peak_ms == 16.7 && w.guard_ticks == 0);
 }
 
+void test_front_wheel_steer() {
+    auto rotate_replay = [](const std::array<double, 3>& v, double px, double pz, double deg) {
+        const double rad = deg * 0.017453292519943334;
+        const double c = std::cos(rad), s = std::sin(rad);
+        const double x = v[0] - px, z = v[2] - pz;
+        return std::array<double, 3>{x * c - z * s + px, v[1], z * c + x * s + pz};
+    };
+    auto transform = [](const float m[9], float bx, float by, float bz, const std::array<double, 3>& v) {
+        return std::array<double, 3>{
+            m[0] * v[0] + m[1] * v[1] + m[2] * v[2] + bx,
+            m[3] * v[0] + m[4] * v[1] + m[5] * v[2] + by,
+            m[6] * v[0] + m[7] * v[1] + m[8] * v[2] + bz,
+        };
+    };
+    auto check_case = [&](const float base_m[9], float base_bx, float base_by, float base_bz,
+                          const std::array<double, 3>& v, float px, float pz,
+                          float baked_deg, float cur_deg) {
+        const auto v_baked = rotate_replay(v, px, pz, baked_deg);
+        const auto v_cur = rotate_replay(v, px, pz, cur_deg);
+        const auto expected = transform(base_m, base_bx, base_by, base_bz, v_cur);
+
+        float m[9]{};
+        std::copy_n(base_m, 9, m);
+        float bx = base_bx, by = base_by, bz = base_bz;
+        rd::ctr::apply_front_wheel_steer(m, bx, by, bz, px, pz, cur_deg - baked_deg);
+        const auto actual = transform(m, bx, by, bz, v_baked);
+        for (int i = 0; i < 3; ++i) {
+            assert(std::abs(actual[i] - expected[i]) < 1e-2);
+        }
+    };
+
+    const float rot_m[9] = {
+        0.80f, -0.20f, 0.56f,
+        0.35f,  0.91f, -0.22f,
+       -0.48f,  0.36f, 0.80f,
+    };
+    const float neg_y_m[9] = {
+        rot_m[0], -rot_m[1], rot_m[2],
+        rot_m[3], -rot_m[4], rot_m[5],
+        rot_m[6], -rot_m[7], rot_m[8],
+    };
+    check_case(rot_m, 120.0f, -45.0f, 950.0f, {34.0, -18.0, 52.0}, 28.0f, 40.0f, 12.5f, -23.0f);
+    // STRINGS-flattened vertex height (y / 5) and negated-Y matrix both match replay.cpp.
+    check_case(neg_y_m, -80.0f, 12.0f, 1400.0f, {34.0, -3.0, 52.0}, 28.0f, 40.0f, 0.0f, 27.5f);
+}
+
 } // namespace
 
 int main() {
@@ -444,6 +492,7 @@ int main() {
     test_results_board();
     test_race_best_lap();
     test_gpu_waits();
+    test_front_wheel_steer();
     for (unsigned periods : {0u, 1u, 2u, 3u}) test_pacing(periods);
     rd::ctr::BottomUiTelemetry t{};
     for (int rank : {0, 1, 2, 8}) {

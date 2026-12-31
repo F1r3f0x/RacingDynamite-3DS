@@ -211,12 +211,30 @@ void CtrAudio::submit_pcm_s16(std::span<const rd::i16> interleaved_stereo) {
 void CtrAudio::discard_queued_audio() {
     if (!available()) return;
 
+    std::array<AudioBufState, kRingBufCount> states{};
+    for (std::size_t i = 0; i < kRingBufCount; ++i) {
+        switch (impl_->wave_bufs[i].status) {
+        case NDSP_WBUF_QUEUED:
+            states[i] = AudioBufState::queued;
+            break;
+        case NDSP_WBUF_PLAYING:
+            states[i] = AudioBufState::playing;
+            break;
+        case NDSP_WBUF_DONE:
+            states[i] = AudioBufState::done;
+            break;
+        default:
+            states[i] = AudioBufState::free;
+            break;
+        }
+    }
+
     ndspChnWaveBufClear(kChannel);
     for (auto& wb : impl_->wave_bufs) {
         wb.status = NDSP_WBUF_FREE;
     }
-    // Start the next refill on a fresh ring slot while DSP finishes draining the old frame.
-    impl_->next_buf = (impl_->next_buf + 1u) % kRingBufCount;
+    // Start the next refill right after the slot that was actively playing (or oldest queued).
+    impl_->next_buf = next_audio_slot_after_discard(states, impl_->next_buf);
 }
 
 } // namespace rd::ctr

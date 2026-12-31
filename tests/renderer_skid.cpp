@@ -58,23 +58,25 @@ void test_ring() {
 
     write(0, 0);
     assert(ring.prepare(mvp, focus, 1, 1, false) == 12);
-    ring.commit(indices.data(), base);
+    assert(ring.commit(indices.data(), base));
+    assert(!ring.commit(indices.data(), base));
     for (unsigned i = 1; i < group; ++i) write(i, 0);
     assert(ring.prepare(mvp, focus, group, group, false) == 12 * group);
+    assert(!ring.commit(indices.data(), base));
     check_slot(group - 1, group - 1); // First commit prefilled the growing group.
 
     for (unsigned i = group; i < capacity; ++i) write(i, i < 2 * group ? 500 : 0);
     assert(ring.prepare(mvp, focus, capacity, 0, false) == 12 * (group + 3));
-    ring.commit(indices.data(), base);
+    assert(ring.commit(indices.data(), base));
     for (unsigned i = 0; i < group + 3; ++i) check_slot(i, i < group ? i : i + group);
 
     mvp[1][3] = -500;
     assert(ring.prepare(mvp, focus, capacity, 0, false) == 12 * group);
     check_slot(0, 0); // Previous GPU list survives until commit.
-    ring.commit(indices.data(), base);
+    assert(ring.commit(indices.data(), base));
     for (unsigned i = 0; i < group; ++i) check_slot(i, i + group);
     assert(ring.prepare(mvp, focus, capacity, 0, true) == 12 * capacity);
-    ring.commit(indices.data(), base);
+    assert(ring.commit(indices.data(), base));
     for (unsigned i = 0; i < capacity; ++i) check_slot(i, i);
     assert(indices[12 * capacity] == 0);
 
@@ -83,17 +85,18 @@ void test_ring() {
     assert(ring.prepare(mvp, focus, capacity, 1, false) == 12 * (group + 3));
     for (unsigned i = 1; i < group; ++i) write(i, 500);
     assert(ring.prepare(mvp, focus, capacity, group, false) == 12 * 3);
-    ring.commit(indices.data(), base);
+    assert(ring.commit(indices.data(), base));
     check_slot(0, 2 * group);
     ring.reset(capacity);
     indices.fill(0);
     write(0, 0);
     assert(ring.prepare(mvp, focus, 1, 1, false) == 12);
-    ring.commit(indices.data(), base);
+    assert(ring.commit(indices.data(), base));
     check_slot(0, 0);
     assert(indices[12 * group] == 0);
     ring.reset(0);
     assert(ring.prepare(mvp, focus, 0, 0, false) == 0);
+    assert(!ring.commit(indices.data(), base));
 }
 
 // A moving camera can change the compacted output offsets even on frames

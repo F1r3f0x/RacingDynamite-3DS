@@ -9,6 +9,32 @@
 
 namespace rd::ctr {
 
+enum class AudioBufState : rd::u8 {
+    free = 0,
+    queued = 1,
+    playing = 2,
+    done = 3,
+};
+
+constexpr std::size_t next_audio_slot_after_discard(std::span<const AudioBufState> states,
+                                                    std::size_t start) noexcept {
+    const std::size_t n = states.size();
+    if (n == 0u) return 0u;
+    const std::size_t base = start % n;
+    std::size_t oldest_queued = n;
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::size_t idx = (base + i) % n;
+        if (states[idx] == AudioBufState::playing) {
+            return (idx + 1u) % n;
+        }
+        if (oldest_queued == n && states[idx] == AudioBufState::queued) {
+            oldest_queued = idx;
+        }
+    }
+    if (oldest_queued < n) return (oldest_queued + 1u) % n;
+    return (base + 1u) % n;
+}
+
 class CtrAudio final : public rd::hal::IAudioOutput {
   public:
     CtrAudio();

@@ -283,6 +283,7 @@ struct ViewportPass {
     rd::u32 dyn_cutout_end = 0;
     rd::u32 dyn_blend_begin = 0;
     rd::u32 dyn_blend_end = 0;
+    float focus_w = 1500.0f;
 };
 
 struct CachedPage {
@@ -1010,6 +1011,8 @@ struct CtrRaceRendererPica::Impl {
     std::vector<uint8_t> obj_is_weather;
     std::vector<uint8_t> obj_is_particle;
     std::vector<rd::i8> obj_vehicle_idx;
+    std::vector<rd::i8> obj_wheel_idx;
+    std::vector<float> baked_wheel_angle;
     struct FlatVertDedup {
         struct Slot {
             PicaStaticVert v{};
@@ -1256,6 +1259,8 @@ struct CtrRaceRendererPica::Impl {
         obj_is_weather.clear();
         obj_is_particle.clear();
         obj_vehicle_idx.clear();
+        obj_wheel_idx.clear();
+        baked_wheel_angle.clear();
         bake_dedup.release();
         bake_local_verts.clear();
         bake_local_verts.shrink_to_fit();
@@ -2120,6 +2125,8 @@ bool CtrRaceRendererPica::ensure_track_ready(const rd::EngineContext& ctx, bool 
     impl_->obj_is_weather.assign(objs.size(), 0);
     impl_->obj_is_particle.assign(objs.size(), 0);
     impl_->obj_vehicle_idx.assign(objs.size(), rd::i8{-1});
+    impl_->obj_wheel_idx.assign(objs.size(), rd::i8{-1});
+    impl_->baked_wheel_angle.assign(w.scene.vehicles.size(), 0.0f);
     impl_->obj_in_world_cell.assign(objs.size(), 0);
     impl_->obj_world_has_dyn.assign(objs.size(), 0);
 
@@ -2134,18 +2141,23 @@ bool CtrRaceRendererPica::ensure_track_ready(const rd::EngineContext& ctx, bool 
     };
     for (std::size_t vi = 0; vi < w.scene.vehicles.size(); ++vi) {
         const auto& v = w.scene.vehicles[vi];
+        if (vi < w.racers.size()) {
+            impl_->baked_wheel_angle[vi] = static_cast<float>(w.racers[vi].wheel_angle);
+        }
         mark_dyn(v.body.object.value);
         if (v.body.object.value < impl_->obj_vehicle_idx.size()) {
             impl_->obj_vehicle_idx[v.body.object.value] = static_cast<rd::i8>(vi);
         }
-        for (const auto& wh : v.wheels) {
+        for (std::size_t wi = 0; wi < v.wheels.size(); ++wi) {
+            const auto& wh = v.wheels[wi];
             mark_dyn(wh.object.value);
             if (wh.object.value < impl_->obj_vehicle_idx.size()) {
                 impl_->obj_vehicle_idx[wh.object.value] = static_cast<rd::i8>(vi);
+                impl_->obj_wheel_idx[wh.object.value] = static_cast<rd::i8>(wi);
             }
         }
         mark_mutable(v.shadow.object.value);
-        mark_dyn(v.projection.object.value);
+        mark_mutable(v.projection.object.value);
         mark_dyn(v.name.object.value);
     }
     for (const auto& d : w.scene.scenery_particles) {
@@ -3042,13 +3054,17 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
         const float vm6 = vm_f[6], vm7 = vm_f[7], vm8 = vm_f[8];
         const float extra_pad = (use_interp ? 384.0f : 256.0f) + (stereo_active ? 128.0f : 0.0f);
 
-        if (vi_idx == 0) {
-            const auto& r0 = w.racers[leader_idx < w.racers.size() ? leader_idx : 0u];
+        if (!w.racers.empty()) {
+            const std::size_t focus_racer =
+                split ? std::min<std::size_t>(static_cast<std::size_t>(vi_idx), w.racers.size() - 1u)
+                      : (leader_idx < w.racers.size() ? leader_idx : 0u);
+            const auto& r0 = w.racers[focus_racer];
             const double fx = r0.pos_x - basis.cam_pos[0];
             const double fy = -r0.pos_y - basis.cam_pos[1];
             const double fz = r0.pos_z - basis.cam_pos[2];
             const float focus_zc = static_cast<float>(vm[6] * fx + vm[7] * fy + vm[8] * fz);
-            impl_->stereo_focus_w = std::clamp(f_depth_bias + focus_zc, 800.0f, 3200.0f);
+            pass.focus_w = std::clamp(f_depth_bias + focus_zc, 800.0f, 3200.0f);
+            if (vi_idx == 0) impl_->stereo_focus_w = pass.focus_w;
         }
 
         auto sort_key = [](const StaticDrawCmd& c) noexcept -> uint64_t {
@@ -3224,6 +3240,10 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
 
                     coalesce_cached(impl_->cached_world_opaque);
                     coalesce_cached(impl_->cached_world_cutout);
+                    if (dst_fibo && fibo_used > 0) {
+                        GSPGPU_FlushDataCache(dst_fibo,
+                                              static_cast<::u32>(fibo_used * sizeof(uint16_t)));
+                    }
 
                     impl_->cached_world_tri_count = tri_sum;
                     impl_->cached_world_mask = vis_mask;
@@ -3241,7 +3261,7 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
             }
             if (impl_->skid_active_count > 0) {
                 const rd::u32 count = impl_->skid_ring.prepare(
-                    impl_->frame_mvps[world_mvp_idx].rows, impl_->stereo_focus_w,
+                    impl_->frame_mvps[world_mvp_idx].rows, pass.focus_w,
                     impl_->skid_active_count, impl_->last_skid_cursor, split);
                 if (count) {
                     impl_->static_draws_blend.push_back(
@@ -3403,7 +3423,35 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
             if (skip_baked_ops && (!baked->slices.empty() || has_stitch_slices)) {
                 const rd::u16 mvp_idx = static_cast<rd::u16>(impl_->frame_mvps.size());
                 const float* m_ptr = has_rot ? om.data() : vm_neg_y;
-                impl_->frame_mvps.push_back(build_object_mvp(pp, m_ptr, bx, by, bz, f_depth_bias));
+                float steer_m[9];
+                float obj_bx = bx, obj_by = by, obj_bz = bz;
+                if (veh_idx >= 0 && static_cast<std::size_t>(veh_idx) < w.racers.size() &&
+                    static_cast<std::size_t>(veh_idx) < w.players.size() &&
+                    static_cast<std::size_t>(veh_idx) < impl_->baked_wheel_angle.size() &&
+                    obj_idx < impl_->obj_wheel_idx.size()) {
+                    const rd::i8 wheel_slot = impl_->obj_wheel_idx[obj_idx];
+                    if (wheel_slot == 0 || wheel_slot == 1) {
+                        const float cur_deg =
+                            static_cast<float>(w.racers[static_cast<std::size_t>(veh_idx)].wheel_angle);
+                        const float delta_deg =
+                            cur_deg - impl_->baked_wheel_angle[static_cast<std::size_t>(veh_idx)];
+                        if (std::abs(delta_deg) > 1e-3f) {
+                            const int model_id = w.players[static_cast<std::size_t>(veh_idx)].car_model_id;
+                            if (model_id >= 0 && static_cast<std::size_t>(model_id) < w.models.size()) {
+                                const auto& wh =
+                                    w.models[static_cast<std::size_t>(model_id)]
+                                        .wheels[static_cast<std::size_t>(wheel_slot)];
+                                std::memcpy(steer_m, m_ptr, sizeof(steer_m));
+                                apply_front_wheel_steer(steer_m, obj_bx, obj_by, obj_bz,
+                                                        static_cast<float>(wh.offset_x),
+                                                        static_cast<float>(wh.offset_z),
+                                                        delta_deg);
+                                m_ptr = steer_m;
+                            }
+                        }
+                    }
+                }
+                impl_->frame_mvps.push_back(build_object_mvp(pp, m_ptr, obj_bx, obj_by, obj_bz, f_depth_bias));
                 for (const auto& sl : baked->slices) {
                     const float zc = (sl.state == DrawState::solid_blend || sl.state == DrawState::tex_blend) ? bz : 0.0f;
                     StaticDrawCmd cmd{sl.state, sl.page_id, sl.zb_bucket, basis.mirrored, 0u,
@@ -4884,6 +4932,10 @@ bool CtrRaceRendererPica::prepare_frame(const rd::EngineContext& ctx, bool wide_
         impl_->has_bottom_hud_pass = !impl_->bottom_hud_batches.empty();
     }
 
+    if (vbo_dst && vert_count > 0) {
+        GSPGPU_FlushDataCache(vbo_dst, static_cast<::u32>(vert_count * sizeof(PicaDynVert)));
+    }
+
     const ::u64 t1 = svcGetSystemTick();
     impl_->stats.triangles = static_tri_count + static_cast<rd::u32>(vert_count / 3u);
     impl_->stats.batches = static_cast<rd::u32>(
@@ -4915,17 +4967,24 @@ void CtrRaceRendererPica::commit_gpu_uploads(bool linear_filter) {
     impl_->update_filter_all(linear_filter);
     if (impl_->rain_upload_pending && impl_->static_vbo && !impl_->pending_rain_verts.empty()) {
         const std::size_t bytes = impl_->pending_rain_verts.size() * sizeof(PicaStaticVert);
-        std::memcpy(impl_->static_vbo + impl_->rain_vbo_base,
-                    impl_->pending_rain_verts.data(), bytes);
+        PicaStaticVert* dst = impl_->static_vbo + impl_->rain_vbo_base;
+        std::memcpy(dst, impl_->pending_rain_verts.data(), bytes);
+        GSPGPU_FlushDataCache(dst, static_cast<::u32>(bytes));
         impl_->rain_upload_pending = false;
     }
     if (impl_->skid_ring_cap) {
         for (const auto& patch : impl_->pending_skids) {
-            std::memcpy(impl_->static_vbo + impl_->skid_vbo_base + patch.slot * SkidRing::kVerts,
-                        patch.verts.data(), sizeof(patch.verts));
+            PicaStaticVert* dst = impl_->static_vbo + impl_->skid_vbo_base + patch.slot * SkidRing::kVerts;
+            std::memcpy(dst, patch.verts.data(), sizeof(patch.verts));
+            GSPGPU_FlushDataCache(dst, static_cast<::u32>(sizeof(patch.verts)));
         }
         impl_->pending_skids.clear();
-        impl_->skid_ring.commit(impl_->static_ibo + impl_->skid_ibo_base, impl_->skid_vbo_base);
+        uint16_t* skid_ibo = impl_->static_ibo + impl_->skid_ibo_base;
+        if (impl_->skid_ring.commit(skid_ibo, impl_->skid_vbo_base)) {
+            const std::size_t ibo_bytes =
+                static_cast<std::size_t>(impl_->skid_ring_cap) * SkidRing::kIndices.size() * sizeof(uint16_t);
+            GSPGPU_FlushDataCache(skid_ibo, static_cast<::u32>(ibo_bytes));
+        }
     }
     // Like the menu renderer, count the synchronized CPU work in build time.
     impl_->stats.cpu_build_ms +=
@@ -4937,7 +4996,7 @@ void CtrRaceRendererPica::draw_prepared(float eye_slider, bool flip_vbo) {
 
     const bool stereo_active = eye_slider != 0.0f;
     const float stereo_x = -eye_slider * kRaceMaxParallaxNdc;
-    const float stereo_y = +eye_slider * kRaceMaxParallaxNdc * impl_->stereo_focus_w;
+    float active_focus_w = impl_->stereo_focus_w;
 
     C3D_BindProgram(&impl_->program);
     C3D_SetAttrInfo(&impl_->dyn_attr_info);
@@ -5021,6 +5080,7 @@ void CtrRaceRendererPica::draw_prepared(float eye_slider, bool flip_vbo) {
     rd::i32 cur_page = -2;
     rd::u8 cur_zb = 0xFF;
     bool cur_stereo = false;
+    float cur_focus_w = -1.0f;
     rd::i32 cur_mvp = -2; // -1 = identity
     int cur_buf = -1;     // 0 = dyn, 1 = static
     GPU_CULLMODE cur_cull = static_cast<GPU_CULLMODE>(-1);
@@ -5055,12 +5115,14 @@ void CtrRaceRendererPica::draw_prepared(float eye_slider, bool flip_vbo) {
         cur_mvp = idx;
     };
     auto bind_offset = [&](rd::u8 zb, bool stereo) {
-        if (cur_zb == zb && cur_stereo == stereo) return;
+        if (cur_zb == zb && cur_stereo == stereo && (!stereo || cur_focus_w == active_focus_w)) return;
+        const float stereo_y = +eye_slider * kRaceMaxParallaxNdc * active_focus_w;
         // Negate the bias so positive buckets move toward the near plane (-w).
         C3D_FVUnifSet(GPU_VERTEX_SHADER, impl_->uLoc_clipOffset,
                       stereo ? stereo_x : 0.0f, stereo ? stereo_y : 0.0f, -kZbBuckets[zb], 0.0f);
         cur_zb = zb;
         cur_stereo = stereo;
+        cur_focus_w = active_focus_w;
     };
 
     auto draw_static_list = [&](const std::vector<StaticDrawCmd>& list, rd::u32 begin, rd::u32 end) {
@@ -5114,6 +5176,7 @@ void CtrRaceRendererPica::draw_prepared(float eye_slider, bool flip_vbo) {
 
     // Phase 0: Static Opaque + Dynamic Opaque, then Early-Z rejected Sky/Ground backdrop.
     for (const auto& pass : impl_->passes) {
+        active_focus_w = pass.focus_w;
         C3D_SetViewport(pass.px, pass.py, pass.pw, pass.ph);
         if (pass.scissor) {
             C3D_SetScissor(GPU_SCISSOR_NORMAL, pass.px, pass.py, pass.px + pass.pw, pass.py + pass.ph);
@@ -5139,6 +5202,7 @@ void CtrRaceRendererPica::draw_prepared(float eye_slider, bool flip_vbo) {
                 pass.dyn_cutout_begin >= pass.dyn_cutout_end) {
                 continue;
             }
+            active_focus_w = pass.focus_w;
             C3D_SetViewport(pass.px, pass.py, pass.pw, pass.ph);
             if (pass.scissor) {
                 C3D_SetScissor(GPU_SCISSOR_NORMAL, pass.px, pass.py, pass.px + pass.pw, pass.py + pass.ph);
@@ -5165,6 +5229,7 @@ void CtrRaceRendererPica::draw_prepared(float eye_slider, bool flip_vbo) {
                 pass.dyn_blend_begin >= pass.dyn_blend_end) {
                 continue;
             }
+            active_focus_w = pass.focus_w;
             C3D_SetViewport(pass.px, pass.py, pass.pw, pass.ph);
             if (pass.scissor) {
                 C3D_SetScissor(GPU_SCISSOR_NORMAL, pass.px, pass.py, pass.px + pass.pw, pass.py + pass.ph);

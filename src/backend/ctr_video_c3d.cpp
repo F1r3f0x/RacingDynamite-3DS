@@ -268,6 +268,7 @@ struct CtrVideoC3d::Impl {
         const std::size_t texels = std::size_t(tw) * std::size_t(th);
         uint32_t* dst32 = static_cast<uint32_t*>(hud_tex.data);
         std::fill_n(dst32, texels, uint32_t{0x000000FFu}); // Transparent (add=0, mul=1.0)
+        GSPGPU_FlushDataCache(dst32, static_cast<::u32>(texels * sizeof(uint32_t)));
         log_printf("VIDEO", "hud_surface %lux%lu (tex %ux%u RGBA8, lin_free=%lu KiB)",
                    static_cast<unsigned long>(w), static_cast<unsigned long>(h),
                    static_cast<unsigned>(tw), static_cast<unsigned>(th),
@@ -491,10 +492,12 @@ HudUpload CtrVideoC3d::update_hud_overlay(const rd::hal::FrameView& frame,
     }
 
     const uint32_t* pal = baked_colors ? baked_colors->data() : impl_->hud_pal8888.data();
-    // C3D_FrameEnd(0) flushes the linear texture before either eye samples it.
     morton_swizzle_hud(frame.pixels, impl_->hud_w, impl_->hud_h, frame.pitch_bytes, pal,
                        static_cast<uint32_t*>(impl_->hud_tex.data), impl_->hud_tex_w,
                        impl_->hud_tex_h, impl_->hud_tile_nonempty);
+    GSPGPU_FlushDataCache(impl_->hud_tex.data,
+                          static_cast<::u32>(std::size_t(impl_->hud_tex_w) *
+                                             std::size_t(impl_->hud_tex_h) * sizeof(uint32_t)));
 
     const ::u64 t1 = svcGetSystemTick();
     impl_->pending_hud_conv_ms =
@@ -566,6 +569,14 @@ bool CtrVideoC3d::present_pica_race(
     }
     if (commit_sync_fn) commit_sync_fn();
 
+    // Decide whether citro2d will draw before Eye 0 so pure-PICA frames can pass
+    // GX_CMDLIST_FLUSH to both C3D_FrameSplit and C3D_FrameEnd and avoid flushing
+    // the entire linear heap post-VBlank0.
+    const bool need_bottom = bottom != BottomPass::skip && impl_->bottom_target && impl_->bottom_drawer;
+    const bool need_legacy_hud = draw_hud && impl_->hud_tex_valid && impl_->hud_has_data &&
+                                 impl_->hud_w > 0 && impl_->hud_h > 0;
+    const ::u32 cmd_flags = (need_legacy_hud || need_bottom) ? 0u : GX_CMDLIST_FLUSH;
+
     const ::u64 t_draw0 = svcGetSystemTick();
 
     // Left eye (or mono center when slider == 0).
@@ -578,7 +589,7 @@ bool CtrVideoC3d::present_pica_race(
 
     // Right eye when stereoscopic 3D slider > 0 (shares DEPTH16 with top_target).
     if (stereo_active) {
-        C3D_FrameSplit(0);
+        C3D_FrameSplit(cmd_flags);
         C3D_RenderTargetClear(impl_->top_target_right,
                               clear_color ? C3D_CLEAR_ALL : C3D_CLEAR_DEPTH,
                               Impl::kTopClearRgb565, 0);
@@ -587,9 +598,6 @@ bool CtrVideoC3d::present_pica_race(
     }
 
     // Switch back to citro2d only when drawing legacy HUD overlay or dirty bottom-screen UI.
-    const bool need_bottom = bottom != BottomPass::skip && impl_->bottom_target && impl_->bottom_drawer;
-    const bool need_legacy_hud = draw_hud && impl_->hud_tex_valid && impl_->hud_has_data &&
-                                 impl_->hud_w > 0 && impl_->hud_h > 0;
     if (need_legacy_hud || need_bottom) {
         // Flush PICA200 FB/early-depth caches and split 3D shader draw into its own
         // GX_ProcessCommandList before switching to citro2d's shader.
@@ -642,10 +650,10 @@ bool CtrVideoC3d::present_pica_race(
     }
 
     impl_->prev_vb_at_submit = C3D_FrameCounter(0);
-    // Both renderers rely on citro3d's single linear-heap flush before the
-    // queue runs. This covers both eyes, VBOs, indices and dirty menu tiles.
-    // GX_CMDLIST_FLUSH alone is only safe on our separate DMA upload path.
-    C3D_FrameEnd(0);
+    // Pure PICA frames already flushed every dirty linear buffer explicitly, so
+    // GX_CMDLIST_FLUSH skips citro3d's full linear-heap cache flush post-VBlank0.
+    // Keep C3D_FrameEnd(0) whenever citro2d draws into its internal linear VBO.
+    C3D_FrameEnd(cmd_flags);
     impl_->prev_pica_submitted = true;
     const ::u64 t_draw1 = svcGetSystemTick();
     impl_->last_submit_ns = ticks_to_ns(t_draw1);
@@ -831,10 +839,16 @@ void CtrVideoC3d::present(const rd::hal::FrameView& frame) {
 }
 
 void CtrVideoC3d::present_ui_only() {
-    if (!impl_->initialized) return;
+    if (!impl_->initialized || gpu::hung() || !impl_->bottom_target || !impl_->bottom_drawer) return;
     impl_->prev_pica_submitted = false;
     if (!gpu::wait_top_vblank0(C3D_FrameCounter(0)) || !gpu::begin_frame()) return;
-    impl_->draw_top_and_bottom();
+    C2D_Prepare();
+    C3D_AlphaTest(false, GPU_ALWAYS, 0);
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA,
+                   GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
+    C3D_RenderTargetClear(impl_->bottom_target, C3D_CLEAR_ALL, Impl::kBottomClearRgb565, 0);
+    C2D_SceneBegin(impl_->bottom_target);
+    impl_->bottom_drawer(false);
     C3D_FrameEnd(0);
 }
 

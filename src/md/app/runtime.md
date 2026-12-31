@@ -5,7 +5,7 @@ Covers `src/app/main.cpp`, `src/app/cheats.hpp`, `src/app/race_best_lap.hpp`, `s
 ## Startup
 
 - Enable `osSetSpeedupEnable(true)` for the New 3DS CPU and L2 cache. Use `APT_SetAppCpuTimeLimit` to give Core 1 up to 30% on Old 3DS and 50% on New 3DS for music decoding.
-- Export a 512 KiB main stack and a 16 MiB linear heap. Construct `rd::EngineContext` with `std::make_unique`. Capping linear FCRAM leaves approximately 44 MiB for the application heap on Old 3DS.
+- Export a 512 KiB main stack and a 12 MiB linear heap. Construct `rd::EngineContext` with `std::make_unique`. Capping linear FCRAM leaves approximately 48 MiB for the application heap on Old 3DS (~3.2 MiB headroom over the ~8.8 MiB peak linear usage).
 - Keep SDK types behind implementation boundaries. The private `ctr_gpu_queue.hpp` includes SDK types for use by renderer implementation files only.
 - Open the SDMC log or isolated autotest log at boot. Check `sdmc:/3ds/RacingDynamite/data/` before engine startup. Fatal startup errors use the bottom console and START to exit.
 - Initialize video, the bottom UI and both renderers before engine startup. Software SFX play on ndsp channel 0 at 22,050 Hz on Old 3DS or 44,100 Hz on New 3DS. The optional music stream uses channel 1. When DSP firmware is missing, leave the engine audio device unset and continue silently.
@@ -28,7 +28,7 @@ Covers `src/app/main.cpp`, `src/app/cheats.hpp`, `src/app/race_best_lap.hpp`, `s
 - The bottom screen reports one row per touch-down. Toggle the matching `MenuState::codes` flag before the engine tick. Ignore changes during pending menu transitions, loading and races. The flags last until exit and stay outside the profile.
 - The core polls active codes on menu keys and copies tall cars, wave zoom and the low camera into each new race. Enabling SURMULE on Track Select injects F1, unbound on that page, so the core refreshes the track limit without moving the cursor.
 - Turning off an unlock leaves the core's widget limits in place. Restore earned track and difficulty limits with `sync_unlocks` and rebuild the car list with `rd_menu_cars`. Preserve both selected models when available. Before language confirmation, derive the original slot mapping from saved progress. An unlock must leave the player's earned tier and bonus unchanged.
-- The core recognizes SKUNK and STRINGS but leaves their race visuals to the port. Lisa borrows independent packed meshes for each car. Hide body and attachment faces for SKUNK. For STRINGS, scale opponent body and wheel heights from the immutable model, skipping local players and genuine crush poses. Leave steering, physics and collisions alone. Apply these changes before PICA bakes the vehicles and before software draws live meshes after steering updates.
+- The core recognizes SKUNK and STRINGS but leaves their race visuals to the port. Lisa borrows independent packed meshes for each car. Hide body and attachment faces for SKUNK. For STRINGS, scale opponent body and wheel heights from the immutable model, skipping local players and genuine crush poses. Leave steering, physics and collisions alone. Run `apply_vehicle_cheats()` unconditionally in `engine.on_entry` (it early-returns when neither flag is active) and before PICA bakes vehicles; PICA marks `v.projection` mutable and applies incremental front-wheel steering in `ObjectMvp` so `SKUNK`/`STRINGS` projection hiding and steering both work identically on PICA200 and software paths.
 
 ## Results board
 
