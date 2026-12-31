@@ -191,6 +191,39 @@ class StorageTools(unittest.TestCase):
                     self.assertIn("Expected Results without Pause", failures)
                     self.assertIn("Expected first [ENTRY] Results sample with upload=1 alloc=0 fit=0", failures)
 
+    def test_net_role_config_and_validation(self):
+        fake_peer = self.root / "fake_peer"
+        fake_peer.write_text("#!/bin/sh\n")
+        with patch.object(subprocess, "Popen") as launch:
+            def fake_start(cmd, *args, **kwargs):
+                if str(fake_peer) in cmd:
+                    (self.app / "autotest" / "peer.log").write_text("[peer] Host listening\n")
+                    proc = launch.return_value
+                    proc.poll.return_value = None
+                    proc.returncode = 0
+                    return proc
+                cfg_text = self.cfg.read_text()
+                self.assertIn("net_role=join", cfg_text)
+                self.assertIn("net_endpoint=127.0.0.1:41990", cfg_text)
+                (self.app / "autotest" / "report.json").write_text(
+                    '{"net_enabled": true, "net_peers_seen": 0, "multiplayer_mode": 2, "network_pause_ticked": false}'
+                )
+                return launch.return_value
+
+            launch.side_effect = fake_start
+            ok, _rep, _shots, failures = runner.run_single_track(
+                Path("dummy.3dsx"), Path("dummy"), self.root, self.app, self.root / "out",
+                0, 1, 20, 0, net_role="join", net_port=41990, peer_bin=fake_peer,
+            )
+            self.assertFalse(ok)
+            self.assertIn("missing screenshot 03e_lobby.ppm", failures)
+            self.assertIn("missing screenshot 03e_lobby_bottom.ppm", failures)
+            self.assertNotIn("missing screenshot 03_info.ppm", failures)
+            self.assertIn("net_peers_seen=0 (expected >= 1)", failures)
+            self.assertIn("multiplayer_mode=2 != expected 4", failures)
+            self.assertIn("network_pause_ticked is false (network race clock froze while paused)", failures)
+        self.assertFalse(self.cfg.exists())
+
     def test_termination_unwinds_runner(self):
         def interrupt(*args, **kwargs):
             self.assertTrue(self.cfg.exists())

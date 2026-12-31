@@ -7,6 +7,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 if(NINTENDO_3DS)
     set(RD_SOFT_EXT80 OFF CACHE BOOL "Use portable software IEEE-754 binary80 extended precision")
+    set(RD_ALLOW_NON_X86_NATIVE_DOUBLE ON CACHE BOOL "Allow native double on 3DS ARM11 VFPv2")
 else()
     enable_testing()
 endif()
@@ -58,10 +59,15 @@ if(NINTENDO_3DS)
         src/backend/ctr_controls.cpp
         src/backend/ctr_log.cpp
         src/backend/ctr_menu_pica.cpp
+        src/backend/ctr_net_mux.cpp
+        src/backend/ctr_network.cpp
+        src/backend/ctr_network_cfg.cpp
         src/backend/ctr_profile.cpp
         src/backend/ctr_race_pica.cpp
         src/backend/ctr_save.cpp
+        src/backend/ctr_soc.cpp
         src/backend/ctr_swkbd.cpp
+        src/backend/ctr_uds.cpp
         src/backend/ctr_vfs.cpp
         src/backend/ctr_video_c3d.cpp
         upstream/port/enhanced/src/enhanced_clock.cpp

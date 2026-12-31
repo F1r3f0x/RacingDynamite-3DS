@@ -11,7 +11,7 @@ Key subtleties across this module:
 Formal design and status live in [docs/architecture.md](../../docs/architecture.md) and [docs/roadmap.md](../../docs/roadmap.md).
 
 ## File Index
-- [app/autotest.md](app/autotest.md): automated Azahar/3DS harness, host tests under `tests/` including `renderer_skid.cpp`, and asset staging
-- [app/runtime.md](app/runtime.md): entry point, memory/stack rules, `cheats.hpp`, `race_best_lap.hpp`, `race_pacing.hpp`, `results_board.hpp`, main loop and profile saves
-- [backend/hal.md](backend/hal.md): libctru HAL implementations (clock, VFS, input, ndsp audio, `ctr_cd_audio_stream.hpp`, `ctr_save.*`, debug logging)
+- [app/autotest.md](app/autotest.md): automated Azahar/3DS harness (`--net-role` cross-play), host tests under `tests/` (`network.cpp`, `net_peer.cpp`, `renderer_skid.cpp`), and asset staging
+- [app/runtime.md](app/runtime.md): entry point, memory/stack rules, `cheats.hpp`, `menu_locks.hpp`, `race_best_lap.hpp`, `race_pacing.hpp`, `results_board.hpp`, network dialog & pause handling, main loop and profile saves
+- [backend/hal.md](backend/hal.md): libctru HAL implementations (clock, VFS, input, ndsp audio, `ctr_cd_audio_stream.hpp`, `ctr_soc.*`, `ctr_network*`, `ctr_uds*`, `ctr_net_mux.*`, `ctr_save.*`, debug logging)
 - [backend/video.md](backend/video.md): dual-screen citro3d presentation, PICA200 3D race renderer, and GPU menu renderer, `ctr_gpu_queue.hpp`, `ctr_gpu_wait.hpp`, `ctr_skid_ring.hpp` and `ctr_texture_page.hpp`

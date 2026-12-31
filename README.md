@@ -73,6 +73,7 @@ cd RacingDynamite-3DS
 | `./dev test-3ds --realtime --all-tracks` | Drive all seven tracks using normal race timing and check telemetry, audio queues and stereo captures when enabled |
 | `./dev test-3ds --track 2 --realtime --debug-tab --race-ticks 600` | Open Debug on Snake Island and check the bottom screen, partial redraws and GPU wait samples |
 | `./dev test-3ds --track 2 --results --race-ticks 260` | Finish without pausing, check the first Results frame, animate two rows and verify the live background |
+| `./dev test-3ds --net-role host --race-ticks 150` | Run a live TCP cross-play test in Azahar against the Linux `ctr_net_peer` binary (use `--net-role join` for Linux host ↔ Azahar join) |
 | `./dev test-host` | Run the upstream engine and 3DS adapter tests under ASan and UBSan in `build/host-tests/` with portable SoftExt80 |
 | `./dev prepare-assets <SRC> [--azahar \| --out DIR]` | Extract and validate retail Ignition `data/` and `music/` from a GOG install, `game.gog`/ISO, or `data/` folder |
 | `./dev update-upstream` | Pull the latest `master` into the `upstream/` submodule (refuses if dirty) |
@@ -100,7 +101,7 @@ sdmc:/3ds/RacingDynamite/
 ├── RacingDynamite.3dsx   # 3DS homebrew binary
 ├── data/                 # Retail Ignition data files (same as Linux build/port-assets/data/)
 ├── music/                # Optional track02.ogg .. track08.ogg (or .wav)
-├── profile/              # IGN_WIN.BTZ + GHOSTS/*.GST (binary compatible with Linux/Windows)
+├── profile/              # IGN_WIN.BTZ + GHOSTS/*.GST (compatible with Linux/Windows), controls.cfg, network.cfg
 └── debug.log             # Runtime diagnostics & memory log (previous run saved as debug.log.prev)
 ```
 
@@ -132,12 +133,20 @@ Settings, ghosts and control bindings use a temporary file and a recoverable bac
 
 The touch screen has a four-tab sidebar on the left and a content pane on the right.
 
-- **CHEATS / HUD** (top tab): In menus, **CHEATS** lists Ignition's cheat codes—tap any row to check or uncheck it. Codes can be combined, last until you close the game, and turning off an unlock restores the cars or tracks available through your progress. During races, this tab becomes **HUD**, moving the race gauges (timers, position, speedometer, gear, turbo, and pursuit bar) to the bottom screen while keeping turn signs, start lights, and race banners on top. While paused, the HUD stays on the top screen.
+- **CHEATS / HUD** (top tab): In menus, **CHEATS** lists Ignition's cheat codes—tap any row to check or uncheck it. Codes can be combined, last until you close the game, and turning off an unlock restores the cars or tracks available through your progress. During races, this tab becomes **HUD**, moving the race gauges (timers, position, speedometer, gear, turbo, and pursuit bar) to the bottom screen while keeping turn signs, start lights, and race banners on top. While paused, the HUD stays on the top screen. (2-player **Splitscreen** and **Player 2 Options** are disabled and greyed out in the menus on 3DS.)
 - **CAR**: Displays live telemetry (position, lap, speed, gear, RPM bar, current/best/total lap times, and turbo charge) while leaving the classic HUD on the top screen. **BEST** tracks your fastest completed lap in the current race, including laps driven with another tab open. This tab is greyed out outside races.
 - **DBG**: Shows live performance, renderer, audio, and memory stats, with footer buttons to toggle **Aspect** (`Hor+` / `4:3`), **Filter** (`Linear` / `Near`), and **Controls** (a touch remapper with **RESET** that saves to `profile/controls.cfg`).
 - **INFO**: Shows port credits and build information.
 
 The game opens on **INFO**. Starting a race switches to **CAR** (or **HUD** if you used it in a previous race), and returning to the menus goes back to **INFO**, while **DBG** stays open across transitions. Entering a driver name opens the 3DS on-screen keyboard.
+
+### Multiplayer (Local Wireless & Wi-Fi LAN)
+
+**Multiplayer → Network Game** supports two modes selectable on the bottom screen (saved to `profile/network.cfg`):
+- **Local Wireless (`nwm::UDS`)**: Router-free ad-hoc multiplayer between up to 8 Nintendo 3DS consoles. Choose **HOST GAME** to advertise a room, or **JOIN GAME** to scan and tap a nearby host room (no IP address needed; Wi-Fi pauses while Local Wireless is active and restores automatically on exit).
+- **Wi-Fi LAN (`soc:U` TCP)**: Local-network multiplayer compatible with other 3DS consoles, Azahar, and the **Racing Dynamite PC port** (both Original and Enhanced Edition) on default TCP port `31990`, using the native 3DS numpad for host IPv4 and port entry.
+
+While hosting or waiting in the lobby, a teal top banner on the bottom screen shows the active room channel or LAN IP:port and connected peer count.
 
 ## Documentation
 

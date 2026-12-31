@@ -17,6 +17,7 @@ MemStats query_mem_stats() noexcept;
 
 void log_open(const char* path, bool rotate_prev = true) noexcept;
 void log_close() noexcept;
+void log_suspend_net() noexcept;
 bool log_net_connected() noexcept;
 bool log_poll_screenshot_request() noexcept;
 bool log_send_frame(const char* tag, rd::u16 fb_w, rd::u16 fb_h,

@@ -9,6 +9,7 @@
 
 #include <rd/core/context.hpp>
 #include <rd/core/engine.hpp>
+#include <rd/core/hal/network.hpp>
 #include <rd/core/types.hpp>
 
 #include <string>
@@ -25,6 +26,12 @@ class CtrAutoTest {
     bool fixed_steps() const noexcept { return active_ && !realtime_; }
     bool debug_tab() const noexcept { return active_ && debug_tab_; }
     bool results_test() const noexcept { return active_ && results_test_; }
+    bool net_enabled() const noexcept {
+        return active_ && net_role_ != rd::hal::INetworkTransport::Setup::cancelled &&
+               !net_endpoint_.empty();
+    }
+    rd::hal::INetworkTransport::Setup net_role() const noexcept { return net_role_; }
+    const std::string& net_endpoint() const noexcept { return net_endpoint_; }
     bool scripted_touch(rd::u16& x, rd::u16& y) const noexcept;
     bool finished() const noexcept { return finished_; }
     const std::string& out_dir() const noexcept { return out_dir_; }
@@ -48,9 +55,12 @@ class CtrAutoTest {
         intro,
         main_menu,
         menu_touch,
+        menu_locks,
+        net_enter,
         select_single_race,
         select_car,
         select_track,
+        net_lobby,
         wait_race_load,
         race_drive,
         pause,
@@ -71,6 +81,13 @@ class CtrAutoTest {
     bool realtime_ = false;
     bool debug_tab_ = false;
     bool results_test_ = false;
+    rd::hal::INetworkTransport::Setup net_role_ = rd::hal::INetworkTransport::Setup::cancelled;
+    std::string net_endpoint_;
+    bool lobby_captured_ = false;
+    int lobby_peer_ticks_ = 0;
+    int net_peers_seen_ = 0;
+    double pause_elapsed_start_ = -1.0;
+    bool network_pause_ticked_ = false;
     std::vector<rd::u8> board_pixels_;
     bool stereo_active_ = false;
     int race_steps_ = 0;
@@ -90,6 +107,8 @@ class CtrAutoTest {
     Stage stage_ = Stage::wait_lang;
     int stage_ticks_ = 0;
     int total_ticks_ = 0;
+    int menu_lock_step_ = 0;
+    int menu_lock_wait_ = 0;
 
     // 2-tick press + release tap state.
     rd::u32 tap_mask_ = 0;

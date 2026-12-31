@@ -46,17 +46,25 @@ RacingDynamite-3DS/
     │   ├── ctr_gpu_wait.hpp        # Bottom passes, tear guard reasons and timing summaries
     │   ├── ctr_log.hpp/.cpp        # Thread-safe, crash-safe SDMC/TCP logger + memory stats + terminate hook
     │   ├── ctr_menu_pica.hpp/.cpp  # PICA200 hardware 5-pass menu renderer (backdrop, panels, 3D cars, wipe)
+    │   ├── ctr_net_mux.hpp/.cpp    # Unified INetworkTransport multiplexer (Local Wireless UDS + Wi-Fi LAN TCP)
+    │   ├── ctr_network.hpp/.cpp    # Wi-Fi LAN TCP transport (soc:U background I/O worker, Linux cross-play)
+    │   ├── ctr_network_cfg.cpp     # Atomic profile/network.cfg load/save (mode/role/host_ip/port)
+    │   ├── ctr_network_proto.hpp   # Header-only TCP framing, IPv4/port parsing, config & perf types
     │   ├── ctr_profile.hpp/.cpp    # IGN_WIN.BTZ + GHOSTS/*.GST recoverable save/load
     │   ├── ctr_race_pica.hpp/.cpp  # PICA200 hardware 3D race renderer (Z-buffer + LUT blend)
     │   ├── ctr_save.hpp/.cpp       # Staged replacement and backup recovery
     │   ├── ctr_skid_ring.hpp       # Stereo visibility and ordered indices for tire marks
+    │   ├── ctr_soc.hpp/.cpp        # Refcounted process-global soc:U socket service & local IPv4/Wi-Fi helpers
+    │   ├── ctr_swkbd.hpp/.cpp      # Native 3DS swkbd applets (driver name, IPv4, TCP port)
     │   ├── ctr_texture_page.hpp    # Bounds-checked Morton texture conversion
-    │   ├── ctr_swkbd.hpp/.cpp      # Native 3DS swkbd applet for player-name entry
+    │   ├── ctr_uds.hpp/.cpp        # Ad-Hoc Local Wireless transport (nwm::UDS background worker & scanner)
+    │   ├── ctr_uds_proto.hpp       # Header-only UDS selective-reliability, coalescing & beacon protocol
     │   ├── ctr_vfs.hpp/.cpp        # IFileSystem (SDMC FAT32, '\' -> '/', texture cache)
     │   └── ctr_video_c3d.hpp/.cpp  # Dual-screen citro3d/citro2d presenter (RGB565, HUD overlay, bottom UI)
     └── app/                        # 3DS entry point (mirrors upstream/port/apps/racing_dynamite)
         ├── autotest.hpp/.cpp       # Automated Azahar/3DS smoke & regression harness
         ├── cheats.hpp              # Menu unlocks and vehicle display effects
+        ├── menu_locks.hpp          # Disabled 3DS menu rows (Splitscreen, Player 2, software GFX)
         ├── race_best_lap.hpp       # Player one's fastest completed lap in the current race
         ├── race_pacing.hpp         # VBlank deltas and refill / redraw limits
         ├── results_board.hpp       # Reuse indexed standings and replay row reveals
@@ -75,7 +83,7 @@ RacingDynamite-3DS/
 | **`hal::IAudioOutput`** | `SDL_AudioStream` pulled in `fill_audio(engine)` | Software-mixed stereo PCM on ndsp channel 0 at 22,050 Hz on Old 3DS and 44,100 Hz on New 3DS. Silent fallback without DSP firmware. |
 | **`hal::ICdAudio`** | `TocCdAudio` using libsndfile | A Core 1 worker streams OGG or PCM WAV to channel 1 through 12 buffers of 4,096 frames at the native rate. Validate file offsets and advance by decoded samples. Unregister callbacks and join the worker before ndsp shutdown, including on startup failure. |
 | **`hal::IFileSystem`** | `PosixCaseInsensitiveVfs` | **`CtrVfs`**: SDMC FAT32 (case-insensitive), normalizes `\` -> `/`, reads from `sdmc:/3ds/RacingDynamite/data/`, writes user data to `sdmc:/3ds/RacingDynamite/profile/`. Small directory cache reduces repeated SD `stat()` calls. |
-| **`hal::INetworkTransport`** | `TcpTransport` | **`hal::NullNetworkTransport`** initially (already in `rd_core`). Optional `soc:` TCP backend later for Wi-Fi LAN play compatible with Linux. |
+| **`hal::INetworkTransport`** | `TcpTransport` | **`CtrNetworkTransport`** multiplexing **Ad-Hoc Local Wireless** (`CtrUdsTransport` over `nwm::UDS`, selective reliability + coalesced datagrams + beacon room browser, router-free 3DS ↔ 3DS) and **Wi-Fi LAN TCP** (`CtrTcpTransport` over `soc:U`, Linux `{'R','D',1}` framing on port `31990` for 3DS ↔ 3DS / 3DS ↔ PC cross-play). Both use a Core 0 `main_prio + 1` background I/O worker + `kick_io()` coalescing + `[NET_STAT]` telemetry. |
 
 ---
 
@@ -89,7 +97,7 @@ RacingDynamite-3DS/
     3. **Debug Settings**: Expanded diagnostics (git commit, build date/time, 3D/Interp status, FPS, split frame timings, PICA200/VRAM/audio/heap/LinRAM stats) with compact **Aspect** (`Hor+`/`4:3`), **Filter** (`Linear`/`Near`), and **Controls** (interactive 2×3 Controls Remapper) buttons.
     4. **INFO** opens at boot with the embedded `64×64` port icon, project and author links, and credits to Unique Development Studios and Virgin Interactive.
   - [Cheat handling](../src/md/app/runtime.md#menu-cheats) keeps the original code order and earned progression. The core handles tall cars, both camera effects and menu unlocks. The 3DS adapter hides car bodies for SKUNK and scales opponent meshes for STRINGS before the renderer uses them.
-  - Also integrates the native `swkbd` applet for driver name entry, and embeds `assets/icon48.png` as the Homebrew Launcher `.smdh` icon and `assets/logo_banner.png` (`tex3ds`) for the idle HUD panel. `consoleInit(GFX_BOTTOM, ...)` is used outside graphics initialization for startup and exit errors.
+  - Also integrates the native `swkbd` applet for driver name, host IPv4, and TCP port entry, a full-width modal bottom-screen **Network Game** Host/Join setup dialog (plus a live `HOST`/`JOIN` IP:port top banner during network menus and lobbies), and embeds `assets/icon48.png` as the Homebrew Launcher `.smdh` icon and `assets/logo_banner.png` (`tex3ds`) for the idle HUD panel. `consoleInit(GFX_BOTTOM, ...)` is used outside graphics initialization for startup and exit errors.
 - **PICA200 Hardware 3D Race Renderer + 60 FPS Interpolation (Phase 3C — Active)**: Reuses unmodified `rd::enhanced::{EnhancedClock, InterpolationState, TrackSeamStitcher, fit_lut_blend_table}` from `upstream/port/enhanced/src/` alongside `CtrRaceRendererPica` (`src/backend/ctr_race_pica.*` + `src/shaders/race3d.v.pica`). Sets `ctx->services.skip_software_race_render = true` (upstream `48a09f29` + `6a236ec0`) to skip software background/3D/HUD/wipe/corner/divider pixel work during races, Pause, and Results screens while keeping all HUD/RNG state updates bit-exact, coalesces immovable track chunks (unrotated and static rotated props, including seam stitches and static translucent `op == 19,20,23` geometry) into `2500×2500` spatial `WorldCell`s sharing one `world_mvp` uniform and bitmask-cached `frame_world_ibo[2]`, guards mutable core meshes (`skids`, `scenery_particles`, `weather.objects`) from baking, transforms instanced cars/props (including baked `op == 19,20,23` translucents) on the GPU via `mvp[4]` and the shared stereo and depth-bias uniform `clipOffset`, routes `op == 13` rain streaks and 1-vertex `op == 1,2,7` scenery particles through dedicated float fast paths, uploads race/translucent/HUD textures to VRAM (512 KiB reserve, linear FCRAM fallback), renders the authentic `.PAN`-blended race HUD, 60 FPS feathered elliptical wipe, and rounded corners natively on PICA200 (zero software HUD swizzle), composites Pause and Results `.PAN` overlays onto both Left & Right eyes over the 60 FPS Hor+ 3D scene, throttles bottom-screen redraws to dirty frames, and adapts `InterpolationState` snapshots by FPS on Old 3DS. If a menu or race cannot allocate resources or prepare a frame, request a software redraw on the next tick.
 - **Skid marks** use eight vertices per slot. The renderer tests groups of eight marks against both eyes and keeps the entire list for split-screen. It updates the visible index list in slot order only after the previous frame drains. The existing static buffer allocation covers all 700 marks.
 - **Frame pacing** — Use up to three VBlanks of elapsed time on both models. This allows at most two 28 ms physics steps. Refill up to three missing blocks toward four queued SFX blocks on every PICA race frame. Update telemetry within 250 ms and Debug within one second under load. Present pending changes independently of step count.

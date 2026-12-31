@@ -1,5 +1,6 @@
 #include "app/autotest.hpp"
 #include "app/cheats.hpp"
+#include "app/menu_locks.hpp"
 #include "app/race_best_lap.hpp"
 #include "app/race_pacing.hpp"
 #include "app/results_board.hpp"
@@ -10,14 +11,15 @@
 #include "backend/ctr_gpu_wait.hpp"
 #include "backend/ctr_log.hpp"
 #include "backend/ctr_menu_pica.hpp"
+#include "backend/ctr_net_mux.hpp"
 #include "backend/ctr_profile.hpp"
 #include "backend/ctr_race_pica.hpp"
+#include "backend/ctr_soc.hpp"
 #include "backend/ctr_swkbd.hpp"
 #include "backend/ctr_vfs.hpp"
 #include "backend/ctr_video_c3d.hpp"
 
 #include <rd/core/engine.hpp>
-#include <rd/core/hal/network.hpp>
 #include <rd/enhanced/enhanced_clock.hpp>
 #include <rd/enhanced/interpolation.hpp>
 
@@ -104,24 +106,6 @@ void wait_for_start_exit(const char* title, const char* line1, const char* line2
         gfxFlushBuffers();
         gfxSwapBuffers();
         gspWaitForVBlank();
-    }
-}
-
-void enforce_pica_graphics_options(rd::EngineContext& ctx, bool pica_enabled) noexcept {
-    constexpr rd::u32 kPicaLockedGraphicsMask = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3);
-    ctx.menu.locked_graphics_mask = pica_enabled ? kPicaLockedGraphicsMask : 0u;
-    if (!pica_enabled) return;
-    ctx.menu.values[10][0] = 0; // Resolution: 320x200
-    ctx.menu.values[10][1] = 3; // Screen Size: Full (screen_size = 3 - values[10][1])
-    ctx.menu.values[10][2] = 0; // Mipmap: Off (PICA200 always uploads mip 0)
-    ctx.menu.values[10][3] = 1; // Persp. Correction: On (always hardware perspective-correct)
-    ctx.world.settings.resolution_mode = 0;
-    ctx.world.settings.screen_size = 0;
-    ctx.world.settings.mipmapping_enabled = 0;
-    ctx.world.settings.perspective_detail = 1;
-    if (ctx.menu.active_page == 10 && ctx.menu.selected_item < 4) {
-        ctx.menu.selected_item = ctx.menu.previous_selection = ctx.menu.selections[10] = 4;
-        ctx.menu.motion.redraw = 1;
     }
 }
 
@@ -305,7 +289,7 @@ int main(int, char**) {
     rd::enhanced::EnhancedClock enh_clock;
     rd::enhanced::InterpolationState interp;
     rd::ctr::CtrInput input;
-    rd::hal::NullNetworkTransport null_net;
+    rd::ctr::CtrNetworkTransport net;
 
     // EngineContext is large; always allocate on the heap on 3DS.
     auto ctx = std::make_unique<rd::EngineContext>();
@@ -323,7 +307,7 @@ int main(int, char**) {
     }
     ctx->services.cd_audio = &cd_audio;
     ctx->services.automatic_music = audio.available();
-    ctx->services.network = &null_net;
+    ctx->services.network = &net;
 
     // Music owns a worker and an ndsp callback even before engine.init(). All
     // partial and normal shutdown paths must detach it before releasing ndsp.
@@ -361,14 +345,32 @@ int main(int, char**) {
         // Default fresh 3DS profile to Joystick Mode 1.
         ctx->menu.values[12][2] = 1;
     }
-    // Always lock software-only Graphics options while PICA200 3D is active.
-    enforce_pica_graphics_options(*ctx, pica_enabled);
+    // Always lock disabled 3DS menu rows (Splitscreen, Player 2 Options, and
+    // software-only Graphics rows while PICA200 3D is active).
+    rd::ctr::enforce_3ds_menu_locks(*ctx, pica_enabled);
 
     const std::string controls_path = std::string(profile_dir) + "/controls.cfg";
     rd::ctr::CtrControlMap control_map = rd::ctr::CtrControlMap::defaults();
     const bool loaded_controls = rd::ctr::load_control_map(controls_path, control_map);
     input.set_controls(control_map);
     bottom_ui.set_controls(control_map);
+
+    const std::string network_cfg_path = std::string(profile_dir) + "/network.cfg";
+    rd::ctr::NetworkConfig network_cfg{};
+    const bool loaded_net_cfg = rd::ctr::load_network_config(network_cfg_path, network_cfg);
+    net.set_config(network_cfg);
+    if (autotest.active() && autotest.net_enabled()) {
+        if (!net.configure(autotest.net_role(), autotest.net_endpoint())) {
+            rd::ctr::log_printf("NET", "ERROR: invalid autotest net config (%s)",
+                                autotest.net_endpoint().c_str());
+        }
+    }
+    rd::ctr::log_printf("INIT", "network=%s (mode=%s role=%s ip=%s port=%u)",
+                        loaded_net_cfg ? "cfg" : "default",
+                        network_cfg.mode == rd::ctr::NetworkMode::local ? "local" : "wifi",
+                        network_cfg.join ? "join" : "host",
+                        network_cfg.host_ip.c_str(),
+                        static_cast<unsigned>(network_cfg.port));
     rd::ctr::log_printf("INIT",
                         "controls=%s (gas=%s brk=%s trb=%s bak=%s up=%s dn=%s)",
                         loaded_controls ? "cfg" : "default",
@@ -475,6 +477,377 @@ int main(int, char**) {
     rd::u32 screenshot_seq = 0;
     rd::ctr::PicaRaceStats prev_pica_stats{};
 
+    auto finish_modal_timing = [&] {
+        bottom_ui.clear_network_dialog();
+        // Wait briefly for confirm/cancel buttons to be released so they do not
+        // leak into the menu page behind the modal dialog.
+        const rd::u64 wait_start = real_clock.real_ms();
+        while (aptMainLoop() && (real_clock.real_ms() - wait_start) < 500u) {
+            hidScanInput();
+            if ((hidKeysHeld() & (KEY_A | KEY_B | KEY_TOUCH)) == 0u) break;
+            audio.fill_audio(engine);
+            gspWaitForVBlank();
+        }
+        enh_clock.set_frozen(false);
+        audio.reset_clock();
+        prev_loop_ns = real_clock.monotonic_ns();
+        pacing.reset();
+        prev_present_ns = 0;
+        last_fps_ms = real_clock.real_ms();
+        last_presents = video.present_count();
+        bottom_ui.mark_dirty();
+    };
+    net.on_setup_done = finish_modal_timing;
+
+    net.connect_pump = [&]() -> bool {
+        if (!aptMainLoop()) return false;
+        hidScanInput();
+        const ::u32 down = hidKeysDown();
+        if (down & KEY_B) return false;
+        if (down & KEY_TOUCH) {
+            touchPosition tp{};
+            hidTouchRead(&tp);
+            if (rd::ctr::network_dialog_hit(tp.px, tp.py, false, true) == 9) return false;
+        }
+        audio.fill_audio(engine);
+        return true;
+    };
+
+    net.prompt = [&](rd::ctr::NetworkConfig& cfg,
+                     const std::string& error_msg) -> rd::ctr::CtrNetworkTransport::PromptResult {
+        using Setup = rd::hal::INetworkTransport::Setup;
+        using Result = rd::ctr::CtrNetworkTransport::PromptResult;
+        Result out{};
+        if (autotest.active()) return out;
+
+        enh_clock.set_frozen(true);
+        const auto& saved_s = ctx->menu.saved_settings();
+        const auto name_end = std::find(saved_s.player1_custom_name.begin(),
+                                        saved_s.player1_custom_name.end(), '\0');
+        std::string player_name(saved_s.player1_custom_name.begin(), name_end);
+        if (player_name.empty()) player_name = "3DS";
+
+        rd::ctr::NetworkDialogUi dlg{};
+        dlg.active = true;
+        dlg.local_wireless = (cfg.mode == rd::ctr::NetworkMode::local);
+        dlg.join = cfg.join;
+        dlg.connecting = false;
+        dlg.scanning = false;
+        dlg.wifi_ok = !dlg.local_wireless && rd::ctr::soc_wifi_connected();
+        dlg.local_ip = dlg.local_wireless ? std::string{} : rd::ctr::soc_local_ipv4_string(true);
+        dlg.host_ip = cfg.host_ip;
+        dlg.port = cfg.port;
+        dlg.room_name = player_name;
+        dlg.selected_row = 0;
+        dlg.selected_host = 0;
+        dlg.pressed_btn = -1;
+        dlg.status = error_msg;
+
+        std::vector<rd::ctr::UdsHostInfo> scanned_hosts;
+        rd::u64 last_scan_ms = 0u;
+
+        auto push_dlg = [&] {
+            bottom_ui.set_network_dialog(dlg);
+            video.present_ui_only();
+            bottom_ui.consume_redraw();
+            video.present_ui_only();
+            bottom_ui.consume_redraw();
+        };
+
+        auto do_local_scan = [&] {
+            dlg.scanning = true;
+            dlg.status.clear();
+            push_dlg();
+            std::string scan_err;
+            const bool ok_scan = net.scan_local_hosts(scanned_hosts, scan_err);
+            dlg.scanning = false;
+            dlg.local_hosts.clear();
+            for (const auto& h : scanned_hosts) {
+                dlg.local_hosts.push_back({h.host_name, h.cur_players, h.max_players, h.channel});
+            }
+            if (dlg.selected_host >= static_cast<int>(dlg.local_hosts.size())) {
+                dlg.selected_host = 0;
+            }
+            if (!ok_scan && !scan_err.empty()) {
+                dlg.status = scan_err;
+            }
+            last_scan_ms = real_clock.real_ms();
+            push_dlg();
+        };
+
+        auto switch_to_wifi = [&] {
+            if (!dlg.local_wireless) return;
+            dlg.local_wireless = false;
+            scanned_hosts.clear();
+            dlg.local_hosts.clear();
+            dlg.selected_host = 0;
+            dlg.status.clear();
+            net.end_local_discovery();
+            dlg.wifi_ok = rd::ctr::soc_wifi_connected();
+            dlg.local_ip = rd::ctr::soc_local_ipv4_string(true);
+        };
+
+        auto switch_to_local = [&] {
+            if (dlg.local_wireless) return;
+            dlg.local_wireless = true;
+            dlg.status.clear();
+            last_scan_ms = 0u;
+        };
+
+        auto row_enabled = [&](int row) -> bool {
+            if (row == 0 || row == 1 || row == 4) return true;
+            if (dlg.local_wireless) {
+                return row == 2 && dlg.join && !dlg.local_hosts.empty();
+            }
+            if (row == 2) return dlg.join;
+            return row == 3;
+        };
+
+        auto step_row = [&](int dir) {
+            for (int tries = 0; tries < 5; ++tries) {
+                dlg.selected_row = (dlg.selected_row + dir + 5) % 5;
+                if (row_enabled(dlg.selected_row)) break;
+            }
+        };
+
+        push_dlg();
+        if (dlg.local_wireless && dlg.join) {
+            do_local_scan();
+        }
+
+        auto edit_ip = [&] {
+            std::string entered;
+            if (rd::ctr::show_ipv4_keyboard(dlg.host_ip.c_str(), entered)) {
+                dlg.host_ip = entered;
+                dlg.status.clear();
+            }
+        };
+        auto edit_port = [&] {
+            rd::u16 entered = dlg.port;
+            bool invalid = false;
+            if (rd::ctr::show_port_keyboard(dlg.port, entered, &invalid)) {
+                dlg.port = entered;
+                dlg.status.clear();
+            } else if (invalid) {
+                dlg.status = "Port must be 1-65535";
+            }
+        };
+
+        while (aptMainLoop()) {
+            hidScanInput();
+            const ::u32 down = hidKeysDown();
+            const ::u32 held = hidKeysHeld();
+            touchPosition tp{};
+            hidTouchRead(&tp);
+            bool changed = false;
+
+            if ((held & (KEY_L | KEY_R | KEY_START | KEY_SELECT)) ==
+                (KEY_L | KEY_R | KEY_START | KEY_SELECT)) {
+                return out;
+            }
+
+            if (down & KEY_B) {
+                return out;
+            }
+
+            if (dlg.local_wireless && dlg.join) {
+                const rd::u64 now_ms = real_clock.real_ms();
+                if ((down & KEY_Y) || (last_scan_ms == 0u) || (now_ms - last_scan_ms >= 1500u)) {
+                    do_local_scan();
+                }
+            }
+
+            if (down & (KEY_DUP | KEY_CPAD_UP)) {
+                step_row(-1);
+                changed = true;
+            } else if (down & (KEY_DDOWN | KEY_CPAD_DOWN)) {
+                step_row(+1);
+                changed = true;
+            } else if (down & (KEY_DLEFT | KEY_CPAD_LEFT)) {
+                if (dlg.selected_row == 0 && !dlg.local_wireless) {
+                    switch_to_local();
+                    changed = true;
+                } else if (dlg.selected_row == 1 && dlg.join) {
+                    dlg.join = false;
+                    dlg.status.clear();
+                    changed = true;
+                } else if (dlg.selected_row == 2 && dlg.local_wireless && dlg.join &&
+                           !dlg.local_hosts.empty()) {
+                    const int n = static_cast<int>(std::min<std::size_t>(dlg.local_hosts.size(), 3u));
+                    dlg.selected_host = (dlg.selected_host + n - 1) % n;
+                    changed = true;
+                }
+            } else if (down & (KEY_DRIGHT | KEY_CPAD_RIGHT)) {
+                if (dlg.selected_row == 0 && dlg.local_wireless) {
+                    switch_to_wifi();
+                    changed = true;
+                } else if (dlg.selected_row == 1 && !dlg.join) {
+                    dlg.join = true;
+                    dlg.status.clear();
+                    last_scan_ms = 0u;
+                    changed = true;
+                } else if (dlg.selected_row == 2 && dlg.local_wireless && dlg.join &&
+                           !dlg.local_hosts.empty()) {
+                    const int n = static_cast<int>(std::min<std::size_t>(dlg.local_hosts.size(), 3u));
+                    dlg.selected_host = (dlg.selected_host + 1) % n;
+                    changed = true;
+                }
+            }
+
+            bool confirm = false;
+            if (down & KEY_A) {
+                if (dlg.selected_row == 0) {
+                    if (dlg.local_wireless) switch_to_wifi();
+                    else switch_to_local();
+                    changed = true;
+                } else if (dlg.selected_row == 1) {
+                    dlg.join = !dlg.join;
+                    dlg.status.clear();
+                    last_scan_ms = 0u;
+                    changed = true;
+                } else if (dlg.selected_row == 2) {
+                    if (dlg.local_wireless && dlg.join) {
+                        confirm = true;
+                    } else if (!dlg.local_wireless && dlg.join) {
+                        edit_ip();
+                        changed = true;
+                    }
+                } else if (dlg.selected_row == 3 && !dlg.local_wireless) {
+                    edit_port();
+                    changed = true;
+                } else if (dlg.selected_row == 4) {
+                    confirm = true;
+                }
+            }
+
+            const int hit = (held & KEY_TOUCH)
+                                ? rd::ctr::network_dialog_hit(tp.px, tp.py, dlg.local_wireless, dlg.join)
+                                : -1;
+            if (hit != dlg.pressed_btn) {
+                dlg.pressed_btn = hit;
+                changed = true;
+            }
+            if (down & KEY_TOUCH) {
+                switch (hit) {
+                    case 0:
+                        switch_to_local();
+                        dlg.selected_row = 0;
+                        changed = true;
+                        break;
+                    case 1:
+                        switch_to_wifi();
+                        dlg.selected_row = 0;
+                        changed = true;
+                        break;
+                    case 2:
+                        dlg.join = false;
+                        dlg.selected_row = 1;
+                        dlg.status.clear();
+                        changed = true;
+                        break;
+                    case 3:
+                        dlg.join = true;
+                        dlg.selected_row = 1;
+                        dlg.status.clear();
+                        last_scan_ms = 0u;
+                        changed = true;
+                        break;
+                    case 4:
+                        if (!dlg.local_wireless && dlg.join) {
+                            dlg.selected_row = 2;
+                            edit_ip();
+                            changed = true;
+                        }
+                        break;
+                    case 5:
+                        if (!dlg.local_wireless) {
+                            dlg.selected_row = 3;
+                            edit_port();
+                            changed = true;
+                        }
+                        break;
+                    case 6:
+                    case 7:
+                    case 8:
+                        if (dlg.local_wireless && dlg.join) {
+                            const int idx = hit - 6;
+                            if (idx < static_cast<int>(dlg.local_hosts.size())) {
+                                dlg.selected_host = idx;
+                                dlg.selected_row = 2;
+                                changed = true;
+                            }
+                        }
+                        break;
+                    case 9:
+                        return out;
+                    case 10:
+                        dlg.selected_row = 4;
+                        confirm = true;
+                        break;
+                    default:
+                        break;
+                }
+            }
+
+            if (confirm) {
+                if (dlg.local_wireless) {
+                    if (dlg.join) {
+                        if (scanned_hosts.empty() ||
+                            dlg.selected_host < 0 ||
+                            dlg.selected_host >= static_cast<int>(scanned_hosts.size())) {
+                            do_local_scan();
+                            continue;
+                        }
+                        out.local_target = scanned_hosts[static_cast<std::size_t>(dlg.selected_host)];
+                    }
+                    cfg.mode = rd::ctr::NetworkMode::local;
+                    cfg.join = dlg.join;
+                    if (!rd::ctr::save_network_config(network_cfg_path, cfg)) {
+                        report_save_error("Failed to save network.cfg");
+                    }
+                    dlg.connecting = true;
+                    dlg.pressed_btn = -1;
+                    push_dlg();
+                    out.mode = rd::ctr::NetworkMode::local;
+                    out.role = dlg.join ? Setup::join : Setup::host;
+                    out.local_name = player_name;
+                    return out;
+                }
+
+                rd::u32 parsed_ip = 0u;
+                if (dlg.join && !rd::ctr::parse_ipv4_address(dlg.host_ip, parsed_ip)) {
+                    dlg.status = "Invalid IPv4 address";
+                    changed = true;
+                } else if (dlg.port == 0u) {
+                    dlg.status = "Port must be 1-65535";
+                    changed = true;
+                } else {
+                    cfg.mode = rd::ctr::NetworkMode::wifi;
+                    cfg.join = dlg.join;
+                    if (dlg.join) cfg.host_ip = rd::ctr::format_ipv4(parsed_ip);
+                    cfg.port = dlg.port;
+                    if (!rd::ctr::save_network_config(network_cfg_path, cfg)) {
+                        report_save_error("Failed to save network.cfg");
+                    }
+                    dlg.connecting = true;
+                    dlg.pressed_btn = -1;
+                    push_dlg();
+                    out.mode = rd::ctr::NetworkMode::wifi;
+                    out.role = dlg.join ? Setup::join : Setup::host;
+                    return out;
+                }
+            }
+
+            if (changed) {
+                push_dlg();
+            }
+            audio.fill_audio(engine);
+            gspWaitForVBlank();
+        }
+
+        return out;
+    };
+
     AptSuspendState apt_state{&video, &cd_audio, &bottom_ui};
     aptHookCookie apt_cookie{};
     aptHook(&apt_cookie, apt_hook_cb, &apt_state);
@@ -512,6 +885,7 @@ int main(int, char**) {
             enh_clock.reset_accumulator();
             interp.reset();
             audio.reset_clock();
+            if (net.active()) (void)net.take_perf_stats();
             bottom_ui.mark_dirty();
             force_ui_present = true;
         }
@@ -671,6 +1045,7 @@ int main(int, char**) {
             telem.splitscreen = ctx->world.settings.game_splitscreen != 0;
             telem.state_label = describe_state(*ctx);
             telem.menu_page = ctx->menu.active_page;
+            telem.net_status = net.endpoint_summary();
             if (!telem.in_race) telem.codes = ctx->menu.codes;
             telem.wide_aspect = video.is_wide();
             telem.linear_filter = video.is_linear();
@@ -747,6 +1122,9 @@ int main(int, char**) {
         rd::u32 draw_cmds = 0;
 
         if (pica_race_active) {
+            const bool network_race =
+                (w.settings.multiplayer_mode == 3 || w.settings.multiplayer_mode == 4);
+            const bool local_paused = paused && !network_race;
             const bool first_race_frame = !was_pica_race;
             if (first_race_frame) {
                 enh_clock.enter_race_mode();
@@ -754,17 +1132,18 @@ int main(int, char**) {
                 pacing.reset();
                 prev_pica_stats = {};
                 was_paused_pica = false;
+                if (net.active()) (void)net.take_perf_stats();
             }
             was_pica_race = true;
 
-            if (was_paused_pica && !paused) {
+            if (was_paused_pica && !local_paused) {
                 enh_clock.enter_race_mode();
                 interp.reset();
                 pacing.reset();
             }
 
             int steps = 0;
-            if (paused) {
+            if (local_paused) {
                 steps = 1;
                 // Keep screenshot I/O and VBlank timing out of scripted finish times.
                 if (autotest.fixed_steps()) enh_clock.advance_one_race_step();
@@ -774,7 +1153,7 @@ int main(int, char**) {
             } else {
                 steps = enh_clock.accumulate_race_ns(pacing.elapsed_ns(video.vblank_counter()));
             }
-            const bool pause_only_step = (!paused && force_pause_step && steps == 0);
+            const bool pause_only_step = (!local_paused && force_pause_step && steps == 0);
             if (pause_only_step) steps = 1;
             const rd::u64 frame_t0 = real_clock.monotonic_ns();
             double sum_sim_step = 0.0;
@@ -786,7 +1165,7 @@ int main(int, char**) {
             ctx->services.skip_software_race_render = true;
 
             for (int s = 0; s < steps; ++s) {
-                if (!paused && !pause_only_step) {
+                if (!local_paused && !pause_only_step) {
                     if (interp_active) interp.capture_before_tick(*ctx);
                     enh_clock.advance_one_race_step();
                 }
@@ -808,8 +1187,10 @@ int main(int, char**) {
                     sample.record(st1 - viewport_done_ns);
                 }
 
-                if (!paused && !pause_only_step && interp_active && ctx->game.in_race != 0 &&
-                    ctx->world.timing.active && ctx->platform.race_paused == 0) {
+                const bool local_paused_step =
+                    (ctx->platform.race_paused != 0) && !network_race;
+                if (!local_paused && !pause_only_step && interp_active && ctx->game.in_race != 0 &&
+                    ctx->world.timing.active && !local_paused_step) {
                     interp.capture_after_tick(*ctx);
                 }
 
@@ -829,23 +1210,25 @@ int main(int, char**) {
                 sum_hud_step += h_ms;
                 sum_sim_step += std::max(0.0, st_ms - r_ms);
 
-                if (ctx->platform.race_paused != 0 || ctx->game.in_race == 0) {
+                if (local_paused_step || ctx->game.in_race == 0) {
                     break;
                 }
             }
+            if (net.active()) net.kick_io();
 
             video.set_suppress_present(false);
 
             if (ok && ctx->game.in_race != 0) {
                 const bool paused_now = (ctx->platform.race_paused != 0);
-                if (was_paused_pica && !paused_now) {
+                const bool local_paused_now = paused_now && !network_race;
+                if (was_paused_pica && !local_paused_now) {
                     enh_clock.enter_race_mode();
                     interp.reset();
                     pacing.reset();
                 }
-                was_paused_pica = paused_now;
+                was_paused_pica = local_paused_now;
 
-                const bool use_interp_now = interp_active && !paused_now;
+                const bool use_interp_now = interp_active && !local_paused_now;
                 const double alpha =
                     (autotest.fixed_steps() || !use_interp_now)
                         ? 1.0
@@ -942,7 +1325,7 @@ int main(int, char**) {
                     pica_enabled = false;
                     ctx->services.skip_software_race_render = false;
                     ctx->world.raster.display_dirty = true;
-                    enforce_pica_graphics_options(*ctx, false);
+                    rd::ctr::enforce_3ds_menu_locks(*ctx, false);
                     pica_race.release_track_textures();
                     video.clear_hud_overlay();
                 } else if (autotest.active() && !paused_now) {
@@ -978,8 +1361,8 @@ int main(int, char**) {
                 video.clear_hud_overlay();
             }
 
-            if (pica_enabled && !in_race) {
-                enforce_pica_graphics_options(*ctx, true);
+            if (!in_race) {
+                rd::ctr::enforce_3ds_menu_locks(*ctx, pica_enabled);
             }
             ctx->services.skip_software_menu_3d =
                 pica_enabled && pica_menu_ready && !in_race && ctx->game.race_load_stage == 0;
@@ -990,6 +1373,10 @@ int main(int, char**) {
             const rd::u64 t0 = real_clock.monotonic_ns();
             ok = engine.tick();
             const rd::u64 t1 = real_clock.monotonic_ns();
+            if (net.active()) net.kick_io();
+            if (bottom_ui.network_dialog_active()) {
+                finish_modal_timing();
+            }
             best_lap.update(*ctx);
             presented = (video.present_count() > prev_presents);
             tick_ms = static_cast<double>(t1 - t0) / 1'000'000.0;
@@ -1291,6 +1678,19 @@ int main(int, char**) {
                           rebuild.count, reveal.count, reuse.count,
                           rebuild.avg_us(), reveal.avg_us(), reuse.avg_us());
                 }
+            }
+            if (net_log && net.active()) {
+                const auto ns = net.take_perf_stats();
+                rd::ctr::log_net_printf(
+                    "NET_STAT",
+                    "tx=%lu(%luB,%.1fms,max=%.1fms,eag=%lu) rx=%lu(%luB,%.1fms,max=%.1fms) c0=%.2fms",
+                    static_cast<unsigned long>(ns.tx_calls),
+                    static_cast<unsigned long>(ns.tx_bytes),
+                    ns.tx_ms, ns.max_tx_ms,
+                    static_cast<unsigned long>(ns.tx_eagain),
+                    static_cast<unsigned long>(ns.rx_calls),
+                    static_cast<unsigned long>(ns.rx_bytes),
+                    ns.rx_ms, ns.max_rx_ms, ns.core0_ms);
             }
             rebuild = reveal = reuse = {};
             entry = {};

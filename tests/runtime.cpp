@@ -1,4 +1,5 @@
 #include "app/cheats.hpp"
+#include "app/menu_locks.hpp"
 #include "app/race_best_lap.hpp"
 #include "app/race_pacing.hpp"
 #include "app/results_board.hpp"
@@ -475,6 +476,68 @@ void test_front_wheel_steer() {
     check_case(neg_y_m, -80.0f, 12.0f, 1400.0f, {34.0, -3.0, 52.0}, 28.0f, 40.0f, 0.0f, 27.5f);
 }
 
+void test_3ds_menu_locks() {
+    auto ctx = std::make_unique<rd::EngineContext>();
+    ctx->world.settings.game_splitscreen = 1;
+    ctx->menu.selections[20] = 0; // Splitscreen
+    ctx->menu.selections[22] = 4; // Player 2 Options
+    rd::ctr::enforce_3ds_menu_locks(*ctx, true);
+
+    assert(ctx->world.settings.game_splitscreen == 0);
+    assert(ctx->menu.locked_rows(10) == rd::ctr::kPicaLockedGraphicsMask);
+    assert(ctx->menu.locked_rows(20) == rd::ctr::kLockedMultiplayerMask);
+    assert(ctx->menu.locked_rows(22) == rd::ctr::kLockedOptionsMask);
+
+    rd::ctr::CtrInput source;
+    rd::input::InputState state;
+    rd::u32 now = 0;
+    auto tap = [&](::u32 btn) {
+        source.set_scripted_input(true, btn, btn, 0, 0);
+        source.sample_frame();
+        state.poll(source, ++now);
+        ctx->menu.process_controls(state, 0.0);
+        source.set_scripted_input(true, 0, 0, 0, 0);
+        source.sample_frame();
+        state.poll(source, ++now);
+        ctx->menu.process_controls(state, 0.0);
+    };
+
+    tap(KEY_A); // Language (24) -> Main (23)
+    assert(ctx->menu.active_page == 23);
+
+    // Multiplayer (20): Splitscreen auto-skips to Network and stays unreachable.
+    tap(KEY_DDOWN);
+    tap(KEY_A);
+    assert(ctx->menu.active_page == 20 && ctx->menu.selected_item == 1);
+    tap(KEY_DUP);
+    assert(ctx->menu.active_page == 20 && ctx->menu.selected_item == 1);
+    ctx->menu.selected_item = 0;
+    ctx->menu.selections[20] = 0;
+    tap(KEY_A);
+    assert(ctx->menu.active_page == 20);
+    rd::ctr::enforce_3ds_menu_locks(*ctx, true);
+    assert(ctx->menu.selected_item == 1);
+    tap(KEY_B);
+    assert(ctx->menu.active_page == 23);
+
+    // Options (22): Player 2 Options auto-skips on entry and navigation.
+    tap(KEY_DDOWN);
+    tap(KEY_A);
+    assert(ctx->menu.active_page == 22 && ctx->menu.selected_item == 0);
+    for (int i = 0; i < 3; ++i) tap(KEY_DDOWN);
+    assert(ctx->menu.selected_item == 3);
+    tap(KEY_DDOWN); // skips 4 -> 5
+    assert(ctx->menu.selected_item == 5);
+    tap(KEY_DUP); // skips 4 -> 3
+    assert(ctx->menu.selected_item == 3);
+
+    // Software fallback unlocks Graphics rows while keeping Splitscreen & Player 2 locked.
+    rd::ctr::enforce_3ds_menu_locks(*ctx, false);
+    assert(ctx->menu.locked_rows(10) == 0u);
+    assert(ctx->menu.locked_rows(20) == rd::ctr::kLockedMultiplayerMask);
+    assert(ctx->menu.locked_rows(22) == rd::ctr::kLockedOptionsMask);
+}
+
 } // namespace
 
 int main() {
@@ -493,6 +556,7 @@ int main() {
     test_race_best_lap();
     test_gpu_waits();
     test_front_wheel_steer();
+    test_3ds_menu_locks();
     for (unsigned periods : {0u, 1u, 2u, 3u}) test_pacing(periods);
     rd::ctr::BottomUiTelemetry t{};
     for (int rank : {0, 1, 2, 8}) {

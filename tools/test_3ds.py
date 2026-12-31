@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -104,6 +105,12 @@ def stop_process(proc: subprocess.Popen) -> None:
         proc.wait(timeout=5)
 
 
+def allocate_loopback_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
 def run_single_track(
     rom: Path,
     azahar: Path,
@@ -117,10 +124,24 @@ def run_single_track(
     realtime: bool = False,
     debug_tab: bool = False,
     results: bool = False,
+    net_role: str | None = None,
+    net_port: int = 0,
+    peer_bin: Path | None = None,
 ) -> tuple[bool, dict, dict[str, dict[str, float | int]], list[str]]:
     cfg_path = app_dir / "autotest.cfg"
     sd_out = app_dir / "autotest"
     report_sd = sd_out / "report.json"
+
+    net_endpoint = ""
+    resolved_peer: Path | None = None
+    if net_role is not None:
+        resolved_peer = peer_bin or (PROJECT_ROOT / "build/host-tests/tests/ctr_net_peer")
+        if not resolved_peer.is_file():
+            return False, {}, {}, [
+                f"Peer binary not found: {resolved_peer} (run ./dev test-host first)."
+            ]
+        port = net_port if net_port > 0 else allocate_loopback_port()
+        net_endpoint = f"127.0.0.1:{port}"
 
     try:
         cfg = cfg_path.open("x", encoding="utf-8")
@@ -129,11 +150,16 @@ def run_single_track(
     except OSError as exc:
         return False, {}, {}, [f"Cannot create {cfg_path}: {exc}"]
 
+    peer_log_sd = sd_out / "peer.log"
+    peer_returncode: int | None = None
     try:
         with cfg:
             if sd_out.exists():
                 shutil.rmtree(sd_out)
             sd_out.mkdir()
+            net_lines = ""
+            if net_role is not None:
+                net_lines = f"net_role={net_role}\nnet_endpoint={net_endpoint}\n"
             cfg.write(
                 f"track={track}\n"
                 f"race_ticks={race_ticks}\n"
@@ -141,18 +167,66 @@ def run_single_track(
                 f"realtime={int(realtime)}\n"
                 f"debug_tab={int(debug_tab)}\n"
                 f"results={int(results)}\n"
+                f"{net_lines}"
                 "capture=1\n"
                 "out_dir=sdmc:/3ds/RacingDynamite/autotest\n"
             )
 
-        print(f"Launching Azahar smoke test (track {track}): {rom}")
+        mode_label = f"track {track}, net={net_role} {net_endpoint}" if net_role else f"track {track}"
+        print(f"Launching Azahar smoke test ({mode_label}): {rom}")
         print(f"SDMC autotest dir: {sd_out}")
-        proc = subprocess.Popen(
-            [str(azahar), "-w", str(rom)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+
+        peer_proc: subprocess.Popen | None = None
+        peer_log_fp = None
+        proc: subprocess.Popen | None = None
         try:
+            if net_role is not None and resolved_peer is not None:
+                peer_flag = "--join" if net_role == "host" else "--host"
+                peer_cmd = [
+                    str(resolved_peer),
+                    peer_flag,
+                    net_endpoint,
+                    "--data",
+                    str(app_dir / "data"),
+                    "--track",
+                    str(track),
+                    "--timeout",
+                    str(timeout),
+                    "--race-ticks",
+                    "0",
+                ]
+                peer_log_fp = peer_log_sd.open("wb")
+                if net_role == "join":
+                    # Linux peer hosts first so Azahar can connect immediately.
+                    peer_proc = subprocess.Popen(
+                        peer_cmd,
+                        stdout=peer_log_fp,
+                        stderr=subprocess.STDOUT,
+                    )
+                    wait_deadline = time.monotonic() + 10.0
+                    while time.monotonic() < wait_deadline:
+                        if peer_proc.poll() is not None:
+                            break
+                        if peer_log_sd.is_file() and "Host listening" in peer_log_sd.read_text(
+                            encoding="utf-8", errors="replace"
+                        ):
+                            break
+                        time.sleep(0.05)
+
+            proc = subprocess.Popen(
+                [str(azahar), "-w", str(rom)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+            if net_role == "host" and resolved_peer is not None and peer_proc is None:
+                # Azahar hosts; Linux peer retries join until Azahar opens the listening socket.
+                peer_proc = subprocess.Popen(
+                    peer_cmd,
+                    stdout=peer_log_fp,
+                    stderr=subprocess.STDOUT,
+                )
+
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
                 if report_sd.is_file():
@@ -163,15 +237,26 @@ def run_single_track(
                     break
                 time.sleep(0.25)
         finally:
-            stop_process(proc)
+            if proc is not None:
+                stop_process(proc)
+            if peer_proc is not None:
+                stop_process(peer_proc)
+                peer_returncode = peer_proc.returncode
+            if peer_log_fp is not None:
+                peer_log_fp.close()
     except (OSError, subprocess.SubprocessError) as exc:
         return False, {}, {}, [f"Azahar smoke test failed: {exc}"]
     finally:
         cfg_path.unlink(missing_ok=True)
 
     if not report_sd.is_file():
+        extra = ""
+        if peer_log_sd.is_file():
+            out_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(peer_log_sd, out_dir / "peer.log")
+            extra = f"\nPeer log:\n{peer_log_sd.read_text(encoding='utf-8', errors='replace').strip()}"
         return False, {}, {}, [
-            f"autotest report was not produced within {timeout}s ({report_sd})."
+            f"autotest report was not produced within {timeout}s ({report_sd}).{extra}"
         ]
 
     report = json.loads(report_sd.read_text(encoding="utf-8"))
@@ -181,16 +266,22 @@ def run_single_track(
     debug_log_sd = sd_out / "debug.log"
     if debug_log_sd.is_file():
         shutil.copy2(debug_log_sd, out_dir / "debug.log")
+    if peer_log_sd.is_file():
+        shutil.copy2(peer_log_sd, out_dir / "peer.log")
 
-    bottom_tabs = {"03_info": 206, "03_cheats": 32, "04_race_bottom": 148 if debug_tab else 90}
-    expected_shots = ["01_lang", "02_intro", "03_menu", *bottom_tabs, "04_race"]
+    if net_role is not None:
+        bottom_tabs = {"04_race_bottom": 148 if debug_tab else 90}
+        expected_shots = ["01_lang", "02_intro", "03_menu", "03e_lobby", "03e_lobby_bottom", *bottom_tabs, "04_race"]
+    else:
+        bottom_tabs = {"03_info": 206, "03_cheats": 32, "04_race_bottom": 148 if debug_tab else 90}
+        expected_shots = ["01_lang", "02_intro", "03_menu", *bottom_tabs, "04_race"]
     if report.get("stereo_active"):
         expected_shots.append("04_race_right")
     if results:
         expected_shots.extend(("06_results_reveal", "07_results", "08_results_live"))
     else:
         expected_shots.append("05_pause")
-    optional_shots = ["03b_car_select"]
+    optional_shots = ["03b_car_select", "03c_multiplayer", "03d_options"]
     shot_stats: dict[str, dict[str, float | int]] = {}
     failures: list[str] = []
     if debug_tab or results:
@@ -221,6 +312,8 @@ def run_single_track(
             continue
         stats = inspect_ppm(ppm)
         shot_stats[stem] = stats
+        if stem == "03e_lobby_bottom" and (stats["width"], stats["height"]) != (320, 240):
+            failures.append(f"{stem} has dimensions {stats['width']}x{stats['height']} (expected 320x240)")
         if stem in bottom_tabs:
             if (stats["width"], stats["height"]) != (320, 240):
                 failures.append(f"{stem} has dimensions {stats['width']}x{stats['height']} (expected 320x240)")
@@ -311,6 +404,24 @@ def run_single_track(
             failures.append("music_nonzero is false (Tremor OGG decode produced only silence)")
     if not report.get("profile_saved"):
         failures.append("profile_saved is false (IGN_WIN.BTZ round-trip failed)")
+    if net_role is not None:
+        expected_mp_mode = 3 if net_role == "host" else 4
+        if not report.get("net_enabled"):
+            failures.append("net_enabled is false in multiplayer autotest")
+        if int(report.get("net_peers_seen", 0)) < 1:
+            failures.append(f"net_peers_seen={report.get('net_peers_seen')} (expected >= 1)")
+        if int(report.get("multiplayer_mode", 0)) != expected_mp_mode:
+            failures.append(
+                f"multiplayer_mode={report.get('multiplayer_mode')} != expected {expected_mp_mode}"
+            )
+        if not results and not report.get("network_pause_ticked"):
+            failures.append("network_pause_ticked is false (network race clock froze while paused)")
+        if peer_returncode not in (None, 0):
+            peer_tail = ""
+            if peer_log_sd.is_file():
+                lines = peer_log_sd.read_text(encoding="utf-8", errors="replace").splitlines()
+                peer_tail = " | ".join(lines[-5:])
+            failures.append(f"ctr_net_peer exited with code {peer_returncode}: {peer_tail}")
 
     print("\n=== Racing Dynamite 3DS Regression Report ===")
     print(f"Model:          {'New 3DS' if report.get('is_new_3ds') else 'Old 3DS'}")
@@ -356,6 +467,13 @@ def run_single_track(
         f"Profile:        saved={report.get('profile_saved')} "
         f"(saves={report.get('profile_save_count')})"
     )
+    if net_role is not None:
+        print(
+            f"Network:        role={net_role} endpoint={net_endpoint} "
+            f"mp_mode={report.get('multiplayer_mode')} "
+            f"peers_seen={report.get('net_peers_seen')} "
+            f"pause_ticked={report.get('network_pause_ticked')}"
+        )
     print(f"Artifacts:      {out_dir}")
     for stem, st in shot_stats.items():
         print(
@@ -400,6 +518,18 @@ def main(argv: list[str]) -> int:
         "--results",
         action="store_true",
         help="Skip Pause and check Results entry, two scripted finishes, row animation and live background",
+    )
+    parser.add_argument(
+        "--net-role",
+        choices=("host", "join"),
+        default=None,
+        help="Run a live TCP multiplayer cross-play test against Linux ctr_net_peer (3DS as host or join)",
+    )
+    parser.add_argument(
+        "--net-port",
+        type=int,
+        default=0,
+        help="Localhost TCP port for --net-role (default: auto-selected free port)",
     )
     parser.add_argument(
         "--race-ticks",
@@ -453,6 +583,7 @@ def main(argv: list[str]) -> int:
         ok, _report, _shots, failures = run_single_track(
             rom, azahar, sdmc, app_dir, args.out, args.track,
             args.race_ticks, args.max_ticks, args.timeout, args.realtime, args.debug_tab, args.results,
+            net_role=args.net_role, net_port=args.net_port,
         )
         if not ok:
             print("\nRESULT: FAIL", file=sys.stderr)
@@ -468,6 +599,7 @@ def main(argv: list[str]) -> int:
         ok, report, _shots, failures = run_single_track(
             rom, azahar, sdmc, app_dir, args.out / f"track_{t}", t,
             args.race_ticks, args.max_ticks, args.timeout, args.realtime, args.debug_tab, args.results,
+            net_role=args.net_role, net_port=args.net_port,
         )
         summary_rows.append((t, ok, report, failures))
         if not ok:

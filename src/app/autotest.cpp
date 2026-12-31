@@ -69,6 +69,11 @@ bool CtrAutoTest::load_if_present(const char* cfg_path) {
             debug_tab_ = val == "1" || val == "true";
         } else if (key == "results") {
             results_test_ = val == "1" || val == "true";
+        } else if (key == "net_role") {
+            if (val == "host") net_role_ = rd::hal::INetworkTransport::Setup::host;
+            else if (val == "join") net_role_ = rd::hal::INetworkTransport::Setup::join;
+        } else if (key == "net_endpoint") {
+            net_endpoint_ = val;
         } else if (key == "out_dir" && !val.empty()) {
             out_dir_ = val;
         } else if (key == "track") {
@@ -92,9 +97,12 @@ const char* CtrAutoTest::stage_name() const noexcept {
         case Stage::intro: return "intro";
         case Stage::main_menu: return "main_menu";
         case Stage::menu_touch: return "menu_touch";
+        case Stage::menu_locks: return "menu_locks";
+        case Stage::net_enter: return "net_enter";
         case Stage::select_single_race: return "select_single_race";
         case Stage::select_car: return "select_car";
         case Stage::select_track: return "select_track";
+        case Stage::net_lobby: return "net_lobby";
         case Stage::wait_race_load: return "wait_race_load";
         case Stage::race_drive: return "race_drive";
         case Stage::pause: return "pause";
@@ -268,7 +276,7 @@ void CtrAutoTest::after_tick(rd::Engine& engine, const CtrVideoC3d& video, const
                 ctx.menu.opening_timer == 0.0 && stage_ticks_ >= 20) {
                 menu_reached_ = true;
                 capture_frame(video, "03_menu.ppm", pica_enabled && ctx.menu_graphics.gpu_menu_active);
-                stage_ = Stage::menu_touch;
+                stage_ = net_enabled() ? Stage::net_enter : Stage::menu_touch;
                 stage_ticks_ = 0;
             }
             break;
@@ -292,12 +300,152 @@ void CtrAutoTest::after_tick(rd::Engine& engine, const CtrVideoC3d& video, const
                 }
             }
             if (row_taps == 2 * kCheatRows) {
-                queue_tap(KEY_A);
-                stage_ = Stage::select_single_race;
+                stage_ = Stage::menu_locks;
+                menu_lock_step_ = 0;
+                menu_lock_wait_ = 0;
                 stage_ticks_ = 0;
             }
             break;
         }
+
+        case Stage::menu_locks: {
+            if (ctx.menu.control_delay != 0) break;
+            switch (menu_lock_step_) {
+                case 0: // Main Menu -> Multi Player (page 20)
+                    if (ctx.menu.active_page != 23) break;
+                    if (ctx.menu.selected_item != 1) {
+                        queue_tap(KEY_DDOWN);
+                    } else {
+                        queue_tap(KEY_A);
+                        menu_lock_step_ = 1;
+                        menu_lock_wait_ = 0;
+                    }
+                    break;
+                case 1: // Verify Splitscreen (row 0) auto-skipped to Network (row 1)
+                    if (ctx.menu.active_page != 20) break;
+                    if (ctx.menu.selected_item != 1) {
+                        write_failure(ctx, video, audio, cd_audio, profile,
+                                      "Splitscreen was not auto-skipped on Multiplayer page");
+                        return;
+                    }
+                    if (++menu_lock_wait_ < 4) break;
+                    capture_frame(video, "03c_multiplayer.ppm",
+                                  pica_enabled && ctx.menu_graphics.gpu_menu_active);
+                    queue_tap(KEY_DUP);
+                    menu_lock_step_ = 2;
+                    menu_lock_wait_ = 0;
+                    break;
+                case 2: // Verify Up cannot reach locked Splitscreen row
+                    if (ctx.menu.active_page != 20) break;
+                    if (++menu_lock_wait_ < 2) break;
+                    if (ctx.menu.selected_item != 1) {
+                        write_failure(ctx, video, audio, cd_audio, profile,
+                                      "Up moved onto locked Splitscreen row");
+                        return;
+                    }
+                    queue_tap(KEY_B);
+                    menu_lock_step_ = 3;
+                    menu_lock_wait_ = 0;
+                    break;
+                case 3: // Main Menu -> Options (page 22)
+                    if (ctx.menu.active_page != 23) break;
+                    if (ctx.menu.selected_item != 2) {
+                        queue_tap(KEY_DDOWN);
+                    } else {
+                        queue_tap(KEY_A);
+                        menu_lock_step_ = 4;
+                        menu_lock_wait_ = 0;
+                    }
+                    break;
+                case 4: // Capture Options (page 22) and start stepping down
+                    if (ctx.menu.active_page != 22) break;
+                    if (++menu_lock_wait_ < 4) break;
+                    capture_frame(video, "03d_options.ppm",
+                                  pica_enabled && ctx.menu_graphics.gpu_menu_active);
+                    queue_tap(KEY_DDOWN);
+                    menu_lock_step_ = 5;
+                    menu_lock_wait_ = 0;
+                    break;
+                case 5: // Step down to Player 1 Options (row 3), then test skipping row 4
+                    if (ctx.menu.active_page != 22) break;
+                    if (ctx.menu.selected_item == 4) {
+                        write_failure(ctx, video, audio, cd_audio, profile,
+                                      "Down landed on locked Player 2 Options row");
+                        return;
+                    }
+                    if (ctx.menu.selected_item < 3) {
+                        queue_tap(KEY_DDOWN);
+                    } else if (ctx.menu.selected_item == 3) {
+                        queue_tap(KEY_DDOWN);
+                        menu_lock_step_ = 6;
+                        menu_lock_wait_ = 0;
+                    }
+                    break;
+                case 6: // Verify Down skipped row 4 (Player 2 Options) -> row 5 (Restore)
+                    if (ctx.menu.active_page != 22) break;
+                    if (++menu_lock_wait_ < 2) break;
+                    if (ctx.menu.selected_item != 5) {
+                        write_failure(ctx, video, audio, cd_audio, profile,
+                                      "Down did not skip locked Player 2 Options row");
+                        return;
+                    }
+                    queue_tap(KEY_DUP);
+                    menu_lock_step_ = 7;
+                    menu_lock_wait_ = 0;
+                    break;
+                case 7: // Verify Up skipped row 4 -> row 3 (Player 1 Options)
+                    if (ctx.menu.active_page != 22) break;
+                    if (++menu_lock_wait_ < 2) break;
+                    if (ctx.menu.selected_item != 3) {
+                        write_failure(ctx, video, audio, cd_audio, profile,
+                                      "Up did not skip locked Player 2 Options row");
+                        return;
+                    }
+                    queue_tap(KEY_B);
+                    menu_lock_step_ = 8;
+                    menu_lock_wait_ = 0;
+                    break;
+                case 8: // Back on Main Menu -> Single Player
+                    if (ctx.menu.active_page != 23) break;
+                    if (ctx.menu.selected_item != 0) {
+                        queue_tap(KEY_DUP);
+                    } else {
+                        queue_tap(KEY_A);
+                        stage_ = Stage::select_single_race;
+                        stage_ticks_ = 0;
+                    }
+                    break;
+            }
+            break;
+        }
+
+        case Stage::net_enter:
+            if (ctx.menu.control_delay != 0) break;
+            if (ctx.menu.active_page == 23) {
+                if (ctx.menu.selected_item != 1) {
+                    queue_tap(KEY_DDOWN);
+                } else {
+                    queue_tap(KEY_A);
+                }
+            } else if (ctx.menu.active_page == 20) {
+                // Splitscreen (row 0) is auto-skipped, leaving Network Game (row 1) selected.
+                if (ctx.menu.selected_item != 1) {
+                    write_failure(ctx, video, audio, cd_audio, profile,
+                                  "Network Game row was not selected on Multiplayer page");
+                    return;
+                }
+                queue_tap(KEY_A);
+            } else if (ctx.menu.active_page == 18) {
+                stage_ = Stage::select_single_race;
+                stage_ticks_ = 0;
+            } else if (ctx.menu.active_page == 16 || ctx.menu.active_page == 17) {
+                stage_ = Stage::select_car;
+                stage_ticks_ = 0;
+            } else if (ctx.menu.active_page == 14) {
+                stage_ = Stage::net_lobby;
+                stage_ticks_ = 0;
+            }
+            break;
 
         case Stage::select_single_race:
             if (ctx.menu.active_page == 23 && ctx.menu.control_delay == 0 && stage_ticks_ >= 20) {
@@ -320,6 +468,11 @@ void CtrAutoTest::after_tick(rd::Engine& engine, const CtrVideoC3d& video, const
             break;
 
         case Stage::select_car:
+            if (ctx.menu.active_page == 14) {
+                stage_ = Stage::net_lobby;
+                stage_ticks_ = 0;
+                break;
+            }
             if (ctx.menu.active_page == 15) {
                 stage_ = Stage::select_track;
                 stage_ticks_ = 0;
@@ -337,7 +490,12 @@ void CtrAutoTest::after_tick(rd::Engine& engine, const CtrVideoC3d& video, const
             break;
 
         case Stage::select_track:
-            if (ctx.game.in_race != 0) {
+            if (ctx.menu.active_page == 14) {
+                stage_ = Stage::net_lobby;
+                stage_ticks_ = 0;
+                break;
+            }
+            if (ctx.game.in_race != 0 && ctx.world.timing.active) {
                 race_reached_ = true;
                 stage_ = Stage::race_drive;
                 stage_ticks_ = 0;
@@ -355,18 +513,51 @@ void CtrAutoTest::after_tick(rd::Engine& engine, const CtrVideoC3d& video, const
                     queue_tap(KEY_DUP);
                 } else {
                     queue_tap(KEY_A);
-                    stage_ = Stage::wait_race_load;
+                    stage_ = net_enabled() ? Stage::net_lobby : Stage::wait_race_load;
                     stage_ticks_ = 0;
                 }
             }
             break;
 
-        case Stage::wait_race_load:
-            if (ctx.game.in_race != 0) {
+        case Stage::net_lobby:
+            if (ctx.game.in_race != 0 && ctx.world.timing.active) {
                 race_reached_ = true;
                 stage_ = Stage::race_drive;
                 stage_ticks_ = 0;
-            } else if (ctx.menu.active_page == 15 && ctx.menu.control_delay == 0 && stage_ticks_ >= 15) {
+                break;
+            }
+            if (ctx.menu.active_page == 14) {
+                net_peers_seen_ = std::max(net_peers_seen_, static_cast<int>(ctx.menu.session.peers));
+                if (ctx.menu.session.peers > 0) {
+                    ++lobby_peer_ticks_;
+                }
+                if (ctx.menu.session.peers > 0 && lobby_peer_ticks_ >= 8) {
+                    if (!lobby_captured_) {
+                        capture_frame(video, "03e_lobby.ppm",
+                                      pica_enabled && ctx.menu_graphics.gpu_menu_active);
+                        if (capture_enabled_) {
+                            const auto path = out_dir_ + "/03e_lobby_bottom.ppm";
+                            video.save_bottom_framebuffer_ppm(path.c_str());
+                        }
+                        lobby_captured_ = true;
+                    }
+                    if (ctx.menu.session.mode == 3 && ctx.menu.control_delay == 0 &&
+                        ctx.menu.pending_callback == 0 && lobby_peer_ticks_ >= 16) {
+                        queue_tap(KEY_A);
+                        stage_ = Stage::wait_race_load;
+                        stage_ticks_ = 0;
+                    }
+                }
+            }
+            break;
+
+        case Stage::wait_race_load:
+            if (ctx.game.in_race != 0 && ctx.world.timing.active) {
+                race_reached_ = true;
+                stage_ = Stage::race_drive;
+                stage_ticks_ = 0;
+            } else if (!net_enabled() && ctx.menu.active_page == 15 &&
+                       ctx.menu.control_delay == 0 && stage_ticks_ >= 15) {
                 queue_tap(KEY_A);
                 stage_ticks_ = 0;
             }
@@ -430,7 +621,12 @@ void CtrAutoTest::after_tick(rd::Engine& engine, const CtrVideoC3d& video, const
                 if (stage_ticks_ >= 15 && stage_ticks_ % 15 == 0) queue_tap(KEY_START);
                 break;
             }
-            if (stage_ticks_ < 5) break;
+            if (pause_elapsed_start_ < 0.0) {
+                pause_elapsed_start_ = ctx.world.timing.elapsed;
+            } else if (ctx.world.timing.elapsed > pause_elapsed_start_ + 0.01) {
+                network_pause_ticked_ = true;
+            }
+            if (stage_ticks_ < (net_enabled() ? 15 : 5)) break;
             capture_frame(video, "05_pause.ppm", pica_enabled);
             [[fallthrough]];
 
@@ -624,6 +820,10 @@ void CtrAutoTest::write_report(const rd::EngineContext& ctx, const CtrVideoC3d& 
     std::fprintf(fp, "  \"music_nonzero\": %s,\n", cd_audio.has_nonzero_output() ? "true" : "false");
     std::fprintf(fp, "  \"profile_saved\": %s,\n", profile_saved_ ? "true" : "false");
     std::fprintf(fp, "  \"profile_save_count\": %lu,\n", static_cast<unsigned long>(profile.save_count()));
+    std::fprintf(fp, "  \"net_enabled\": %s,\n", net_enabled() ? "true" : "false");
+    std::fprintf(fp, "  \"net_peers_seen\": %d,\n", net_peers_seen_);
+    std::fprintf(fp, "  \"multiplayer_mode\": %ld,\n", static_cast<long>(ctx.world.settings.multiplayer_mode));
+    std::fprintf(fp, "  \"network_pause_ticked\": %s,\n", network_pause_ticked_ ? "true" : "false");
     std::fprintf(fp, "  \"load_error\": \"%s\",\n", json_escape(ctx.world.load_error).c_str());
     std::fprintf(fp, "  \"error\": \"%s\"\n", json_escape(error_).c_str());
     std::fprintf(fp, "}\n");

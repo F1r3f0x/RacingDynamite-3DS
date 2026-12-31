@@ -80,6 +80,21 @@ constexpr std::array<Rect, 6> kRemapTiles = {{
 }};
 constexpr Rect kResetBtn{246.0f, 160.0f, 68.0f, 24.0f};
 
+// Full-width modal Network Game setup dialog buttons (320x240).
+constexpr std::array<Rect, 11> kNetDlgBtns = {{
+    {14.0f, 28.0f, 142.0f, 24.0f},  // 0: LOCAL WIRELESS
+    {164.0f, 28.0f, 142.0f, 24.0f}, // 1: WI-FI LAN
+    {14.0f, 58.0f, 142.0f, 24.0f},  // 2: HOST GAME
+    {164.0f, 58.0f, 142.0f, 24.0f}, // 3: JOIN GAME
+    {14.0f, 88.0f, 292.0f, 38.0f},  // 4: Wi-Fi IP card
+    {14.0f, 132.0f, 292.0f, 36.0f}, // 5: Wi-Fi TCP Port card
+    {14.0f, 88.0f, 292.0f, 25.0f},  // 6: Local Wireless room 0
+    {14.0f, 115.0f, 292.0f, 25.0f}, // 7: Local Wireless room 1
+    {14.0f, 142.0f, 292.0f, 25.0f}, // 8: Local Wireless room 2
+    {14.0f, 196.0f, 142.0f, 34.0f}, // 9: CANCEL
+    {164.0f, 196.0f, 142.0f, 34.0f},// 10: START HOST / CONNECT / JOIN ROOM
+}};
+
 void draw_framed_box(float x, float y, float w, float h, ::u32 bg, ::u32 border) {
     C2D_DrawRectSolid(x, y, 0.0f, w, h, border);
     C2D_DrawRectSolid(x + 1.0f, y + 1.0f, 0.1f, w - 2.0f, h - 2.0f, bg);
@@ -264,6 +279,31 @@ struct CtrBottomUi::Impl {
     C2D_Text cred_thx3{};
     C2D_Text cred_thx4{};
 
+    // Network lobby status banner & modal Network Game setup dialog.
+    C2D_Text net_banner_text{};
+    NetworkDialogUi net_dialog{};
+    C2D_Text net_hdr_title{};
+    C2D_Text net_hdr_badge{};
+    C2D_Text net_local_lbl{};
+    C2D_Text net_wifi_lbl{};
+    C2D_Text net_host_lbl{};
+    C2D_Text net_join_lbl{};
+    C2D_Text net_ip_lbl{};
+    C2D_Text net_ip_val{};
+    C2D_Text net_ip_hint{};
+    C2D_Text net_port_lbl{};
+    C2D_Text net_port_val{};
+    C2D_Text net_port_hint{};
+    C2D_Text net_local_info1{};
+    C2D_Text net_local_info2{};
+    C2D_Text net_local_info3{};
+    C2D_Text net_local_empty{};
+    std::array<C2D_Text, 3> net_room_name{};
+    std::array<C2D_Text, 3> net_room_meta{};
+    C2D_Text net_status_txt{};
+    C2D_Text net_cancel_lbl{};
+    C2D_Text net_go_lbl{};
+
     void parse_text(C2D_Text& out, const char* str) {
         C2D_TextParse(&out, text_buf, str ? str : "");
         C2D_TextOptimize(&out);
@@ -274,12 +314,105 @@ struct CtrBottomUi::Impl {
                telemetry.splitscreen != t.splitscreen || telemetry.wide_aspect != t.wide_aspect ||
                telemetry.linear_filter != t.linear_filter || telemetry.stereo_active != t.stereo_active ||
                telemetry.interp_active != t.interp_active || telemetry.menu_page != t.menu_page ||
+               telemetry.net_status != t.net_status ||
                (active_tab == BottomUiTab::cheats && telemetry.codes != t.codes) ||
                (active_tab == BottomUiTab::debug && telemetry.state_label != t.state_label);
     }
 
+    void rebuild_network_dialog_text() {
+        if (!text_buf) return;
+        C2D_TextBufClear(text_buf);
+        parse_text(net_hdr_title, "NETWORK GAME");
+        if (net_dialog.local_wireless) {
+            parse_text(net_hdr_badge, "3DS AD-HOC");
+        } else if (!net_dialog.local_ip.empty()) {
+            parse_text(net_hdr_badge, net_dialog.local_ip.c_str());
+        } else {
+            parse_text(net_hdr_badge, net_dialog.wifi_ok ? "WI-FI ON" : "NO WI-FI");
+        }
+        parse_text(net_local_lbl, "LOCAL WIRELESS");
+        parse_text(net_wifi_lbl, "WI-FI LAN");
+        parse_text(net_host_lbl, "HOST GAME");
+        parse_text(net_join_lbl, "JOIN GAME");
+
+        if (net_dialog.local_wireless) {
+            if (!net_dialog.join) {
+                char line1[64]{};
+                std::snprintf(line1, sizeof(line1), "ROOM: %s",
+                              net_dialog.room_name.empty() ? "3DS HOST" : net_dialog.room_name.c_str());
+                parse_text(net_local_info1, line1);
+                parse_text(net_local_info2, "3DS <-> 3DS DIRECT (NO ROUTER, UP TO 8)");
+                parse_text(net_local_info3, "PAUSES WI-FI WHILE LOCAL SESSION IS ACTIVE");
+            } else if (net_dialog.local_hosts.empty()) {
+                parse_text(net_local_empty,
+                           net_dialog.scanning ? "SCANNING NEARBY 3DS CONSOLES..."
+                                               : "NO NEARBY HOSTS FOUND (PRESS Y TO RESCAN)");
+            } else {
+                const std::size_t count = std::min<std::size_t>(net_dialog.local_hosts.size(), 3u);
+                for (std::size_t i = 0; i < count; ++i) {
+                    const auto& h = net_dialog.local_hosts[i];
+                    parse_text(net_room_name[i],
+                               h.host_name.empty() ? "3DS HOST" : h.host_name.c_str());
+                    char meta[32]{};
+                    if (h.channel > 0u) {
+                        std::snprintf(meta, sizeof(meta), "%u/%u  CH %u",
+                                      static_cast<unsigned>(h.cur_players),
+                                      static_cast<unsigned>(h.max_players),
+                                      static_cast<unsigned>(h.channel));
+                    } else {
+                        std::snprintf(meta, sizeof(meta), "%u/%u",
+                                      static_cast<unsigned>(h.cur_players),
+                                      static_cast<unsigned>(h.max_players));
+                    }
+                    parse_text(net_room_meta[i], meta);
+                }
+            }
+        } else {
+            if (net_dialog.join) {
+                parse_text(net_ip_lbl, "HOST IPV4 ADDRESS");
+                parse_text(net_ip_val, net_dialog.host_ip.empty() ? "192.168.1.100"
+                                                                  : net_dialog.host_ip.c_str());
+                parse_text(net_ip_hint, "TAP OR PRESS A TO EDIT");
+            } else {
+                parse_text(net_ip_lbl, "THIS 3DS LAN ADDRESS");
+                parse_text(net_ip_val, net_dialog.local_ip.empty() ? "0.0.0.0 (ANY)"
+                                                                   : net_dialog.local_ip.c_str());
+                parse_text(net_ip_hint, "3DS & PC CROSS-PLAY");
+            }
+            parse_text(net_port_lbl, "TCP PORT");
+            char port_buf[16]{};
+            std::snprintf(port_buf, sizeof(port_buf), "%u", static_cast<unsigned>(net_dialog.port));
+            parse_text(net_port_val, port_buf);
+            parse_text(net_port_hint, "TAP OR PRESS A (PC: 31990)");
+        }
+
+        if (net_dialog.connecting) {
+            parse_text(net_status_txt, "CONNECTING... PRESS B TO CANCEL");
+        } else if (net_dialog.scanning) {
+            parse_text(net_status_txt, "SCANNING FOR NEARBY 3DS HOSTS...");
+        } else if (!net_dialog.status.empty()) {
+            parse_text(net_status_txt, net_dialog.status.c_str());
+        } else if (net_dialog.local_wireless && net_dialog.join) {
+            parse_text(net_status_txt, "U/D: SELECT   Y: RESCAN   A: JOIN   B: BACK");
+        } else {
+            parse_text(net_status_txt, "L/R: TOGGLE   U/D: ROW   A: OK   B: BACK");
+        }
+        parse_text(net_cancel_lbl, "CANCEL (B)");
+        if (net_dialog.local_wireless && net_dialog.join) {
+            parse_text(net_go_lbl, net_dialog.local_hosts.empty() ? "RESCAN (A)" : "JOIN ROOM (A)");
+        } else {
+            parse_text(net_go_lbl, net_dialog.join ? "CONNECT (A)" : "START HOST (A)");
+        }
+        dirty = false;
+        redraw_frames = 2;
+    }
+
     void rebuild_text(bool incremental_debug = false) {
         if (!text_buf) return;
+        if (net_dialog.active) {
+            rebuild_network_dialog_text();
+            return;
+        }
         // C2D text references the shared glyph buffer. Append changed rows until
         // a worst-case update might not fit, then reparse the complete panel.
         constexpr auto kMaxUpdate = (kDebugLines + 1) * kLineBytes;
@@ -288,6 +421,9 @@ struct CtrBottomUi::Impl {
         if (!append) {
             C2D_TextBufClear(text_buf);
             if (save_warning_until) parse_text(save_warning, "Save failed. Check the SD card.");
+            if (!telemetry.net_status.empty() && !telemetry.in_race) {
+                parse_text(net_banner_text, telemetry.net_status.c_str());
+            }
             parse_text(rail_labels[0], telemetry.in_race ? "HUD" : "CHEATS");
             parse_text(rail_labels[1], "CAR");
             parse_text(rail_labels[2], "DBG");
@@ -661,6 +797,43 @@ void CtrBottomUi::show_save_error(rd::u64 now_ms) noexcept {
     impl_->rebuild_text();
 }
 
+int network_dialog_hit(rd::u16 x, rd::u16 y, bool local_wireless, bool join) noexcept {
+    for (int i : {0, 1, 2, 3, 9, 10}) {
+        if (kNetDlgBtns[static_cast<std::size_t>(i)].contains(x, y)) return i;
+    }
+    if (!local_wireless) {
+        for (int i : {4, 5}) {
+            if (kNetDlgBtns[static_cast<std::size_t>(i)].contains(x, y)) return i;
+        }
+    } else if (join) {
+        for (int i : {6, 7, 8}) {
+            if (kNetDlgBtns[static_cast<std::size_t>(i)].contains(x, y)) return i;
+        }
+    }
+    return -1;
+}
+
+void CtrBottomUi::set_network_dialog(const NetworkDialogUi& dlg) {
+    if (!impl_) return;
+    impl_->net_dialog = dlg;
+    impl_->net_dialog.active = true;
+    impl_->patch_debug = false;
+    impl_->rebuild_network_dialog_text();
+}
+
+void CtrBottomUi::clear_network_dialog() {
+    if (!impl_ || !impl_->net_dialog.active) return;
+    impl_->net_dialog = {};
+    impl_->dirty = true;
+    impl_->redraw_frames = 2;
+    impl_->patch_debug = false;
+    impl_->rebuild_text();
+}
+
+bool CtrBottomUi::network_dialog_active() const noexcept {
+    return impl_ && impl_->net_dialog.active;
+}
+
 void CtrBottomUi::mark_dirty() noexcept {
     if (impl_) {
         impl_->dirty = true;
@@ -912,6 +1085,156 @@ void CtrBottomUi::update_telemetry(const BottomUiTelemetry& t, rd::u64 now_ms) {
 
 void CtrBottomUi::draw(bool patch_debug) const {
     if (!impl_->initialized) return;
+    if (impl_->net_dialog.active) {
+        const auto& d = impl_->net_dialog;
+        C2D_DrawRectSolid(0.0f, 0.0f, 0.0f, 320.0f, 240.0f, C2D_Color32(14, 20, 32, 255));
+        C2D_DrawRectSolid(0.0f, 0.0f, 0.05f, 320.0f, 26.0f, C2D_Color32(20, 28, 44, 255));
+        C2D_DrawRectSolid(0.0f, 22.0f, 0.1f, 320.0f, 2.0f, C2D_Color32(232, 93, 4, 255));
+        C2D_DrawText(&impl_->net_hdr_title, C2D_WithColor, 10.0f, 4.0f, 0.5f, 0.44f, 0.44f,
+                     C2D_Color32(248, 250, 252, 255));
+        C2D_DrawText(&impl_->net_hdr_badge, C2D_WithColor | C2D_AlignRight, 310.0f, 5.0f, 0.5f,
+                     0.38f, 0.38f,
+                     d.local_wireless
+                         ? C2D_Color32(94, 212, 245, 255)
+                         : (d.local_ip.empty() ? C2D_Color32(252, 186, 68, 255)
+                                               : C2D_Color32(110, 224, 146, 255)));
+
+        auto draw_toggle_btn = [&](int idx, int row, const C2D_Text& lbl, bool chosen) {
+            const auto& r = kNetDlgBtns[static_cast<std::size_t>(idx)];
+            const bool focused = (d.selected_row == row && chosen);
+            const bool pressed = (d.pressed_btn == idx);
+            ::u32 bg = chosen ? C2D_Color32(34, 64, 96, 255) : C2D_Color32(22, 31, 48, 255);
+            ::u32 border = focused ? C2D_Color32(252, 186, 68, 255)
+                                   : (chosen ? C2D_Color32(84, 168, 232, 255)
+                                             : C2D_Color32(48, 66, 94, 255));
+            if (pressed) {
+                bg = C2D_Color32(204, 82, 8, 255);
+                border = C2D_Color32(255, 206, 138, 255);
+            }
+            draw_framed_box(r.x, r.y, r.w, r.h, bg, border);
+            C2D_DrawText(&lbl, C2D_WithColor | C2D_AlignCenter, r.x + r.w * 0.5f, r.y + 6.0f,
+                         0.5f, 0.41f, 0.41f,
+                         chosen ? C2D_Color32(255, 255, 255, 255) : C2D_Color32(154, 174, 204, 255));
+        };
+        draw_toggle_btn(0, 0, impl_->net_local_lbl, d.local_wireless);
+        draw_toggle_btn(1, 0, impl_->net_wifi_lbl, !d.local_wireless);
+        draw_toggle_btn(2, 1, impl_->net_host_lbl, !d.join);
+        draw_toggle_btn(3, 1, impl_->net_join_lbl, d.join);
+
+        if (d.local_wireless) {
+            if (!d.join) {
+                draw_framed_box(14.0f, 88.0f, 292.0f, 80.0f, C2D_Color32(18, 28, 44, 255),
+                                C2D_Color32(56, 92, 128, 255));
+                C2D_DrawText(&impl_->net_local_info1, C2D_WithColor, 22.0f, 96.0f, 0.5f,
+                             0.48f, 0.48f, C2D_Color32(252, 186, 68, 255));
+                C2D_DrawText(&impl_->net_local_info2, C2D_WithColor, 22.0f, 120.0f, 0.5f,
+                             0.37f, 0.37f, C2D_Color32(110, 224, 146, 255));
+                C2D_DrawText(&impl_->net_local_info3, C2D_WithColor, 22.0f, 140.0f, 0.5f,
+                             0.35f, 0.35f, C2D_Color32(154, 174, 204, 255));
+            } else if (d.local_hosts.empty()) {
+                draw_framed_box(14.0f, 88.0f, 292.0f, 80.0f, C2D_Color32(18, 26, 40, 255),
+                                d.selected_row == 2 ? C2D_Color32(252, 186, 68, 255)
+                                                    : C2D_Color32(48, 66, 94, 255));
+                C2D_DrawText(&impl_->net_local_empty, C2D_WithColor | C2D_AlignCenter, 160.0f,
+                             121.0f, 0.5f, 0.38f, 0.38f,
+                             d.scanning ? C2D_Color32(94, 212, 245, 255)
+                                        : C2D_Color32(154, 174, 204, 255));
+            } else {
+                const std::size_t count = std::min<std::size_t>(d.local_hosts.size(), 3u);
+                for (std::size_t i = 0; i < count; ++i) {
+                    const int btn_id = 6 + static_cast<int>(i);
+                    const auto& r = kNetDlgBtns[static_cast<std::size_t>(btn_id)];
+                    const bool selected = (d.selected_host == static_cast<int>(i));
+                    const bool pressed = (d.pressed_btn == btn_id);
+                    ::u32 bg = selected ? C2D_Color32(30, 56, 86, 255) : C2D_Color32(20, 28, 44, 255);
+                    ::u32 border = (selected && d.selected_row == 2)
+                                       ? C2D_Color32(252, 186, 68, 255)
+                                       : (selected ? C2D_Color32(84, 168, 232, 255)
+                                                   : C2D_Color32(48, 66, 94, 255));
+                    if (pressed) {
+                        bg = C2D_Color32(204, 82, 8, 255);
+                        border = C2D_Color32(255, 206, 138, 255);
+                    }
+                    draw_framed_box(r.x, r.y, r.w, r.h, bg, border);
+                    C2D_DrawText(&impl_->net_room_name[i], C2D_WithColor, r.x + 8.0f, r.y + 6.0f,
+                                 0.5f, 0.42f, 0.42f, C2D_Color32(252, 248, 220, 255));
+                    C2D_DrawText(&impl_->net_room_meta[i], C2D_WithColor | C2D_AlignRight,
+                                 r.x + r.w - 8.0f, r.y + 6.5f, 0.5f, 0.38f, 0.38f,
+                                 C2D_Color32(110, 224, 146, 255));
+                }
+            }
+        } else {
+            {
+                const auto& r = kNetDlgBtns[4];
+                const bool editable = d.join;
+                const bool focused = (d.selected_row == 2);
+                const bool pressed = editable && (d.pressed_btn == 4);
+                ::u32 bg = editable ? C2D_Color32(22, 32, 50, 255) : C2D_Color32(18, 26, 40, 255);
+                ::u32 border = focused ? C2D_Color32(252, 186, 68, 255) : C2D_Color32(48, 66, 94, 255);
+                if (pressed) {
+                    bg = C2D_Color32(110, 56, 22, 255);
+                    border = C2D_Color32(255, 206, 138, 255);
+                }
+                draw_framed_box(r.x, r.y, r.w, r.h, bg, border);
+                C2D_DrawText(&impl_->net_ip_lbl, C2D_WithColor, r.x + 8.0f, r.y + 4.0f, 0.5f,
+                             0.35f, 0.35f, C2D_Color32(148, 174, 206, 255));
+                C2D_DrawText(&impl_->net_ip_hint, C2D_WithColor | C2D_AlignRight, r.x + r.w - 8.0f,
+                             r.y + 4.0f, 0.5f, 0.33f, 0.33f, C2D_Color32(94, 212, 245, 255));
+                C2D_DrawText(&impl_->net_ip_val, C2D_WithColor, r.x + 8.0f, r.y + 18.0f, 0.5f,
+                             0.50f, 0.50f,
+                             editable ? C2D_Color32(252, 186, 68, 255) : C2D_Color32(110, 224, 146, 255));
+            }
+
+            {
+                const auto& r = kNetDlgBtns[5];
+                const bool focused = (d.selected_row == 3);
+                const bool pressed = (d.pressed_btn == 5);
+                ::u32 bg = C2D_Color32(22, 32, 50, 255);
+                ::u32 border = focused ? C2D_Color32(252, 186, 68, 255) : C2D_Color32(48, 66, 94, 255);
+                if (pressed) {
+                    bg = C2D_Color32(110, 56, 22, 255);
+                    border = C2D_Color32(255, 206, 138, 255);
+                }
+                draw_framed_box(r.x, r.y, r.w, r.h, bg, border);
+                C2D_DrawText(&impl_->net_port_lbl, C2D_WithColor, r.x + 8.0f, r.y + 4.0f, 0.5f,
+                             0.35f, 0.35f, C2D_Color32(148, 174, 206, 255));
+                C2D_DrawText(&impl_->net_port_hint, C2D_WithColor | C2D_AlignRight, r.x + r.w - 8.0f,
+                             r.y + 4.0f, 0.5f, 0.33f, 0.33f, C2D_Color32(94, 212, 245, 255));
+                C2D_DrawText(&impl_->net_port_val, C2D_WithColor, r.x + 8.0f, r.y + 17.0f, 0.5f,
+                             0.48f, 0.48f, C2D_Color32(252, 186, 68, 255));
+            }
+        }
+
+        const ::u32 st_col = (d.connecting || d.scanning)
+                                 ? C2D_Color32(94, 212, 245, 255)
+                                 : (!d.status.empty() ? C2D_Color32(248, 108, 108, 255)
+                                                      : C2D_Color32(154, 174, 204, 255));
+        C2D_DrawText(&impl_->net_status_txt, C2D_WithColor | C2D_AlignCenter, 160.0f, 175.0f,
+                     0.5f, 0.36f, 0.36f, st_col);
+
+        {
+            const auto& rc = kNetDlgBtns[9];
+            const bool cp = (d.pressed_btn == 9);
+            draw_framed_box(rc.x, rc.y, rc.w, rc.h,
+                            cp ? C2D_Color32(180, 48, 48, 255) : C2D_Color32(54, 34, 42, 255),
+                            cp ? C2D_Color32(255, 196, 196, 255) : C2D_Color32(142, 78, 88, 255));
+            C2D_DrawText(&impl_->net_cancel_lbl, C2D_WithColor | C2D_AlignCenter,
+                         rc.x + rc.w * 0.5f, rc.y + 10.0f, 0.5f, 0.42f, 0.42f,
+                         C2D_Color32(248, 232, 234, 255));
+
+            const auto& rg = kNetDlgBtns[10];
+            const bool gp = (d.pressed_btn == 10);
+            const bool gf = (d.selected_row == 4);
+            draw_framed_box(rg.x, rg.y, rg.w, rg.h,
+                            gp ? C2D_Color32(232, 93, 4, 255) : C2D_Color32(28, 96, 68, 255),
+                            (gp || gf) ? C2D_Color32(252, 186, 68, 255)
+                                       : C2D_Color32(84, 196, 132, 255));
+            C2D_DrawText(&impl_->net_go_lbl, C2D_WithColor | C2D_AlignCenter,
+                         rg.x + rg.w * 0.5f, rg.y + 10.0f, 0.5f, 0.42f, 0.42f,
+                         C2D_Color32(255, 255, 255, 255));
+        }
+        return;
+    }
     if (patch_debug) {
         impl_->draw_debug_text(true);
         return;
@@ -1259,6 +1582,16 @@ void CtrBottomUi::draw(bool patch_debug) const {
                          C2D_Color32(110, 224, 146, 255));
             break;
         }
+    }
+    if (!impl_->telemetry.net_status.empty() && !impl_->telemetry.in_race &&
+        !impl_->save_warning_until) {
+        C2D_DrawRectSolid(kRailWidth, 0.0f, 0.85f, 320.0f - kRailWidth, 24.0f,
+                          C2D_Color32(18, 72, 88, 255));
+        C2D_DrawRectSolid(kRailWidth, 24.0f, 0.86f, 320.0f - kRailWidth, 2.0f,
+                          C2D_Color32(94, 212, 245, 255));
+        C2D_DrawText(&impl_->net_banner_text, C2D_WithColor | C2D_AlignCenter,
+                     kRailWidth + (320.0f - kRailWidth) * 0.5f, 5.0f, 0.9f, 0.42f, 0.42f,
+                     C2D_Color32(252, 248, 220, 255));
     }
     if (impl_->save_warning_until) {
         C2D_DrawRectSolid(0, 0, 0.9f, 320, 24, C2D_Color32(140, 27, 29, 255));

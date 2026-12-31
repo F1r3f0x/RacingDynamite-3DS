@@ -1,5 +1,7 @@
 #include "backend/ctr_log.hpp"
 
+#include "backend/ctr_soc.hpp"
+
 #include <3ds.h>
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -21,15 +23,11 @@
 namespace rd::ctr {
 namespace {
 
-constexpr std::size_t kSocAlign = 0x1000;
-constexpr std::size_t kSocBufSize = 0x20000; // 128 KiB page-aligned SOC context
-
 struct LogState {
     LightLock lock{};
     bool lock_init = false;
     std::FILE* fp = nullptr;
-    ::u32* soc_buf = nullptr;
-    bool soc_initialized = false;
+    bool soc_held = false;
     int sock = -1;
     int net_eagain_streak = 0;
     bool net_partial_line = false;
@@ -74,13 +72,9 @@ void close_net_unlocked() noexcept {
     }
     g_log.net_eagain_streak = 0;
     g_log.net_partial_line = false;
-    if (g_log.soc_initialized) {
-        socExit();
-        g_log.soc_initialized = false;
-    }
-    if (g_log.soc_buf) {
-        std::free(g_log.soc_buf);
-        g_log.soc_buf = nullptr;
+    if (g_log.soc_held) {
+        soc_release();
+        g_log.soc_held = false;
     }
 }
 
@@ -106,15 +100,8 @@ void try_connect_3dslink_unlocked() noexcept {
     // Only attempt when launched via 3dslink (SD card / Azahar leave __3dslink_host == 0).
     if (__3dslink_host.s_addr == 0) return;
 
-    g_log.soc_buf = static_cast<::u32*>(memalign(kSocAlign, kSocBufSize));
-    if (!g_log.soc_buf) return;
-
-    if (R_FAILED(socInit(g_log.soc_buf, static_cast<::u32>(kSocBufSize)))) {
-        std::free(g_log.soc_buf);
-        g_log.soc_buf = nullptr;
-        return;
-    }
-    g_log.soc_initialized = true;
+    if (!soc_acquire()) return;
+    g_log.soc_held = true;
 
     const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
@@ -413,6 +400,17 @@ void log_close() noexcept {
         g_log.fp = nullptr;
     }
     close_net_unlocked();
+    LightLock_Unlock(&g_log.lock);
+}
+
+void log_suspend_net() noexcept {
+    if (!g_log.lock_init) return;
+    LightLock_Lock(&g_log.lock);
+    if (g_log.sock >= 0 || g_log.soc_held) {
+        write_file_line_unlocked(
+            "NET", "suspending 3dslink TCP log for Local Wireless (SDMC log continues)");
+        close_net_unlocked();
+    }
     LightLock_Unlock(&g_log.lock);
 }
 

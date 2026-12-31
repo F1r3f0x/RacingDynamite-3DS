@@ -8,6 +8,8 @@
 
 #include <array>
 #include <memory>
+#include <string>
+#include <vector>
 
 namespace rd::ctr {
 
@@ -67,6 +69,7 @@ struct BottomUiTelemetry {
     bool music_muted = false;
 
     rd::u32 profile_saves = 0;
+    std::string net_status; // Active Wi-Fi TCP lobby/session summary (empty when offline)
 
     // Live race telemetry (valid when in_race == true).
     double speed_phys = 0.0;   // w.physics[0].speed (* 3.6 = km/h)
@@ -89,6 +92,36 @@ struct BottomUiActions {
     bool tab_changed = false;
     bool ui_dirty = false;
 };
+
+struct LocalHostRow {
+    std::string host_name;
+    rd::u8 cur_players = 1u;
+    rd::u8 max_players = 8u;
+    rd::u8 channel = 0u;
+};
+
+struct NetworkDialogUi {
+    bool active = false;
+    bool local_wireless = false;
+    bool join = false;
+    bool connecting = false;
+    bool scanning = false;
+    bool wifi_ok = false;
+    int selected_row = 0; // 0=transport, 1=role, 2=ip/rooms, 3=port, 4=start/connect
+    int pressed_btn = -1; // 0=local, 1=wifi, 2=host, 3=join, 4=ip, 5=port, 6..8=rooms, 9=cancel, 10=go
+    std::string local_ip;
+    std::string host_ip;
+    rd::u16 port = 31990u;
+    std::string room_name;
+    std::vector<LocalHostRow> local_hosts;
+    int selected_host = 0;
+    std::string status;
+};
+
+// Hit-test the modal Network Game dialog on the 320x240 bottom touch screen.
+// Returns 0=local, 1=wifi, 2=host, 3=join, 4=ip card, 5=port card,
+// 6..8=local room rows, 9=cancel, 10=start/connect, or -1.
+int network_dialog_hit(rd::u16 x, rd::u16 y, bool local_wireless, bool join) noexcept;
 
 class CtrBottomUi {
   public:
@@ -117,6 +150,9 @@ class CtrBottomUi {
 
     void mark_dirty() noexcept;
     void show_save_error(rd::u64 now_ms) noexcept;
+    void set_network_dialog(const NetworkDialogUi& dlg);
+    void clear_network_dialog();
+    bool network_dialog_active() const noexcept;
     bool needs_redraw() const noexcept;
     void consume_redraw() noexcept;
     BottomPass race_pass() const noexcept;

@@ -20,10 +20,22 @@ target_include_directories(ctr_runtime_tests PRIVATE stubs ../upstream/port/core
 ctr_test(ctr_audio_tests audio_stream.cpp)
 ctr_test(ctr_renderer_tests renderer_texture.cpp)
 ctr_test(ctr_skid_tests renderer_skid.cpp)
+ctr_test(ctr_network_tests network.cpp ../src/backend/ctr_network_cfg.cpp
+    ../src/backend/ctr_save.cpp)
+target_include_directories(ctr_network_tests PRIVATE ../upstream/port/backends/headless)
+target_link_libraries(ctr_network_tests PRIVATE rd_backend_headless)
 ctr_test(ctr_storage_tests storage.cpp ../src/backend/ctr_save.cpp ../src/backend/ctr_profile.cpp
     ../src/backend/ctr_controls.cpp ../src/backend/ctr_vfs.cpp)
 target_include_directories(ctr_storage_tests PRIVATE stubs)
 target_link_options(ctr_storage_tests PRIVATE -Wl,--wrap=rename,--wrap=fclose)
+
+add_executable(ctr_net_peer net_peer.cpp)
+target_include_directories(ctr_net_peer PRIVATE ../upstream/port/backends/headless)
+target_link_libraries(ctr_net_peer PRIVATE rd_core rd_backend_headless)
+if(RD_ENABLE_SANITIZERS)
+    target_link_options(ctr_net_peer PRIVATE -fsanitize=address,undefined)
+endif()
+add_dependencies(ctr_host_tests ctr_net_peer)
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 add_test(NAME ctr_storage_tools COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/storage_tools.py")
